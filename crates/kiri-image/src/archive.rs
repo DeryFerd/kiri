@@ -596,7 +596,8 @@ mod tests {
         let dir = scratch();
         let store = Store::open(&dir).unwrap();
         let archive = |name: &str, cmd: &str| {
-            let src = Store::open(dir.join(format!("src-{name}"))).unwrap();
+            // An image name has a colon and a tag; Windows allows neither in a path.
+            let src = Store::open(dir.join(format!("src-{}", name.replace(':', "-")))).unwrap();
             let put = |bytes: &[u8]| {
                 let mut w = src.ingest().unwrap();
                 w.write_all(bytes).unwrap();
