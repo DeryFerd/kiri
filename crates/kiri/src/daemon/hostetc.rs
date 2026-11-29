@@ -72,14 +72,33 @@ fn file_in(dir: &Path, name: &str, who: &Who) -> io::Result<PathBuf> {
 
 /// Writes `text` unless the file says it already, so a mount does not
 /// change a file other containers have open for nothing.
+///
+/// The text goes to a temporary file beside it and is renamed into place: a
+/// container that reads one of these files while another starts sees the old
+/// text or the new one, never a truncated file, and a link left at the path
+/// is replaced rather than written through.
 fn put(path: &Path, text: &str) -> io::Result<()> {
     if std::fs::read_to_string(path).is_ok_and(|old| old == text) {
         return Ok(());
     }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    // The mode an earlier write gave the file: a rename would otherwise
+    // reset it to the umask's, and a container reads /etc/passwd as a user.
+    let mode = std::fs::symlink_metadata(path).ok().filter(|m| m.is_file()).map(|m| m.permissions());
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+    let tmp = dir.join(format!(".{name}.{}-{n}.tmp", std::process::id()));
+    std::fs::write(&tmp, text)?;
+    if let Some(mode) = mode {
+        std::fs::set_permissions(&tmp, mode)?;
     }
-    std::fs::write(path, text)
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn is_machine_id(id: &str) -> bool {
@@ -188,6 +207,35 @@ mod tests {
         file_in(&dir, "passwd", &me()).unwrap();
         assert!(std::fs::read_to_string(dir.join("passwd")).unwrap().starts_with("root:x:0:0:"));
         assert!(file_in(&dir, "shadow", &me()).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A link left at the path (by anything sharing the folder) is replaced,
+    /// not written through: the file it points at keeps its text. A rewrite
+    /// also keeps the mode an earlier one gave the file, and leaves no
+    /// temporary file behind.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_path_is_replaced_not_written_through() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = std::env::temp_dir().join(format!("kiri-hostetc-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "keep me\n").unwrap();
+        let path = dir.join("passwd");
+        symlink(&victim, &path).unwrap();
+        put(&path, "root:x:0:0:root:/root:/bin/sh\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me\n", "the link's target was written through");
+        assert!(!std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink(), "the link should have been replaced");
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with("root:x:0:0:"));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        put(&path, "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640, "the rewrite changed the mode");
+        assert!(
+            std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")),
+            "a temporary file was left behind"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
