@@ -1663,6 +1663,37 @@ fn service_base(name: &str, known: impl Fn(&str) -> bool) -> Option<&str> {
 mod tests {
     use super::{Dns, Pending, Server, response_matches, udp_socket};
 
+    /// A question cut before its QCLASS, or one that compresses a name, is
+    /// refused rather than read past the packet: PID 1 aborts on a panic,
+    /// and the VM with it.
+    #[test]
+    fn a_malformed_question_is_refused() {
+        // Header, one label "www", its terminator, qtype A, qclass IN.
+        let good: &[u8] = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03www\x00\x00\x01\x00\x01";
+        let (name, qtype, end) = super::parse_question(good).expect("a well-formed question");
+        assert_eq!((name.as_str(), qtype, end), ("www", 1, good.len()));
+        assert!(super::parse_question(&good[..good.len() - 1]).is_none(), "a question without its QCLASS");
+        assert!(super::parse_question(&good[..5]).is_none(), "a cut header");
+        let mut compressed = good.to_vec();
+        compressed[12] = 0xc0;
+        assert!(super::parse_question(&compressed).is_none(), "compression where a question's name belongs");
+    }
+
+    /// An answer cut inside its data is refused, not read past the packet:
+    /// PID 1 aborts on a panic, and the VM with it. (The address itself is
+    /// covered by `detects_fake_ip_answers_in_198_18_range_...`.)
+    #[test]
+    fn a_truncated_answer_is_refused() {
+        let mut reply = query("example.com", 1);
+        reply[2] = 0x81; // response, recursion available
+        reply[3] = 0x80; // no error
+        reply[6..8].copy_from_slice(&[0, 1]); // one answer
+        // The question's name by pointer, then A IN 60s 198.18.0.5.
+        reply.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 198, 18, 0, 5]);
+        assert!(super::answer_has_fake_ip(&reply), "the fixture is a Fake-IP answer");
+        assert!(!super::answer_has_fake_ip(&reply[..reply.len() - 1]), "a record cut inside its data");
+    }
+
     #[test]
     fn host_names_answer_on_every_network() {
         let mut dns = Dns::default();

@@ -2318,6 +2318,21 @@ mod tests {
         a.iter().find(|(t, _)| *t == ty).map(|(_, d)| *d).expect("attribute")
     }
 
+    /// A truncated or over-long attribute ends the walk instead of reading
+    /// past the buffer. The payloads come from the kernel, but a short read
+    /// must stop the parser rather than index out of bounds.
+    #[test]
+    fn malformed_attributes_end_the_walk() {
+        // One good attribute: length 8, type 1, four bytes of payload.
+        let good: &[u8] = &[8, 0, 1, 0, 0xaa, 0xbb, 0xcc, 0xdd];
+        let got: Vec<(u16, &[u8])> = super::attrs(good).collect();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0], (1, &[0xaa, 0xbb, 0xcc, 0xdd][..]));
+        assert_eq!(super::attrs(&[9, 0, 1, 0, 0]).count(), 0, "a length past the buffer");
+        assert_eq!(super::attrs(&[3, 0, 1, 0]).count(), 0, "a length shorter than its own header");
+        assert_eq!(super::attrs(&[8, 0]).count(), 0, "not even a header");
+    }
+
     fn be32(d: &[u8]) -> u32 {
         u32::from_be_bytes(d.try_into().unwrap())
     }
