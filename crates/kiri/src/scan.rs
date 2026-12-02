@@ -393,16 +393,105 @@ pub fn save_sbom(name: &str, at: u64, file: &str) -> io::Result<PathBuf> {
     Ok(to)
 }
 
+/// The system's URL opener: the Mac's `open`, `xdg-open` elsewhere
+/// (the same choice `ui::open` makes).
+fn opener() -> &'static str {
+    if cfg!(target_os = "macos") { "/usr/bin/open" } else { "xdg-open" }
+}
+
+fn advisory_command_with(
+    links: Option<&HashSet<String>>,
+    url: &str,
+    restore_env: impl FnOnce(&mut Command),
+) -> Option<Command> {
+    if !links.is_some_and(|l| l.contains(url)) {
+        return None;
+    }
+    let mut cmd = Command::new(opener());
+    cmd.arg(url);
+    restore_env(&mut cmd);
+    Some(cmd)
+}
+
+fn advisory_command(url: &str) -> Option<Command> {
+    let guard = LINKS.lock().unwrap_or_else(|e| e.into_inner());
+    advisory_command_with(guard.as_ref(), url, |cmd| {
+        #[cfg(target_os = "linux")]
+        crate::fontconfig::restore_user_env(cmd);
+        #[cfg(not(target_os = "linux"))]
+        let _ = cmd;
+    })
+}
+
 /// Opens an advisory page, only if a scan listed it.
 pub fn open_advisory(url: &str) {
-    if LINKS.lock().unwrap().as_ref().is_some_and(|l| l.contains(url)) {
-        let _ = Command::new("/usr/bin/open").arg(url).spawn();
+    if let Some(mut cmd) = advisory_command(url) {
+        let _ = cmd.spawn();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_advisory_opens_with_the_platforms_opener() {
+        use std::ffi::OsStr;
+
+        const LISTED: &str = "https://nvd.nist.gov/vuln/detail/CVE-2026-42424";
+        const UNLISTED: &str = "https://evil.example/CVE-2026-99999";
+
+        // On Linux, re-enter once under an isolated fontconfig environment so
+        // `advisory_command` exercises `fontconfig::restore_user_env` directly.
+        #[cfg(target_os = "linux")]
+        if std::env::var_os(crate::fontconfig::ISOLATED_ENV).is_some() {
+            LINKS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert(LISTED.to_owned());
+            let cmd = advisory_command(LISTED).expect("listed advisory command");
+            assert_eq!(cmd.get_program(), OsStr::new("xdg-open"));
+            let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+            assert_eq!(envs.get(OsStr::new(crate::fontconfig::ISOLATED_ENV)).copied(), Some(None));
+            assert_eq!(envs.get(OsStr::new("XDG_CACHE_HOME")).copied(), Some(Some(OsStr::new("/home/u/.cache"))));
+            return;
+        }
+
+        // 1. Unlisted URLs are refused, both when no scan has run and when a scan listed other URLs.
+        assert!(advisory_command_with(None, UNLISTED, |_| {}).is_none());
+        let allowed = HashSet::from([LISTED.to_owned()]);
+        assert!(advisory_command_with(Some(&allowed), UNLISTED, |_| {}).is_none());
+
+        // 2. Listed URLs build a Command with `/usr/bin/open` on macOS and `xdg-open` elsewhere.
+        LINKS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert(LISTED.to_owned());
+        assert!(advisory_command(UNLISTED).is_none());
+        let cmd = advisory_command(LISTED).expect("listed advisory must return a Command");
+        #[cfg(target_os = "macos")]
+        assert_eq!(cmd.get_program(), OsStr::new("/usr/bin/open"));
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(cmd.get_program(), OsStr::new("xdg-open"));
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        assert_eq!(args, vec![OsStr::new(LISTED)]);
+
+        // 3. Isolated Linux fontconfig env (#1078) restores the user's XDG_CACHE_HOME on the browser command.
+        let restored = advisory_command_with(Some(&allowed), LISTED, |c| {
+            crate::fontconfig::restore_user_env_with(c, true, true, Some(OsStr::new("/home/u/.cache")));
+        })
+        .unwrap();
+        let envs: std::collections::HashMap<_, _> = restored.get_envs().collect();
+        assert_eq!(envs.get(OsStr::new(crate::fontconfig::ISOLATED_ENV)).copied(), Some(None));
+        assert_eq!(envs.get(OsStr::new("XDG_CACHE_HOME")).copied(), Some(Some(OsStr::new("/home/u/.cache"))));
+
+        #[cfg(target_os = "linux")]
+        {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "scan::tests::an_advisory_opens_with_the_platforms_opener"])
+                .env(crate::fontconfig::ISOLATED_ENV, "1")
+                .env(crate::fontconfig::ORIG_XDG_SET_ENV, "1")
+                .env(crate::fontconfig::ORIG_XDG_VAL_ENV, "/home/u/.cache")
+                .env("XDG_CACHE_HOME", "/tmp/kiri-isolated-cache")
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+    }
 
     #[test]
     fn rows_name_their_layer_worst_first() {

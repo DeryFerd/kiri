@@ -61,6 +61,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Caused by: -
 - Check: `landlock-default`
 
+### #1108 Open Security advisory links with `xdg-open` and restored user environment on Linux (unreleased)
+- Fixes: no issue (`scan::open_advisory` unconditionally spawned `/usr/bin/open`, which does not exist on Linux, and did not restore the user's `XDG_CACHE_HOME` when `kiri-window` ran under fontconfig cache isolation)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/scan.rs::an_advisory_opens_with_the_platforms_opener`
+
 ### #1116 Open a container's local address from its More menu (unreleased)
 - Fixes: #1111 (the menu closed without sending the address to the host)
 - Caused: none known
