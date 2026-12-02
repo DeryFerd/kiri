@@ -277,9 +277,14 @@ jobs:
           persist-credentials: false
       - name: Shell and Python files the pull request changes
         run: |
-          # The runner image's shellcheck (Ubuntu 24.04's, 0.9.0). Only the
-          # files this pull request changes are checked, and only findings
-          # (warning and above) their main copy didn't have fail the job.
+          # shellcheck is required, not optional: with it missing this job
+          # would pass without checking a single shell file. The runner image
+          # has Ubuntu 24.04's (0.9.0), so failing here means the image
+          # changed and the check must be re-established, not skipped.
+          command -v shellcheck >/dev/null || { echo "::error::shellcheck is missing, so no shell file would be checked"; exit 1; }
+          shellcheck --version | sed -n 2p
+          # Only the files this pull request changes are checked, and only
+          # findings (warning and above) their main copy didn't have fail.
           git diff --name-only --diff-filter=d HEAD^1 HEAD > "$RUNNER_TEMP/changed.txt"
           fail=0
           while IFS= read -r f; do
@@ -287,19 +292,17 @@ jobs:
               *.sh)
                 echo "bash -n $f"
                 bash -n "$f" || fail=1
-                if command -v shellcheck >/dev/null; then
-                  shellcheck -S warning -f gcc "$f" | sed 's/^[^:]*:[0-9]*:[0-9]*: //' | sort > "$RUNNER_TEMP/new.txt" || true
-                  : > "$RUNNER_TEMP/old.txt"
-                  if git cat-file -e "HEAD^1:$f" 2>/dev/null; then
-                    mkdir -p "$RUNNER_TEMP/main/$(dirname "$f")"
-                    git show "HEAD^1:$f" > "$RUNNER_TEMP/main/$f"
-                    (cd "$RUNNER_TEMP/main" && shellcheck -S warning -f gcc "$f" | sed 's/^[^:]*:[0-9]*:[0-9]*: //' | sort > "$RUNNER_TEMP/old.txt") || true
-                  fi
-                  if comm -13 "$RUNNER_TEMP/old.txt" "$RUNNER_TEMP/new.txt" | grep -q .; then
-                    echo "$f: new shellcheck findings:"
-                    shellcheck -S warning "$f" || true
-                    fail=1
-                  fi
+                shellcheck -S warning -f gcc "$f" | sed 's/^[^:]*:[0-9]*:[0-9]*: //' | sort > "$RUNNER_TEMP/new.txt" || true
+                : > "$RUNNER_TEMP/old.txt"
+                if git cat-file -e "HEAD^1:$f" 2>/dev/null; then
+                  mkdir -p "$RUNNER_TEMP/main/$(dirname "$f")"
+                  git show "HEAD^1:$f" > "$RUNNER_TEMP/main/$f"
+                  (cd "$RUNNER_TEMP/main" && shellcheck -S warning -f gcc "$f" | sed 's/^[^:]*:[0-9]*:[0-9]*: //' | sort > "$RUNNER_TEMP/old.txt") || true
+                fi
+                if comm -13 "$RUNNER_TEMP/old.txt" "$RUNNER_TEMP/new.txt" | grep -q .; then
+                  echo "$f: new shellcheck findings:"
+                  shellcheck -S warning "$f" || true
+                  fail=1
                 fi
                 ;;
               *.py)
@@ -308,7 +311,6 @@ jobs:
                 ;;
             esac
           done < "$RUNNER_TEMP/changed.txt"
-          command -v shellcheck >/dev/null && shellcheck --version | sed -n 2p || echo "no shellcheck on this runner: skipped"
           exit $fail
       - name: The regressions table names checks that exist
         run: python3 tests/lib/check-regressions.py
