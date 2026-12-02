@@ -1408,4 +1408,59 @@ mod tests {
         assert!(!channel.windows.lock().lost, "link must remain connected");
         assert_eq!(lost_events.load(Ordering::SeqCst), 0);
     }
+
+    #[test]
+    fn truncated_fire_and_forget_frames_do_not_desynchronise_next_ping_call() {
+        use std::io::Write as _;
+        use std::time::Duration;
+
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut peer_file: File = std::os::fd::OwnedFd::from(peer).into();
+        let channel = Arc::new(
+            Channel::new(
+                std::os::fd::OwnedFd::from(socket).into(),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                |_| {},
+            )
+            .unwrap(),
+        );
+
+        let guest = std::thread::spawn(move || {
+            let mut frame = Vec::new();
+            let mut out = Vec::new();
+            for _ in 0..5 {
+                read_frame(&mut peer_file, &mut frame).unwrap();
+                out.clear();
+                match kiri_proto::decode(&frame) {
+                    Ok(Msg::Ping(v)) => Msg::Pong(v).encode(&mut out),
+                    Ok(other) => panic!("unexpected decoded message: {other:?}"),
+                    Err(_) if kiri_proto::takes_no_reply(&frame) => continue,
+                    Err(e) => Msg::Error(&format!("bad frame: {e:?}")).encode(&mut out),
+                }
+                peer_file.write_all(&out).unwrap();
+            }
+            peer_file
+        });
+
+        for k in [
+            kiri_proto::kind::REMOVE,
+            kiri_proto::kind::INPUT,
+            kiri_proto::kind::REMOVE_VOLUME,
+            kiri_proto::kind::UNPUBLISH,
+        ] {
+            channel
+                .send(|o| {
+                    o.extend_from_slice(&((HEADER - 4) as u32).to_le_bytes());
+                    o.extend_from_slice(&k.to_le_bytes());
+                })
+                .unwrap();
+        }
+
+        let reply = channel.call(|o| Msg::Ping(99).encode(o), None).unwrap();
+        assert!(matches!(reply, Reply::Pong), "expected Pong in lockstep, got {reply:?}");
+        let _keep_peer_open = guest.join().unwrap();
+        assert!(!channel.windows.lock().lost);
+    }
 }

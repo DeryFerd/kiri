@@ -67,6 +67,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Caused by: -
 - Check: `tests/ui/container-menu-open.js`
 
+### #1106 Protocol: drop undecodable frames of every fire-and-forget kind without replying (unreleased)
+- Fixes: no issue (`kiri_proto::takes_no_reply` only recognised `DnsRename` and `SetEgressRoutes`, so a truncated or undecodable frame of any other fire-and-forget kind answered with `Msg::Error` and desynchronised the host `VmLink` reply FIFO as a follow-up to #948)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri-proto/src/lib.rs::every_fire_and_forget_frame_is_known_to_take_no_reply`, `crates/kiri-init/src/linux/agent.rs::undecodable_fire_and_forget_frames_are_dropped_while_ping_stays_in_lockstep`, `crates/kiri/src/daemon/vmlink.rs::truncated_fire_and_forget_frames_do_not_desynchronise_next_ping_call`
+
 ### #1098 Images, guest kernel & machines: legacy `RootFS` load, push gzip cache, loop write/MD5, and loop partition sync (unreleased)
 - Fixes: #1064 (`docker load` rejected archives with legacy uppercase `"RootFS"` or omitted `"type"` and did not reuse verified local store layers on 0-byte placeholders), #1035 (`kiri-image` archive test fixture directory names contained `:` and failed on Windows), #1056 / #1094 (`guest/kernel/kiri.config` lacked `CONFIG_BLK_DEV_WRITE_MOUNTED=y`, causing `mount -o loop` to fail with `EBUSY`), #1074 / #1075 (`guest/kernel/kiri.config` lacked `CONFIG_CRYPTO_MD5=y` for `dm-crypt` loop-AES LMK mappings), #1070 (`Client::push` re-gzipped unchanged plain-tar layers on every push instead of checking `HEAD` from cached `(gzip_digest, gzip_size)` stamps), #977 (`/dev/loopNpM` partition block nodes did not appear or disappear dynamically in privileged Kiri machines across `losetup -P` and `losetup -d`)
 - Caused: none known

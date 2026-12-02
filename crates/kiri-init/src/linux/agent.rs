@@ -1014,15 +1014,24 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                 Ok(other) => Msg::Error(&format!("unexpected {other:?}")).encode(&mut out),
                 // A frame the host expects no reply to gets none, decoded
                 // or not: an answer would be read as the next one's reply.
-                Err(e) if kiri_proto::takes_no_reply(&frame) => {
-                    eprintln!("kiri-init: dropped a bad no-reply frame: {e:?}");
-                    continue;
+                Err(e) => {
+                    if !reply_to_bad_frame(&frame, e, &mut out) {
+                        continue;
+                    }
                 }
-                Err(e) => Msg::Error(&format!("bad frame: {e:?}")).encode(&mut out),
             }
             conn.write_all(&out)?;
         }
     }
+}
+
+fn reply_to_bad_frame(frame: &[u8], e: kiri_proto::DecodeError, out: &mut Vec<u8>) -> bool {
+    if kiri_proto::takes_no_reply(frame) {
+        eprintln!("kiri-init: dropped a bad no-reply frame: {e:?}");
+        return false;
+    }
+    Msg::Error(&format!("bad frame: {e:?}")).encode(out);
+    true
 }
 
 /// A PSI trigger: readable (POLLPRI) when tasks stall on memory for 50 ms
@@ -1920,6 +1929,68 @@ mod running_tests {
         let t = std::time::Instant::now();
         super::wait_for_lease(&mut none, std::time::Duration::from_secs(3));
         assert!(t.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn undecodable_fire_and_forget_frames_are_dropped_while_ping_stays_in_lockstep() {
+        use kiri_proto::{HEADER, Msg, kind};
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        let (s_host, s_conn) = UnixStream::pair().unwrap();
+        let mut host: std::fs::File = std::os::fd::OwnedFd::from(s_host).into();
+        let mut conn: std::fs::File = std::os::fd::OwnedFd::from(s_conn).into();
+        let guest = std::thread::spawn(move || {
+            let mut frame = Vec::new();
+            let mut out = Vec::new();
+            while super::read_frame(&mut conn, &mut frame).unwrap() {
+                out.clear();
+                match kiri_proto::decode(&frame) {
+                    Ok(Msg::Ping(v)) => Msg::Pong(v).encode(&mut out),
+                    Ok(other) => panic!("unexpected decoded message: {other:?}"),
+                    Err(e) => {
+                        if !super::reply_to_bad_frame(&frame, e, &mut out) {
+                            continue;
+                        }
+                    }
+                }
+                conn.write_all(&out).unwrap();
+            }
+        });
+
+        let truncated = |k: u16| -> [u8; HEADER] {
+            let mut f = [0u8; HEADER];
+            f[0..4].copy_from_slice(&((HEADER - 4) as u32).to_le_bytes());
+            f[4..6].copy_from_slice(&k.to_le_bytes());
+            f
+        };
+
+        for k in [kind::REMOVE, kind::INPUT, kind::REMOVE_VOLUME, kind::UNPUBLISH] {
+            host.write_all(&truncated(k)).unwrap();
+        }
+        let mut ping = Vec::new();
+        Msg::Ping(41).encode(&mut ping);
+        host.write_all(&ping).unwrap();
+
+        // A corrupt request-reply frame still yields Msg::Error so its caller does not hang.
+        host.write_all(&truncated(kind::RUN)).unwrap();
+
+        let mut ping2 = Vec::new();
+        Msg::Ping(42).encode(&mut ping2);
+        host.write_all(&ping2).unwrap();
+
+        let mut reply = Vec::new();
+        assert!(super::read_frame(&mut host, &mut reply).unwrap());
+        assert_eq!(kiri_proto::decode(&reply), Ok(Msg::Pong(41)));
+
+        assert!(super::read_frame(&mut host, &mut reply).unwrap());
+        assert!(matches!(kiri_proto::decode(&reply), Ok(Msg::Error(m)) if m.starts_with("bad frame:")));
+
+        assert!(super::read_frame(&mut host, &mut reply).unwrap());
+        assert_eq!(kiri_proto::decode(&reply), Ok(Msg::Pong(42)));
+
+        drop(host);
+        guest.join().unwrap();
     }
 }
 

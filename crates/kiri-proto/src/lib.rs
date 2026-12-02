@@ -1073,7 +1073,7 @@ impl<'a> StrList<'a> {
     }
 }
 
-mod kind {
+pub mod kind {
     pub const HELLO: u16 = 1;
     pub const PING: u16 = 2;
     pub const PONG: u16 = 3;
@@ -1211,11 +1211,36 @@ pub fn encode_net_attach<S: AsRef<str>>(out: &mut Vec<u8>, id: &str, ifname: &st
     });
 }
 
-/// Whether `frame` is of a kind the guest answers with no reply
-/// (`DnsRename`, `SetEgressRoutes`): one that doesn't decode is then dropped,
-/// not answered with an `Error` the host would read as the next request's reply.
+/// Whether `frame` is of a kind the host sends without waiting for a reply:
+/// one that doesn't decode is then dropped, not answered with an `Error` the
+/// host would read as the next request's reply.
+///
+/// Every kind the host writes with `send` (and never reads an answer for)
+/// belongs here, not only the ones added after a protocol bump: a frame
+/// truncated in flight of any of them would otherwise answer the *next*
+/// request.
 pub fn takes_no_reply(frame: &[u8]) -> bool {
-    frame.len() >= HEADER && matches!(u16::from_le_bytes([frame[4], frame[5]]), kind::DNS_RENAME | kind::SET_EGRESS_ROUTES)
+    frame.len() >= HEADER
+        && matches!(
+            u16::from_le_bytes([frame[4], frame[5]]),
+            kind::SHUTDOWN
+                | kind::KILL
+                | kind::REMOVE
+                | kind::SET_TIME
+                | kind::INPUT
+                | kind::CLOSE_STDIN
+                | kind::RESIZE
+                | kind::RETAIN
+                | kind::REMOVE_VOLUME
+                | kind::UNPUBLISH
+                | kind::REMOVE_BRIDGE
+                | kind::RETAIN_LAYERS
+                | kind::USAGE_QUERY
+                | kind::FS_EVENTS
+                | kind::CANCEL_START
+                | kind::DNS_RENAME
+                | kind::SET_EGRESS_ROUTES
+        )
 }
 
 /// Encodes a `SetEgressRoutes` frame from the sender's CIDR strings.
@@ -2239,6 +2264,106 @@ mod tests {
         let mut buf = Vec::new();
         encode_set_egress_routes(&mut buf, &["10.0.5.0/24"]);
         assert!(takes_no_reply(&buf));
+    }
+
+    /// Every kind the host writes without waiting for a reply is dropped when
+    /// it doesn't decode, not answered: an answer would be read as the next
+    /// request's reply. A kind that does get a reply still does.
+    #[test]
+    fn every_fire_and_forget_frame_is_known_to_take_no_reply() {
+        let one_way = [
+            kind::SHUTDOWN,
+            kind::KILL,
+            kind::REMOVE,
+            kind::SET_TIME,
+            kind::INPUT,
+            kind::CLOSE_STDIN,
+            kind::RESIZE,
+            kind::RETAIN,
+            kind::REMOVE_VOLUME,
+            kind::UNPUBLISH,
+            kind::REMOVE_BRIDGE,
+            kind::RETAIN_LAYERS,
+            kind::USAGE_QUERY,
+            kind::FS_EVENTS,
+            kind::CANCEL_START,
+            kind::DNS_RENAME,
+            kind::SET_EGRESS_ROUTES,
+        ];
+        let request_reply = [
+            kind::PING,
+            kind::STATS_REQUEST,
+            kind::LAYER_QUERY,
+            kind::LAYER_BEGIN,
+            kind::RUN,
+            kind::EXEC,
+            kind::FS_STAT_REQUEST,
+            kind::FS_LIST_REQUEST,
+            kind::FS_READ,
+            kind::COPY,
+            kind::UPDATE,
+            kind::FREEZE,
+            kind::STATS_QUERY,
+            kind::TOP_QUERY,
+            kind::NET_ATTACH,
+            kind::NET_DETACH,
+            kind::PUBLISH,
+            kind::LISTEN_QUERY,
+            kind::ROUTE,
+            kind::UPLINK_QUERY,
+            kind::USB_NODES_QUERY,
+            kind::AWAIT_START,
+            kind::FS_READ_LINK,
+            kind::SET_UPLINK,
+            kind::DISK_USAGE_QUERY,
+            kind::TRIM_DISK,
+            kind::START_EXEC,
+        ];
+        let guest_to_host = [
+            kind::HELLO,
+            kind::PONG,
+            kind::ERROR,
+            kind::STATS,
+            kind::LAYER_STATUS,
+            kind::LAYER_STORED,
+            kind::STARTED,
+            kind::OUTPUT,
+            kind::EXITED,
+            kind::FS_STAT,
+            kind::FS_LIST,
+            kind::FS_DATA,
+            kind::MEMORY_PRESSURE,
+            kind::COPY_STAT,
+            kind::COPY_DONE,
+            kind::CONTAINER_STATS,
+            kind::TOP,
+            kind::ACK,
+            kind::INPUT_CONSUMED,
+            kind::LISTENING,
+            kind::UPLINK,
+            kind::USAGE,
+            kind::USB_NODES,
+            kind::DISK_USAGE,
+            kind::DISK_TRIMMED,
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for k in one_way {
+            assert!(seen.insert(k), "duplicate kind {k}");
+            let mut cut = vec![0u8; HEADER];
+            cut[0..4].copy_from_slice(&((HEADER - 4) as u32).to_le_bytes());
+            cut[4..6].copy_from_slice(&k.to_le_bytes());
+            assert!(takes_no_reply(&cut), "kind {k} must take no reply");
+        }
+        for k in request_reply.into_iter().chain(guest_to_host) {
+            assert!(seen.insert(k), "duplicate kind {k}");
+            let mut cut = vec![0u8; HEADER];
+            cut[0..4].copy_from_slice(&((HEADER - 4) as u32).to_le_bytes());
+            cut[4..6].copy_from_slice(&k.to_le_bytes());
+            assert!(!takes_no_reply(&cut), "kind {k} gets a reply");
+        }
+        assert_eq!(seen.len(), 69, "every defined protocol kind must be classified");
+        assert!(!takes_no_reply(&[]), "a frame shorter than its header has no kind");
+        assert!(!takes_no_reply(&[0u8; HEADER - 1]), "a partial header has no kind");
     }
 
     #[test]
