@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+use crate::diffid::MAX_IMAGE_UNPACK_BYTES;
 use crate::reference::Reference;
 use crate::registry::Platform;
 use crate::store::{Image, Layer, RunConfig, Store};
@@ -53,6 +54,10 @@ pub fn load_platforms(store: &Store, archive: impl Read, platforms: &[Platform])
                 continue;
             }
             let path = entry.path()?.to_string_lossy().trim_start_matches("./").to_owned();
+            // A crafted archive can declare one entry larger than any image we
+            // would hold and make the daemon write it to disk before the stream
+            // ends. Refuse one past the decompressed-image ceiling.
+            entry_size_ok(&path, entry.header().size()?)?;
             if path == "manifest.json" || path == "index.json" || path == "oci-layout" {
                 let mut buf = Vec::new();
                 (&mut entry).take(MAX_JSON + 1).read_to_end(&mut buf)?;
@@ -124,6 +129,17 @@ pub fn load_platforms(store: &Store, archive: impl Read, platforms: &[Platform])
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+/// Refuses an archive entry whose header declares more than
+/// [`MAX_IMAGE_UNPACK_BYTES`], the ceiling a decompressed image already has: a
+/// crafted `docker load` archive could otherwise name a size that fills the
+/// disk before the tar stream runs out.
+fn entry_size_ok(path: &str, declared: u64) -> io::Result<()> {
+    if declared > MAX_IMAGE_UNPACK_BYTES {
+        return Err(invalid(format!("{path} is {declared} bytes; one archive entry may be at most {MAX_IMAGE_UNPACK_BYTES}")));
+    }
+    Ok(())
 }
 
 fn lookup(files: &HashMap<String, (String, u64)>, path: &str) -> io::Result<(String, u64)> {
@@ -563,6 +579,14 @@ pub fn from_config(name: String, config_digest: &str, config: &Value, layers: Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A crafted `docker load` archive that declares an entry larger than the
+    /// decompressed-image ceiling is refused before it can fill the disk.
+    #[test]
+    fn an_entry_larger_than_the_image_ceiling_is_refused() {
+        assert!(entry_size_ok("layer.tar", MAX_IMAGE_UNPACK_BYTES).is_ok());
+        assert!(entry_size_ok("layer.tar", MAX_IMAGE_UNPACK_BYTES + 1).is_err());
+    }
 
     fn scratch() -> std::path::PathBuf {
         // Tests run in parallel: each gets its own directory.
