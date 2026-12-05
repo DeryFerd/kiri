@@ -46,8 +46,12 @@ fn agent_with(url: &str, bounds: Bounds, cancel: &Cancel) -> ureq::Agent {
         cfg = cfg.proxy(p);
     }
     let config = cfg.build();
-    // ureq's own chain (a CONNECT proxy, TCP, TLS), with the TCP step ours.
-    let connector = ().chain(ConnectProxyConnector::default()).chain(Tcp { cancel: cancel.clone() }).chain(RustlsConnector::default());
+    // ureq's own chain (a CONNECT or SOCKS5 proxy, TCP, TLS), with the TCP step ours.
+    let connector = ()
+        .chain(ConnectProxyConnector::default())
+        .chain(Socks5 { cancel: cancel.clone() })
+        .chain(Tcp { cancel: cancel.clone() })
+        .chain(RustlsConnector::default());
     if cfg!(target_os = "macos") {
         return ureq::Agent::with_parts(config, connector, HostNames);
     }
@@ -56,6 +60,64 @@ fn agent_with(url: &str, bounds: Bounds, cancel: &Cancel) -> ureq::Agent {
 
 fn canceled() -> io::Error {
     io::Error::other(CANCELED)
+}
+
+fn dial_addrs(
+    details: &ureq::unversioned::transport::ConnectionDetails,
+    addrs: &ureq::unversioned::resolver::ResolvedSocketAddrs,
+    timeout: ureq::unversioned::transport::NextTimeout,
+    cancel: &Cancel,
+) -> Result<Conn, ureq::Error> {
+    let start = std::time::Instant::now();
+    let total = timeout.not_zero().map(|d| *d);
+    // ureq's own share of the connect time between a name's addresses:
+    // 1, 1/2, 1/4... of it, each at least 10 ms, so a first address that
+    // never answers leaves time for the next.
+    let n = addrs.len() as i32;
+    let total_weight = 2.0 * (1.0 - 0.5_f64.powi(n));
+    let mut weight = 1.0_f64;
+    let mut last = None;
+    for addr in addrs {
+        let deadline = total.map(|t| std::time::Instant::now() + t.mul_f64(weight / total_weight).max(Duration::from_millis(10)));
+        weight /= 2.0;
+        match connect(addr, deadline, cancel) {
+            Ok(stream) => {
+                if details.config.no_delay() {
+                    stream.set_nodelay(true)?;
+                }
+                let stream = std::sync::Arc::new(Abortable(stream));
+                let handle: std::sync::Weak<dyn ureq::unversioned::transport::ShutdownHandle> = std::sync::Arc::downgrade(&stream) as _;
+                (details.register_shutdown)(handle)?;
+                let buffers = ureq::unversioned::transport::LazyBuffers::new(details.config.input_buffer_size(), details.config.output_buffer_size());
+                return Ok(Conn { stream, buffers, cancel: cancel.clone(), read: None, write: None });
+            }
+            Err(e) if cancel.is_cancelled() => return Err(e.into()),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                if total.is_some_and(|t| start.elapsed() >= t) {
+                    return Err(ureq::Error::Timeout(timeout.reason));
+                }
+                last = Some(ureq::Error::Timeout(timeout.reason));
+            }
+            // Refused or unreachable: the next address, as ureq does.
+            Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionRefused | io::ErrorKind::HostUnreachable | io::ErrorKind::NetworkUnreachable | io::ErrorKind::AddrNotAvailable) => last = Some(e.into()),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::ConnectionRefused, "Connection refused").into()))
+}
+
+#[derive(Debug)]
+struct Socks5 {
+    cancel: Cancel,
+}
+
+impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Connector<In> for Socks5 {
+    type Out = ureq::unversioned::transport::Either<In, Conn>;
+
+    fn connect(&self, details: &ureq::unversioned::transport::ConnectionDetails, chained: Option<In>) -> Result<Option<Self::Out>, ureq::Error> {
+        let cancel = &self.cancel;
+        kiri_image::socks5_connect_with(details, chained, |addrs, timeout| dial_addrs(details, addrs, timeout, cancel))
+    }
 }
 
 /// The TCP step of a build's request: a connect the build's cancel ends
@@ -75,42 +137,7 @@ impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::
         if let Some(t) = chained {
             return Ok(Some(Either::A(t)));
         }
-        let start = std::time::Instant::now();
-        let total = details.timeout.not_zero().map(|d| *d);
-        // ureq's own share of the connect time between a name's addresses:
-        // 1, 1/2, 1/4... of it, each at least 10 ms, so a first address that
-        // never answers leaves time for the next.
-        let n = details.addrs.len() as i32;
-        let total_weight = 2.0 * (1.0 - 0.5_f64.powi(n));
-        let mut weight = 1.0_f64;
-        let mut last = None;
-        for addr in &details.addrs {
-            let deadline = total.map(|t| std::time::Instant::now() + t.mul_f64(weight / total_weight).max(Duration::from_millis(10)));
-            weight /= 2.0;
-            match connect(addr, deadline, &self.cancel) {
-                Ok(stream) => {
-                    if details.config.no_delay() {
-                        stream.set_nodelay(true)?;
-                    }
-                    let stream = std::sync::Arc::new(Abortable(stream));
-                    let handle: std::sync::Weak<dyn ureq::unversioned::transport::ShutdownHandle> = std::sync::Arc::downgrade(&stream) as _;
-                    (details.register_shutdown)(handle)?;
-                    let buffers = ureq::unversioned::transport::LazyBuffers::new(details.config.input_buffer_size(), details.config.output_buffer_size());
-                    return Ok(Some(Either::B(Conn { stream, buffers, cancel: self.cancel.clone(), read: None, write: None })));
-                }
-                Err(e) if self.cancel.is_cancelled() => return Err(e.into()),
-                Err(e) if e.kind() == io::ErrorKind::TimedOut => {
-                    if total.is_some_and(|t| start.elapsed() >= t) {
-                        return Err(ureq::Error::Timeout(details.timeout.reason));
-                    }
-                    last = Some(ureq::Error::Timeout(details.timeout.reason));
-                }
-                // Refused or unreachable: the next address, as ureq does.
-                Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionRefused | io::ErrorKind::HostUnreachable | io::ErrorKind::NetworkUnreachable | io::ErrorKind::AddrNotAvailable) => last = Some(e.into()),
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::ConnectionRefused, "Connection refused").into()))
+        Ok(Some(Either::B(dial_addrs(details, &details.addrs, details.timeout, &self.cancel)?)))
     }
 }
 

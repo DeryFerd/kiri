@@ -830,7 +830,9 @@ tr[data-rowopen] .sel, .sel { cursor: text; -webkit-user-select: text; user-sele
 /* Fit detail Logs and Terminal cleanly to the remaining pane height (including when the bottom terminal drawer is open),
    so the container terminal's prompt never hides below an outer #content scrollbar after a long command output. */
 #content:has(> #dbody > :is(.term, .console)) { display: flex; flex-direction: column; }
-#content:has(> #dbody > :is(.term, .console)) > :not(#dbody) { flex-shrink: 0; }
+/* No :has() here: on an ancestor of the log, with more selector after it, every new log line restyled all 5,000 (#1211).
+   flex-shrink does nothing outside a flex #content, and Settings' .settings grows from a zero basis. */
+#content > :not(#dbody) { flex-shrink: 0; }
 #content > #dbody:has(> :is(.term, .console)) { flex: 1; min-height: 200px; display: flex; flex-direction: column; }
 #content > #dbody > .logbar { flex-shrink: 0; }
 #content > #dbody > :is(.term, .console) { flex: 1; height: auto; min-height: 160px; }
@@ -1204,6 +1206,26 @@ tr.row:hover td.actions .acts-row { background: linear-gradient(var(--fwd), tran
 .st-box.err .st-hd svg { color: var(--red-text); flex: none; }
 .st-box p { color: var(--muted); font-size: var(--fs); overflow-wrap: anywhere; }
 .st-box .st-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+/* Settings › Storage: what uses Kiri's space, one bar in parts. */
+.st-use { display: grid; gap: 10px; padding-bottom: 18px; border-bottom: 1px solid var(--line); }
+.st-use-hd { display: flex; align-items: baseline; gap: 10px; }
+.st-use-n { font: 500 24px/1.1 var(--mono-font); letter-spacing: -.02em; }
+.st-use-bar { display: flex; height: 20px; border-radius: 7px; overflow: hidden; background: var(--raised); }
+.st-use-bar span { display: block; height: 100%; min-width: 3px; }
+.st-use-bar span + span { border-inline-start: 1.5px solid var(--bg); }
+.st-scale { display: flex; justify-content: space-between; margin-top: -5px; color: var(--muted); font: 11px var(--mono-font); }
+.st-sw { display: inline-block; width: 12px; height: 12px; border-radius: 3px; flex: none; }
+.st-k-img { background: var(--blue); } .st-k-ctr { background: var(--moss); } .st-k-vol { background: var(--sun); } .st-k-other { background: var(--faint); }
+.st-k-unused { background: repeating-linear-gradient(135deg, var(--red) 0 4px, color-mix(in srgb, var(--red) 35%, var(--bg)) 4px 8px); }
+.st-legend { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; margin-top: 8px; }
+.st-chip { display: flex; align-items: center; gap: 9px; min-width: 0; padding: 8px 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--text); font: inherit; text-align: start; }
+button.st-chip { cursor: pointer; } button.st-chip:hover { border-color: color-mix(in srgb, var(--text) 25%, var(--line)); }
+.st-chip .v { margin-inline-start: auto; color: var(--muted); font: var(--fs-small) var(--mono-font); white-space: nowrap; }
+.st-chip .go { color: var(--faint); }
+.st-mac { display: flex; align-items: center; gap: 16px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--muted); }
+.st-mac b { color: var(--text); font-weight: 600; }
+.st-drive { flex: none; display: flex; align-items: stretch; width: 72px; height: 28px; padding: 4px; border: 1.5px solid var(--line); border-radius: 7px; }
+.st-drive i { display: block; width: 22px; border-radius: 3px; background: var(--blue); }
 .st-bar { width: 100%; height: 6px; border-radius: 9px; background: var(--raised); overflow: hidden; }
 .st-bar span { display: block; height: 100%; background: var(--blue); }
 .st-opts { display: grid; gap: 8px; margin-top: 4px; }
@@ -3672,6 +3694,17 @@ function openDetailLogs(id) {
 }
 /* A container's section: Compose for a project's, Containers for the rest. Its page opens there. */
 const ctrHome = (c) => (c?.Labels?.["com.docker.compose.project"] ? "compose" : "containers");
+/* Each container's Terminal commands, kept while the window is open (capped at TERM_HISTORY_MAX) and pruned when the container is removed. */
+const TERM_HISTORY_MAX = 200;
+const termHistories = new Map();
+function pruneTermHistories() {
+  if (!termHistories.size) return;
+  const keep = new Set(ui.containers.map((c) => c.Id));
+  if (ui.detail?.id) keep.add(ui.detail.id);
+  for (const id of termHistories.keys()) {
+    if (!keep.has(id)) termHistories.delete(id);
+  }
+}
 function openDetail(id) {
   const c = ui.containers.find((x) => x.Id === id);
   if (!c) return;
@@ -3680,10 +3713,13 @@ function openDetail(id) {
   if (ui.view !== ctrHome(c)) { const nav = navState(), was = nav.going; nav.going = true; try { show(ctrHome(c)); } finally { nav.going = was; } }
   closeDetail();
   const name = c.Names[0].replace(/^\//, "");
+  let history = termHistories.get(id);
+  if (!history) { history = []; termHistories.set(id, history); }
   ui.detail = { id, name, tab: "overview", info: null, logsOn: false, follow: true, logNewest: false, logFilter: "", logLevel: "",
-                term: { history: [], at: -1, user: "", host: "", cwd: "", probed: false, follow: true }, files: { path: "/", entries: null, selected: null, preview: null } };
+                term: { history, at: history.length, user: "", host: "", cwd: "", probed: false, follow: true }, files: { path: "/", entries: null, selected: null, preview: null } };
   logEl.textContent = ""; logEl._shown = 0;
   termEl.querySelector("#term-out").textContent = "";
+  termEl.querySelector("#term-in").value = "";
   ui.partial = { false: "", true: "" }; ui.logN = 0;
   ui.detail.stats = [];
   statsEl.innerHTML = "";
@@ -3943,7 +3979,9 @@ function probePrompt() {
 
 function runCommand(cmd) {
   const d = ui.detail, out = $("term-out") ?? termEl.querySelector("#term-out");
+  termHistories.set(d.id, d.term.history);
   d.term.history.push(cmd);
+  while (d.term.history.length > TERM_HISTORY_MAX) d.term.history.shift();
   d.term.at = d.term.history.length;
   const block = document.createElement("div"), path = wrapped(d.term, cmd);
   // The reply names the command it ran, so it finds its own block even when a later one finished first.
@@ -4007,7 +4045,7 @@ termEl.querySelector("#term-form").addEventListener("submit", (ev) => {
   const cmd = input.value.trim();
   scrollTermToPrompt();
   if (!cmd) return;
-  if (cmd === "clear") { termEl.querySelector("#term-out").textContent = ""; input.value = ""; scrollTermToPrompt(); return; }
+  if (cmd === "clear") { if (ui.detail?.term) ui.detail.term.at = ui.detail.term.history.length; termEl.querySelector("#term-out").textContent = ""; input.value = ""; scrollTermToPrompt(); return; }
   runCommand(cmd);
   input.value = "";
 });
@@ -5194,7 +5232,55 @@ function storagePruneRow(moving) {
   const ctl = ui.stPruning
     ? `<span class="st-acts"><span class="hbusy"><i class="hspin"></i>${tr("Cleaning up…")}</span></span>`
     : `<span class="st-acts"><button class="btn" data-stprune${moving || !hasUnused ? " disabled" : ""}>${tr("Clean up…")}</button></span>`;
-  return `<div class="pref st-pref"><span class="t">${tr("Unused Docker data")}</span><span class="d num">${d}</span>${ctl}</div>`;
+  return `<div class="pref st-pref"><span class="t st-t"><i class="st-sw st-k-unused"></i><span>${tr("Unused Docker data")}</span></span><span class="d num">${d}</span>${ctl}</div>`;
+}
+
+/* Settings › Storage: one bar of what uses Kiri's space, from the engine's
+   system df (GET /kiri/disk-usage, which never wakes the VM). "Unused" is what
+   Clean up removes: untagged images, stopped containers' changes and build
+   cache. "Other" is the rest of the VM disk: Kiri's own files and logs. */
+function storageParts(s) {
+  const df = ui.diskUsage;
+  if (!df || typeof df.LayersSize !== "number") return null;
+  const n = (x) => (typeof x === "number" && x > 0 ? x : 0);
+  const untagged = (i) => !(i.RepoTags || []).some((t) => t && t !== "<none>:<none>" && !t.startsWith("sha256:"));
+  const unusedImg = (df.Images || []).filter(untagged).reduce((a, i) => a + Math.max(0, n(i.Size) - n(i.SharedSize)), 0);
+  const ctrs = df.Containers || [];
+  const running = ctrs.filter((c) => c.State === "running").reduce((a, c) => a + n(c.SizeRw), 0);
+  const stopped = ctrs.filter((c) => c.State !== "running").reduce((a, c) => a + n(c.SizeRw), 0);
+  const vols = (df.Volumes || []).reduce((a, v) => a + n(v.UsageData?.Size), 0);
+  const cache = (df.BuildCache || []).reduce((a, b) => a + n(b.Size), 0);
+  const parts = [
+    { k: "img", label: tr("Images"), bytes: Math.max(0, n(df.LayersSize) - unusedImg), view: "images" },
+    { k: "ctr", label: tr("Containers"), bytes: running, view: "containers" },
+    { k: "vol", label: tr("Volumes"), bytes: vols, view: "volumes" },
+    { k: "unused", label: tr("Unused"), bytes: unusedImg + stopped + cache },
+  ];
+  const known = parts.reduce((a, p) => a + p.bytes, 0);
+  const inVm = !LINUX && typeof s.disk_in_use === "number" ? s.disk_in_use : null;
+  const total = inVm != null ? Math.max(inVm, known) : known;
+  if (total > known) parts.push({ k: "other", label: tr("Other"), bytes: total - known });
+  return total > 0 ? { total, parts } : null;
+}
+function storageUsage(s) {
+  const u = storageParts(s);
+  if (!u) return "";
+  const bar = u.parts.filter((p) => p.bytes > 0).map((p) => `<span class="st-k-${p.k}" style="width:${((p.bytes / u.total) * 100).toFixed(2)}%" title="${esc(p.label)} · ${size(p.bytes)}"></span>`).join("");
+  const label = u.parts.filter((p) => p.bytes > 0).map((p) => `${p.label} ${size(p.bytes)}`).join(", ");
+  const chips = u.parts.map((p) => {
+    const inner = `<i class="st-sw st-k-${p.k}"></i><span>${esc(p.label)}</span><span class="v">${size(p.bytes)}</span>`;
+    return p.view ? `<button class="st-chip" data-stview="${p.view}">${inner}<span class="go" aria-hidden="true">›</span></button>` : `<span class="st-chip">${inner}</span>`;
+  }).join("");
+  const mac = !LINUX && typeof s.disk_host === "number"
+    ? `<div class="st-mac"><span class="st-drive" aria-hidden="true"><i></i></span><span>${tr("On {os}, Kiri takes only {size}: the VM disk grows as it fills, and gives space back when you reclaim it.", { os: OS, size: `<b>${size(s.disk_host)}</b>` })}${s.free != null ? ` · ${tr("{size} free", { size: size(s.free) })}` : ""}</span></div>`
+    : "";
+  return `<div class="st-use">
+    <div class="st-use-hd"><span class="st-use-n num">${size(u.total)}</span><span class="muted">${tr("used by Kiri")}</span></div>
+    <div class="st-use-bar" role="img" aria-label="${esc(label)}">${bar}</div>
+    <div class="st-scale" aria-hidden="true">${[0, 0.25, 0.5, 0.75, 1].map((f) => `<span>${f ? size(u.total * f) : "0"}</span>`).join("")}</div>
+    <div class="st-legend">${chips}</div>
+    ${mac}
+  </div>`;
 }
 
 function storagePane() {
@@ -5225,6 +5311,12 @@ function storagePane() {
   </div>` : "";
   return `<div class="pane"><h3>${tr("Storage")}</h3>
     ${unavail ? storageUnavailableBox(s, false) : ""}
+    ${!unavail ? storageUsage(s) : ""}
+    ${progressBox}
+    ${errBox}
+    ${oldRow}
+    ${!unavail ? storageDiskRow(s, moving) : ""}
+    ${!unavail ? storagePruneRow(moving) : ""}
     <div class="pref st-pref">
       <span class="t st-t"><span>${tr("Storage location")}</span>${badge}</span>
       <span class="d"><span class="mono st-path">${esc(s.path || "")}</span>${stats ? `<span class="st-meta">${stats}</span>` : ""}</span>
@@ -5234,11 +5326,6 @@ function storagePane() {
       </span>
     </div>
     ${s.env ? `<p class="muted">${tr("{var} sets Kiri's storage location, so it can't be changed here.", { var: `<span class="mono">KIRI_DATA_DIR</span>` })}</p>` : ""}
-    ${progressBox}
-    ${errBox}
-    ${oldRow}
-    ${!unavail ? storageDiskRow(s, moving) : ""}
-    ${!unavail ? storagePruneRow(moving) : ""}
     <p class="muted">${tr("Images, containers, and volumes live in this folder. External drives must use a native filesystem (APFS on macOS, ext4/xfs/btrfs on Linux, NTFS on Windows); FAT and exFAT drives aren't supported.")}</p>
   </div>`;
 }
@@ -5478,7 +5565,7 @@ function show(view) {
   if (view === "compose") { cmp.open = null; cmp.asked = 0; cmpAsk(); }
   if (view === "usb") usbPoll();
   if (view === "share") { send("shares"); send("shareusage"); shPoll(); }
-  if (view === "settings") { if (!fontLists.families.length) send("fonts"); send("about"); send("logins"); send("resources"); send("storage"); send("dockersock"); send("proxy"); send("vmnet"); send("buildersettings"); send("nativebuild"); send("shellpath"); send("registryconfig"); send("routerports"); if (!ui.imp.sources) send("importsources"); if (prefs.tab === "diagnostics") diagOpen(); }
+  if (view === "settings") { if (!fontLists.families.length) send("fonts"); send("about"); send("logins"); send("resources"); send("storage"); send("diskusage"); send("dockersock"); send("proxy"); send("vmnet"); send("buildersettings"); send("nativebuild"); send("shellpath"); send("registryconfig"); send("routerports"); if (!ui.imp.sources) send("importsources"); if (prefs.tab === "diagnostics") diagOpen(); }
   render();
   // From the top, as a container's or pod's page opens: leaving a page scrolled
   // down (a long Terminal or Logs tab) otherwise opened the next view below its rows.
@@ -7282,8 +7369,8 @@ const blSpan = (a, b) => (a && b ? Date.parse(b) - Date.parse(a) : a ? Date.now(
 const blInternal = (name) => !/^\[([^\]]* )?\d+\/\d+\]/.test(name || "");
 function pickBuild(b) {
   ui.bl.sel = b; ui.bl.d = null; ui.bl.open = new Set(); ui.bl.confirm = null; ui.bl.layers = null; ui.bl.plat = null; ui.bl.asking = b.id;
-  send("build", { name: b.builder, id: b.id });
-  if (ui.bl.tab === "layers" || ui.bl.tab === "security") send("buildlayers", { name: b.builder, id: b.id });
+  send("build", { name: b.builder, source: b.source, id: b.id });
+  if (ui.bl.tab === "layers" || ui.bl.tab === "security") send("buildlayers", { name: b.builder, source: b.source, id: b.id });
 }
 
 function renderBuilds() {
@@ -7306,11 +7393,11 @@ function renderBuilds() {
   if (listEl.getAttribute("aria-label") !== listLabel) listEl.setAttribute("aria-label", listLabel);
   const listHtml = items.length ? items.map((x) => {
     const k = blKind(x.status);
-    return `<button class="bl-item" role="option" data-key="${esc(x.id)}" data-bl="${esc(x.id)}" aria-selected="${b.sel?.id === x.id}">
+    return `<button class="bl-item" role="option" data-key="${esc((x.source || "") + ":" + x.id)}" data-bl="${esc(x.id)}" data-blsrc="${esc(x.source || "")}" aria-selected="${b.sel?.id === x.id && (b.sel?.source || "") === (x.source || "")}">
       <span class="bl-st ${k}" title="${tr(blWord[k])}">${k === "run" ? '<i class="spin"></i>' : BL_ICON(k === "ok" ? "checkcircle" : k === "fail" ? "xcircle" : "minus")}</span>
       <span class="bl-txt"><b>${esc(x.name || x.id)}</b><small>${blDur(blSpan(x.started, x.completed))}${x.started ? ` · ${ago(Date.parse(x.started) / 1000)}` : ""}</small></span></button>`;
   }).join("") : `<p class="bl-none">${tr("No build matches.")}</p>`;
-  const selId = b.sel?.id || "", sameBuild = selId === detailEl._buildId;
+  const selId = b.sel?.id || "", selKey = b.sel ? `${b.sel.source || ""}:${b.sel.id}` : "", sameBuild = selKey === detailEl._buildId;
   if (listHtml !== listEl._html && !(sameBuild && hasSelectionIn(listEl))) {
     const lTop = listEl.scrollTop, focusBl = document.activeElement?.closest?.(".bl-item")?.dataset.bl;
     morph(listEl, listHtml);
@@ -7321,7 +7408,7 @@ function renderBuilds() {
     }
   }
   const tab = ["layers", "security"].includes(b.tab) ? b.tab : "steps";
-  const stateKey = `${selId}|${tab}|${b.steps}|${b.internal ? 1 : 0}|${b.confirm || ""}|${b.plat || ""}|${[...b.open].join("\0")}|${ui.scanf.sev}|${ui.scanf.fix ? 1 : 0}|${ui.scanf.own ? 1 : 0}`;
+  const stateKey = `${selKey}|${tab}|${b.steps}|${b.internal ? 1 : 0}|${b.confirm || ""}|${b.plat || ""}|${[...b.open].join("\0")}|${ui.scanf.sev}|${ui.scanf.fix ? 1 : 0}|${ui.scanf.own ? 1 : 0}`;
   if (sameBuild && stateKey === detailEl._stateKey && hasSelectionIn(detailEl)) return;
   const detailHtml = buildDetail();
   if (sameBuild && detailHtml === detailEl._html && (detailEl.childElementCount > 0 || !detailHtml)) {
@@ -7357,7 +7444,7 @@ function renderBuilds() {
   }
   detailEl._html = detailHtml;
   detailEl._stateKey = stateKey;
-  detailEl._buildId = selId;
+  detailEl._buildId = selKey;
 }
 
 function buildDetail() {
@@ -7413,7 +7500,7 @@ function buildDetail() {
     <button role="tab" data-bltab="security" aria-selected="${tab === "security"}">${tr("Security")}</button>
   </div>`;
   const pane = tab === "security" ? blSecurity() : tab === "layers" ? blLayers()
-    : `${bar}<div class="bl-steps" data-key="bl-steps">${rows || `<p class="bl-none">${tr("No steps here.")}</p>`}</div>`;
+    : `${bar}<div class="bl-steps" data-key="bl-steps">${rows || (d.waiting ? `<div class="bl-loading muted">${esc(d.waiting)}</div>` : `<p class="bl-none">${tr("No steps here.")}</p>`)}</div>`;
   return `${head}${meta}${err}${warnList}${tabs}${pane}`;
 }
 
@@ -7421,6 +7508,7 @@ function buildDetail() {
 // config BuildKit keeps with the build. Biggest first is one click away.
 function blLayers() {
   const L = ui.bl.layers;
+  if (L && !L.error && L.unavailable) return `<p class="bl-none">${esc(L.unavailable)}</p>`;
   if (L && !L.error && !L.images?.length) return `<p class="bl-none">${tr("This build made no image: it failed before exporting, or its output was the cache only.")}</p>`;
   return layersView(L, ui.bl.plat, { own: tr("Added by this build"), base: tr("From the base image") });
 }
@@ -7471,6 +7559,7 @@ function blSecurity() {
   const L = ui.bl.layers;
   if (!L) return `<div class="bl-loading muted">${tr("Reading the image…")}</div>`;
   if (L.error) return `<p class="bl-none">${esc(L.error)}</p>`;
+  if (L.unavailable) return `<p class="bl-none">${esc(L.unavailable)}</p>`;
   if (!L.images?.length) return `<p class="bl-none">${tr("This build made no image to scan: it failed before exporting, or its output was the cache only.")}</p>`;
   const im = L.images.find((i) => i.platform === ui.bl.plat) || L.images[0];
   const img = ui.images.find((i) => i.Id === im.config_digest);
@@ -7623,10 +7712,12 @@ document.addEventListener("submit", (ev) => {
 document.addEventListener("click", (ev) => {
   const t = (q) => ev.target.closest(q), b = ui.bl;
   let el;
-  if ((el = t("[data-bl]"))) { const x = b.items.find((i) => i.id === el.dataset.bl); if (x && x.id !== b.sel?.id) { pickBuild(x); renderBuilds(); } }
+  if ((el = t("[data-bl]"))) { const x = b.items.find((i) => i.id === el.dataset.bl && (!el.dataset.blsrc || (i.source || "") === el.dataset.blsrc)); if (x && (x.id !== b.sel?.id || (x.source || "") !== (b.sel?.source || ""))) { pickBuild(x); renderBuilds(); } }
   else if ((el = t("[data-bltab]"))) {
     b.tab = el.dataset.bltab;
-    if ((b.tab === "layers" || b.tab === "security") && b.sel && b.layers?.id !== b.sel.id) send("buildlayers", { name: b.sel.builder, id: b.sel.id });
+    if ((b.tab === "layers" || b.tab === "security") && b.sel && (b.layers?.id !== b.sel.id || (b.layers?.source || "") !== (b.sel.source || ""))) {
+      send("buildlayers", { name: b.sel.builder, source: b.sel.source, id: b.sel.id });
+    }
     renderBuilds();
   }
   else if ((el = t("[data-blplat]"))) { b.plat = el.dataset.blplat; renderBuilds(); }
@@ -7640,7 +7731,7 @@ document.addEventListener("click", (ev) => {
     const a = el.dataset.blrm;
     if (a === "ask") b.confirm = b.sel?.id;
     else if (a === "no") b.confirm = null;
-    else if (b.sel) { send("rmbuild", { name: b.sel.builder, id: b.sel.id }); b.items = b.items.filter((x) => x.id !== b.sel.id); b.sel = null; b.d = null; b.confirm = null; if (b.items[0]) pickBuild(b.items[0]); }
+    else if (b.sel) { send("rmbuild", { name: b.sel.builder, source: b.sel.source, id: b.sel.id }); b.items = b.items.filter((x) => x.id !== b.sel.id || (x.source || "") !== (b.sel.source || "")); b.sel = null; b.d = null; b.layers = null; b.plat = null; b.asking = null; b.confirm = null; if (b.items[0]) pickBuild(b.items[0]); }
     render();
   }
 });
@@ -9390,6 +9481,7 @@ window.kiri = {
         fixWatch();
         if (ui.view === "compose") cmpAsk();
         render();
+        if (Array.isArray(e.containers) && (e.containers.length > 0 || ui.vm === "running")) pruneTermHistories();
         paintEngine();
         if (ui.openAfter && ui.containers.some((c) => c.Id === ui.openAfter)) { openDetail(ui.openAfter); ui.openAfter = null; openedTab(); }
         break;
@@ -9543,11 +9635,18 @@ window.kiri = {
         const b = ui.bl;
         // Two builders can share one BuildKit (kiri and kiri-build): its builds come once per builder, and are one build.
         const seen = new Set();
-        b.items = (e.builds || b.items || []).filter((x) => !seen.has(x.id) && seen.add(x.id)); b.error = e.error || "";
-        const sel = b.sel && b.items.find((x) => x.id === b.sel.id);
+        b.items = (e.builds || b.items || []).filter((x) => { const k = `${x.source || ""}:${x.id}`; return !seen.has(k) && seen.add(k); }); b.error = e.error || "";
+        const sel = b.sel && b.items.find((x) => x.id === b.sel.id && (x.source || "") === (b.sel.source || ""));
         if (!sel && b.items.length) pickBuild(b.items[0]);
         // One ask at a time for a running build: each reads its log for a moment (#923).
-        else if (sel && (sel.status !== b.sel.status || (blKind(sel.status) === "run" && b.asking !== sel.id))) { b.sel = sel; b.asking = sel.id; send("build", { name: sel.builder, id: sel.id }); }
+        else if (sel && (sel.status !== b.sel.status || (blKind(sel.status) === "run" && b.asking !== sel.id))) {
+          const finishedNow = blKind(b.sel.status) === "run" && blKind(sel.status) !== "run";
+          b.sel = sel; b.asking = sel.id; send("build", { name: sel.builder, source: sel.source, id: sel.id });
+          if (finishedNow) {
+            b.layers = null;
+            if (b.tab === "layers" || b.tab === "security") send("buildlayers", { name: sel.builder, source: sel.source, id: sel.id });
+          }
+        }
         if (ui.view === "builds") render(); else if ($("n-builds")) $("n-builds").textContent = b.items.length;
         break;
       }
@@ -9563,8 +9662,14 @@ window.kiri = {
       }
       case "scanhistory": { const x = ui.scans.get(e.name) || {}; x.history = e.scans || []; x.histErr = e.error || null; ui.scans.set(e.name, x); rerenderScan(); break; }
       case "imagelayers": if (ui.imgd?.name === e.name) { ui.imgd.layers = e; if (ui.view === "images") render(); } break;
-      case "buildlayers": if (ui.bl.sel?.id === e.id) { ui.bl.layers = e; if (ui.view === "builds") renderBuilds(); } break;
-      case "build": if (ui.bl.asking === e.id) ui.bl.asking = null; if (ui.bl.sel?.id === e.id) { ui.bl.d = e; if (ui.view === "builds") renderBuilds(); } break;
+      case "buildlayers": if (ui.bl.sel?.id === e.id && (!e.source || (ui.bl.sel?.source || "") === e.source)) {
+        if (e.status && blKind(e.status) === "run" && blKind(ui.bl.sel.status) !== "run") break;
+        ui.bl.layers = e; if (ui.view === "builds") renderBuilds();
+      } break;
+      case "build":
+        if (ui.bl.asking === e.id && (!e.source || (ui.bl.sel?.source || "") === e.source)) ui.bl.asking = null;
+        if (ui.bl.sel?.id === e.id && (!e.source || (ui.bl.sel?.source || "") === e.source)) { ui.bl.d = e; if (ui.view === "builds") renderBuilds(); }
+        break;
       case "usedcontext": ui.ctxSwitching = false; if (e.error) toast("error", tr("Couldn't switch docker: {error}", { error: e.error })); if (ui.view === "settings") render(); break;
       case "importsources": ui.imp.sources = e.sources; { const s = e.sources.find((x) => x.id === ui.imp.source) || e.sources.find((x) => x.running && x.id === ui.status?.context) || e.sources.find((x) => x.running) || e.sources[0]; if (s) { ui.imp.source = s.id; if (s.running) send("inventory", { name: s.id }); } } if (ui.view === "settings") render(); break;
       case "inventory": ui.imp.inv = e; if (ui.view === "settings") render(); renderImportStrip(); drawImportModal(); break;
@@ -9615,7 +9720,7 @@ window.kiri = {
         break;
       }
       case "storagereclaimed":
-        ui.stReclaiming = false;
+        ui.stReclaiming = false; send("diskusage");
         if (ui.restarting?.kind === "reclaim") stopRestartOverlay();
         if (e.error) {
           toast("error", tr("Couldn't reclaim disk space: {error}", { error: e.error }));
@@ -9628,8 +9733,9 @@ window.kiri = {
         }
         if (ui.view === "settings") render();
         break;
+      case "diskusage": ui.diskUsage = e.error ? null : e; if (ui.view === "settings") render(); break;
       case "storagepruned":
-        ui.stPruning = false;
+        ui.stPruning = false; send("diskusage");
         if (e.error) {
           toast("error", tr("Couldn't clean up unused Docker data: {error}", { error: e.error }));
         } else {
@@ -9694,7 +9800,8 @@ $("content").addEventListener("click", (ev) => {
   let el;
   // A click on a resize edge, or the one that ends a drag, doesn't sort.
   if (t(".col-resize") || Date.now() - (ui.resizedAt || 0) < 300) return;
-  if ((el = t("[data-pull]"))) pullRef(el.dataset.pull);
+  if ((el = t("[data-stview]"))) show(el.dataset.stview);
+  else if ((el = t("[data-pull]"))) pullRef(el.dataset.pull);
   else if ((el = t("[data-pretry]"))) pullRef(el.dataset.pretry);
   else if ((el = t("[data-pcancel]"))) cancelPull(el.dataset.pcancel);
   else if ((el = t("[data-pdismiss]"))) { ui.pulls.delete(el.dataset.pdismiss); ui.signin.delete(`pull:${el.dataset.pdismiss}`); render(); }
@@ -9743,7 +9850,7 @@ $("content").addEventListener("click", (ev) => {
   else if ((el = t("[data-g]"))) projectAsk(el.dataset.project, el.dataset.g);
   else if ((el = t("[data-group]"))) toggleGroup(el);
   else if (composeClick(t)) {}
-  else if ((el = t("[data-stab]"))) { prefs.tab = el.dataset.stab; if (prefs.tab === "about") { send("about"); send("nativebuild"); } if (prefs.tab === "storage") send("storage"); if (prefs.tab === "network") { send("proxy"); send("dockersock"); send("vmnet"); } if (prefs.tab === "builds") { send("buildwith"); send("buildersettings"); send("nativebuild"); } if (prefs.tab === "appearance") send("shellpath"); if (prefs.tab === "registries") { send("logins"); send("registryconfig"); } if (prefs.tab === "diagnostics") diagOpen(); render(); }
+  else if ((el = t("[data-stab]"))) { prefs.tab = el.dataset.stab; if (prefs.tab === "about") { send("about"); send("nativebuild"); } if (prefs.tab === "storage") { send("storage"); send("diskusage"); } if (prefs.tab === "network") { send("proxy"); send("dockersock"); send("vmnet"); } if (prefs.tab === "builds") { send("buildwith"); send("buildersettings"); send("nativebuild"); } if (prefs.tab === "appearance") send("shellpath"); if (prefs.tab === "registries") { send("logins"); send("registryconfig"); } if (prefs.tab === "diagnostics") diagOpen(); render(); }
   else if (t("[data-stpick]")) { ui.stErr = ""; send("storagepick"); }
   else if (t("[data-streclaim]")) {
     if (WIN) {

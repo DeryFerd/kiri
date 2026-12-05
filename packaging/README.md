@@ -69,11 +69,13 @@ distro). What the packages do:
   `DOCKER_HOST`, `DOCKER_CONTEXT` or a context of your own says otherwise.
 - The x86-64 full package also has the window: `/usr/lib/kiri/kiri-window`
   (kiri built with `--features window`, linking GTK 3 and WebKitGTK 4.1, so
-  the package depends on them and on the build machine's glibc, Ubuntu
-  24.04's in CI), its launcher in the app menu and the icons. `kiri ui`
-  starts it; where it isn't installed (kiri-lite, the arm64 packages, which
-  zig cross-compiles), `kiri ui` says so. `linux-build.sh` builds the window
-  for its own machine's architecture when `libwebkit2gtk-4.1-dev` is there.
+  the package depends on the window binary's glibc floor and recommends GTK 3
+  and WebKitGTK 4.1), its launcher in the app menu and the icons. `kiri ui`
+  starts it, or says which GTK and WebKitGTK packages to install when those
+  shared libraries are absent; where the window isn't packaged (kiri-lite, and
+  the arm64 packages, which zig cross-compiles), `kiri ui` says so. `linux-build.sh`
+  builds the window for its own machine's architecture when
+  `libwebkit2gtk-4.1-dev` is there.
 - Upgrading the package restarts a running engine on the new version, as
   the Mac and Windows apps do after an update: running containers stop, and
   those with a restart policy start again.

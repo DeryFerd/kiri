@@ -20,6 +20,18 @@ pub(crate) mod singleflight;
 /// Kiri's BuildKit builder, a docker-container one on Kiri's context.
 pub const BUILDER: Name = Name("kiri-build", "kiri-dev-build");
 
+/// Kiri's native builder (`kiri build` / Forge), tracked by the daemon.
+pub const FORGE_BUILDER: &str = "forge";
+pub const FORGE_SOURCE: &str = "forge";
+pub const BUILDKIT_SOURCE: &str = "buildx";
+
+const LIST_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+type ListCache = std::sync::Mutex<Option<(std::time::Instant, String, Vec<Value>)>>;
+
+static FORGE_LIST_CACHE: ListCache = std::sync::Mutex::new(None);
+static BUILDKIT_LIST_CACHE: ListCache = std::sync::Mutex::new(None);
+
 /// Time limit for polled `docker buildx` list queries so a hung subprocess
 /// cannot wedge the Builds view (#1016).
 const BUILDX_POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -403,7 +415,7 @@ fn list_from(builders: Vec<String>, primary: &str, mut history: impl FnMut(&str)
                 continue;
             }
             all.push(json!({
-                "builder": b, "id": id, "name": r["name"], "status": r["status"],
+                "builder": b, "source": BUILDKIT_SOURCE, "id": id, "name": r["name"], "status": r["status"],
                 "started": r["created_at"], "completed": r["completed_at"],
                 "steps": r["total_steps"], "done": r["completed_steps"], "cached": r["cached_steps"],
             }));
@@ -414,13 +426,120 @@ fn list_from(builders: Vec<String>, primary: &str, mut history: impl FnMut(&str)
     all
 }
 
-/// The newest builds first, from every builder: {builder, id, name, status,
-/// started, completed, steps, cached}. Multiple builder aliases sharing one
-/// BuildKit container are deduplicated by build `id`, preferring `BUILDER`.
+fn merge_lists(forge: Vec<Value>, buildkit: Vec<Value>) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    let mut running = Vec::new();
+    let mut finished = Vec::new();
+    for item in forge.into_iter().chain(buildkit) {
+        let src = item["source"].as_str().unwrap_or(BUILDKIT_SOURCE);
+        let id = item["id"].as_str().unwrap_or_default();
+        if id.is_empty() || !seen.insert(format!("{src}\0{id}")) {
+            continue;
+        }
+        if is_running_status(item["status"].as_str()) {
+            running.push(item);
+        } else {
+            finished.push(item);
+        }
+    }
+    running.sort_by(|a, b| b["started"].as_str().cmp(&a["started"].as_str()));
+    finished.sort_by(|a, b| b["started"].as_str().cmp(&a["started"].as_str()));
+    finished.truncate(300usize.saturating_sub(running.len()));
+    running.extend(finished);
+    running.sort_by(|a, b| b["started"].as_str().cmp(&a["started"].as_str()));
+    running
+}
+
+fn valid_cached_rows(
+    slot: &mut Option<(std::time::Instant, String, Vec<Value>)>,
+    now: std::time::Instant,
+    ttl: std::time::Duration,
+    ctx: &str,
+) -> Option<Vec<Value>> {
+    match slot.as_ref() {
+        Some((at, cached_ctx, rows)) if cached_ctx == ctx && now.saturating_duration_since(*at) <= ttl => {
+            Some(rows.clone())
+        }
+        Some(_) => {
+            *slot = None;
+            None
+        }
+        None => None,
+    }
+}
+
+fn list_with_caches_at(
+    forge_cache: &ListCache,
+    buildkit_cache: &ListCache,
+    now: std::time::Instant,
+    ttl: std::time::Duration,
+    ctx: &str,
+    fetch_forge: impl FnOnce() -> io::Result<Vec<Value>>,
+    fetch_buildkit: impl FnOnce() -> io::Result<Vec<Value>>,
+) -> io::Result<Vec<Value>> {
+    let forge_res = fetch_forge();
+    let buildkit_res = fetch_buildkit();
+    let mut fc = forge_cache.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bc = buildkit_cache.lock().unwrap_or_else(|e| e.into_inner());
+    match (forge_res, buildkit_res) {
+        (Ok(f), Ok(b)) => {
+            *fc = Some((now, ctx.to_owned(), f.clone()));
+            *bc = Some((now, ctx.to_owned(), b.clone()));
+            Ok(merge_lists(f, b))
+        }
+        (Ok(f), Err(e)) => {
+            *fc = Some((now, ctx.to_owned(), f.clone()));
+            if let Some(b) = valid_cached_rows(&mut bc, now, ttl, ctx) {
+                return Ok(merge_lists(f, b));
+            }
+            if !f.is_empty() {
+                return Ok(merge_lists(f, Vec::new()));
+            }
+            Err(e)
+        }
+        (Err(e), Ok(b)) => {
+            *bc = Some((now, ctx.to_owned(), b.clone()));
+            if let Some(f) = valid_cached_rows(&mut fc, now, ttl, ctx) {
+                return Ok(merge_lists(f, b));
+            }
+            if !b.is_empty() {
+                return Ok(merge_lists(Vec::new(), b));
+            }
+            Err(e)
+        }
+        (Err(_), Err(e)) => Err(e),
+    }
+}
+
+fn normalize_forge_list(v: Value) -> Vec<Value> {
+    let mut arr = v.as_array().cloned().unwrap_or_default();
+    for item in &mut arr {
+        if item.get("source").and_then(Value::as_str).is_none() {
+            item["source"] = json!(FORGE_SOURCE);
+        }
+    }
+    arr
+}
+
+/// The newest builds first, from Forge and every BuildKit builder:
+/// {builder, source, id, name, status, started, completed, steps, done, cached}.
+/// Multiple builder aliases sharing one BuildKit container are deduplicated by
+/// build `id`, preferring `BUILDER`.
 pub fn list() -> io::Result<Vec<Value>> {
-    Ok(list_from(builders()?, BUILDER.get(), |b| {
-        buildx(&["history", "ls", "--builder", b, "--format", "json"]).ok().map(|(out, _)| out)
-    }))
+    list_with_caches_at(
+        &FORGE_LIST_CACHE,
+        &BUILDKIT_LIST_CACHE,
+        std::time::Instant::now(),
+        LIST_CACHE_TTL,
+        CONTEXT.get(),
+        || crate::client::get_background("/kiri/builds").map(normalize_forge_list),
+        || {
+            let found = builders()?;
+            Ok(list_from(found, BUILDER.get(), |b| {
+                buildx(&["history", "ls", "--builder", b, "--format", "json"]).ok().map(|(out, _)| out)
+            }))
+        },
+    )
 }
 
 fn valid_build_ref(builder: &str, id: &str) -> bool {
@@ -431,11 +550,23 @@ fn is_running_status(status: Option<&str>) -> bool {
     status.is_some_and(|s| s.eq_ignore_ascii_case("running"))
 }
 
+fn is_forge_source(source: &str) -> bool {
+    source == FORGE_SOURCE
+}
+
 /// One build: the record, its steps in the order they ran (each with its
 /// start, end, cached, error and output) and its warnings.
+#[cfg(test)]
 pub fn detail(builder: &str, id: &str) -> io::Result<Value> {
+    detail_for(BUILDKIT_SOURCE, builder, id)
+}
+
+pub fn detail_for(source: &str, builder: &str, id: &str) -> io::Result<Value> {
     if !valid_build_ref(builder, id) {
         return Err(io::Error::other("not a build"));
+    }
+    if is_forge_source(source) {
+        return crate::client::get_background(&format!("/kiri/builds/{id}"));
     }
     let (info, _) = buildx(&["history", "inspect", "--builder", builder, id, "--format", "json"])?;
     let info: Value = serde_json::from_str(&info).map_err(io::Error::other)?;
@@ -520,7 +651,7 @@ fn detail_from(builder: &str, id: &str, info: &Value, running_logs: impl FnOnce(
         .collect();
     let error = &info["Error"];
     Ok(json!({
-        "builder": builder, "id": id,
+        "builder": builder, "source": BUILDKIT_SOURCE, "id": id,
         "name": info["Name"], "status": info["Status"], "started": info["StartedAt"], "completed": info["CompletedAt"],
         "context": info["Context"], "dockerfile": info["Dockerfile"],
         "total": info["NumTotalSteps"], "done": info["NumCompletedSteps"], "cached": info["NumCachedSteps"],
@@ -535,9 +666,17 @@ fn detail_from(builder: &str, id: &str, info: &Value, running_logs: impl FnOnce(
 /// instruction that made each, whether it came from the base image) and its
 /// config, read from the manifest and config BuildKit keeps with the record.
 /// Builds that made no image (cache only, or failed) have none.
+#[cfg(test)]
 pub fn layers(builder: &str, id: &str) -> io::Result<Value> {
+    layers_for(BUILDKIT_SOURCE, builder, id)
+}
+
+pub fn layers_for(source: &str, builder: &str, id: &str) -> io::Result<Value> {
     if !valid_build_ref(builder, id) {
         return Err(io::Error::other("not a build"));
+    }
+    if is_forge_source(source) {
+        return crate::client::get_background(&format!("/kiri/builds/{id}/layers"));
     }
     let (info, _) = buildx(&["history", "inspect", "--builder", builder, id, "--format", "json"])?;
     let info: Value = serde_json::from_str(&info).map_err(io::Error::other)?;
@@ -557,6 +696,15 @@ pub fn layers(builder: &str, id: &str) -> io::Result<Value> {
         ])?;
         serde_json::from_str(&out).map_err(io::Error::other)
     };
+    Ok(layers_from(builder, id, &info, attachment))
+}
+
+fn layers_from(
+    builder: &str,
+    id: &str,
+    info: &Value,
+    mut attachment: impl FnMut(&str) -> io::Result<Value>,
+) -> Value {
     let mut images = Vec::new();
     for a in info["Attachments"].as_array().into_iter().flatten() {
         if a["Type"] != "application/vnd.oci.image.manifest.v1+json" && a["Type"] != "application/vnd.docker.distribution.manifest.v2+json" {
@@ -567,7 +715,14 @@ pub fn layers(builder: &str, id: &str) -> io::Result<Value> {
         let config = manifest["config"]["digest"].as_str().and_then(|d| attachment(d).ok()).unwrap_or(Value::Null);
         images.push(image(&manifest, &config, a["Platform"].as_str()));
     }
-    Ok(json!({"builder": builder, "id": id, "images": images, "materials": info["Materials"]}))
+    json!({
+        "builder": builder,
+        "source": BUILDKIT_SOURCE,
+        "id": id,
+        "status": info["Status"],
+        "images": images,
+        "materials": info["Materials"],
+    })
 }
 
 /// An image in Kiri's store, pulled or built, the same way: read from the
@@ -654,12 +809,36 @@ pub(crate) fn image(manifest: &Value, config: &Value, platform: Option<&str>) ->
     })
 }
 
+fn evict_from_list_cache(cache: &ListCache, id: &str) {
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, _, rows)) = guard.as_mut() {
+        rows.retain(|r| r["id"].as_str() != Some(id));
+    }
+}
+
 /// Removes a build from the history.
+#[cfg(test)]
 pub fn remove(builder: &str, id: &str) -> io::Result<()> {
+    remove_for(BUILDKIT_SOURCE, builder, id)
+}
+
+pub fn remove_for(source: &str, builder: &str, id: &str) -> io::Result<()> {
     if !valid_build_ref(builder, id) {
         return Err(io::Error::other("not a build"));
     }
-    already_gone(buildx(&["history", "rm", "--builder", builder, id]).map(|_| ()), id, || listed(builder, id))
+    if is_forge_source(source) {
+        let r = crate::client::request("DELETE", &format!("/kiri/builds/{id}"), None)?;
+        if r.ok() || r.status == 404 {
+            evict_from_list_cache(&FORGE_LIST_CACHE, id);
+            return Ok(());
+        }
+        return Err(io::Error::other(r.error()));
+    }
+    let res = already_gone(buildx(&["history", "rm", "--builder", builder, id]).map(|_| ()), id, || listed(builder, id));
+    if res.is_ok() {
+        evict_from_list_cache(&BUILDKIT_LIST_CACHE, id);
+    }
+    res
 }
 
 /// A build another removal got to first (a second click, or several removed
@@ -1520,6 +1699,193 @@ mod tests {
         assert_eq!(err.to_string(), "cannot connect to the Docker daemon");
         assert!(!fresh_flag.load(std::sync::atomic::Ordering::Acquire));
         assert_eq!(read_calls().len(), calls_before + 1);
+    }
+
+    #[test]
+    fn forge_and_buildkit_lists_merge_newest_first_and_validate_ids() {
+        let forge = vec![json!({
+            "builder": FORGE_BUILDER,
+            "id": "f0123abcd",
+            "name": "app:dev",
+            "status": "Running",
+            "started": "2026-12-03T00:05:00Z",
+            "completed": null,
+            "steps": 3,
+            "done": 1,
+            "cached": 0,
+        })];
+        let buildkit = vec![
+            json!({
+                "builder": "kiri-build",
+                "id": "bk1",
+                "name": "web:1",
+                "status": "Completed",
+                "started": "2026-12-03T00:06:00Z",
+            }),
+            json!({
+                "builder": "kiri-build",
+                "id": "f0123abcd",
+                "name": "dup",
+                "status": "Completed",
+                "started": "2026-12-03T00:01:00Z",
+            }),
+        ];
+        let merged = merge_lists(forge, buildkit);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0]["id"], "bk1");
+        assert_eq!(merged[1]["id"], "f0123abcd");
+        assert_eq!(merged[1]["builder"], FORGE_BUILDER);
+        assert!(valid_build_ref(FORGE_BUILDER, "f0123abcd"));
+    }
+
+    #[test]
+    fn merge_keeps_buildx_builder_named_forge_separate_and_preserves_running_over_limit() {
+        let forge = vec![json!({
+            "builder": FORGE_BUILDER,
+            "source": FORGE_SOURCE,
+            "id": "sharedid1",
+            "name": "forge-app:1",
+            "status": "Completed",
+            "started": "2026-12-03T00:05:00Z",
+        })];
+        let buildkit_named_forge = vec![json!({
+            "builder": FORGE_BUILDER,
+            "source": BUILDKIT_SOURCE,
+            "id": "sharedid1",
+            "name": "buildx-forge-app:1",
+            "status": "Completed",
+            "started": "2026-12-03T00:04:00Z",
+        })];
+        let merged = merge_lists(forge, buildkit_named_forge);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0]["source"], FORGE_SOURCE);
+        assert_eq!(merged[1]["source"], BUILDKIT_SOURCE);
+        assert!(is_forge_source(FORGE_SOURCE));
+        assert!(!is_forge_source(BUILDKIT_SOURCE));
+        assert!(!is_forge_source(""));
+
+        // Over 300 newer finished builds must not drop an older running build.
+        let mut many_finished = Vec::new();
+        for i in 0..305 {
+            many_finished.push(json!({
+                "builder": "kiri-build",
+                "source": BUILDKIT_SOURCE,
+                "id": format!("bkfin{i:03}"),
+                "name": format!("fin-{i}"),
+                "status": "Completed",
+                "started": format!("2026-12-03T{:02}:{:02}:00Z", i / 60, i % 60),
+            }));
+        }
+        let running = vec![json!({
+            "builder": FORGE_BUILDER,
+            "source": FORGE_SOURCE,
+            "id": "frunold1",
+            "name": "long-job:1",
+            "status": "Running",
+            "started": "2020-01-01T00:00:00Z",
+        })];
+        let capped = merge_lists(running, many_finished);
+        assert_eq!(capped.len(), 300);
+        assert!(capped.iter().any(|b| b["id"] == "frunold1" && b["status"] == "Running"));
+    }
+
+    #[test]
+    fn list_with_caches_preserves_cached_rows_and_expires_on_ttl_or_context_switch() {
+        let fc = std::sync::Mutex::new(None);
+        let bc = std::sync::Mutex::new(None);
+        let t0 = std::time::Instant::now();
+        let f1 = vec![json!({"builder": FORGE_BUILDER, "source": FORGE_SOURCE, "id": "f1", "status": "Completed", "started": "2026-12-03T00:01:00Z"})];
+        let b1 = vec![json!({"builder": "kiri-build", "source": BUILDKIT_SOURCE, "id": "b1", "status": "Running", "started": "2026-12-03T00:02:00Z"})];
+
+        let initial = list_with_caches_at(&fc, &bc, t0, LIST_CACHE_TTL, "kiri", || Ok(f1), || Ok(b1)).unwrap();
+        assert_eq!(initial.len(), 2);
+
+        // Within TTL on the same context: cached BuildKit rows stay visible even if Forge returns empty.
+        let preserved_bk = list_with_caches_at(
+            &fc,
+            &bc,
+            t0 + std::time::Duration::from_secs(10),
+            LIST_CACHE_TTL,
+            "kiri",
+            || Ok(Vec::new()),
+            || Err(io::Error::other("buildx timeout")),
+        )
+        .unwrap();
+        assert_eq!(preserved_bk.len(), 1);
+        assert_eq!(preserved_bk[0]["id"], "b1");
+
+        // Context switch invalidates the old context's stale Running BuildKit rows immediately.
+        let err_ctx = list_with_caches_at(
+            &fc,
+            &bc,
+            t0 + std::time::Duration::from_secs(11),
+            LIST_CACHE_TTL,
+            "default",
+            || Ok(Vec::new()),
+            || Err(io::Error::other("cannot connect")),
+        )
+        .unwrap_err();
+        assert_eq!(err_ctx.to_string(), "cannot connect");
+
+        // Beyond TTL: stale cached BuildKit rows expire cleanly.
+        let fresh_f = vec![json!({"builder": FORGE_BUILDER, "source": FORGE_SOURCE, "id": "f2", "status": "Completed", "started": "2026-12-03T00:03:00Z"})];
+        let _ = list_with_caches_at(&fc, &bc, t0, LIST_CACHE_TTL, "kiri", || Ok(fresh_f), || Ok(vec![json!({"builder": "kiri-build", "source": BUILDKIT_SOURCE, "id": "b2", "status": "Running", "started": "2026-12-03T00:04:00Z"})])).unwrap();
+        let after_ttl = list_with_caches_at(
+            &fc,
+            &bc,
+            t0 + LIST_CACHE_TTL + std::time::Duration::from_secs(1),
+            LIST_CACHE_TTL,
+            "kiri",
+            || Ok(Vec::new()),
+            || Err(io::Error::other("engine stopped")),
+        );
+        assert!(after_ttl.is_err());
+
+        // Older daemon responses missing `source` normalize to FORGE_SOURCE.
+        let legacy = normalize_forge_list(json!([{"builder": FORGE_BUILDER, "id": "flegacy1"}]));
+        assert_eq!(legacy[0]["source"], FORGE_SOURCE);
+    }
+
+    #[test]
+    fn buildkit_detail_and_layers_emit_source_and_status_and_evict_cache() {
+        let info = json!({
+            "Name": "web:1",
+            "Status": "Completed",
+            "StartedAt": "2026-12-03T00:01:00Z",
+            "CompletedAt": "2026-12-03T00:01:05Z",
+            "Context": ".",
+            "Dockerfile": "Dockerfile",
+            "NumTotalSteps": 1,
+            "NumCompletedSteps": 1,
+            "NumCachedSteps": 0,
+            "Error": null,
+            "Attachments": [],
+            "Materials": [],
+        });
+        let detail = detail_from("kiri-build", "bk1", &info, String::new, String::new).unwrap();
+        assert_eq!(detail["source"], BUILDKIT_SOURCE);
+        assert_eq!(detail["builder"], "kiri-build");
+        assert_eq!(detail["id"], "bk1");
+
+        let layers = layers_from("kiri-build", "bk1", &info, |_| Err(io::Error::other("unused")));
+        assert_eq!(layers["source"], BUILDKIT_SOURCE);
+        assert_eq!(layers["status"], "Completed");
+        assert_eq!(layers["builder"], "kiri-build");
+        assert_eq!(layers["id"], "bk1");
+
+        let cache: ListCache = std::sync::Mutex::new(Some((
+            std::time::Instant::now(),
+            "kiri".to_owned(),
+            vec![
+                json!({"builder": "kiri-build", "source": BUILDKIT_SOURCE, "id": "bk1"}),
+                json!({"builder": "kiri-build", "source": BUILDKIT_SOURCE, "id": "bk2"}),
+            ],
+        )));
+        evict_from_list_cache(&cache, "bk1");
+        let guard = cache.lock().unwrap();
+        let rows = &guard.as_ref().unwrap().2;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "bk2");
     }
 }
 

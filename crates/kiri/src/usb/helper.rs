@@ -72,7 +72,12 @@ fn install() -> io::Result<()> {
     // SAFETY: getuid has no preconditions.
     let uid = unsafe { libc::getuid() };
     let sum = digest(&me)?;
-    let command = install_script(&me, &bin, &source(), &plist, label, uid, &sum)?;
+    let mut command = install_script(&me, &bin, &source(), &plist, label, uid, &sum)?;
+    if !crate::flavor::dev()
+        && let Some(mig) = crate::setup::docker_socket_migration_script()
+    {
+        command.push_str(&format!("; ({mig}) || true"));
+    }
     crate::setup::as_admin(&command, "Kiri wants to install its USB helper, so it can connect USB devices to its Linux VM. It asks once.")
 }
 

@@ -55,7 +55,7 @@ fn agent_with_proxy(proxy: Option<Option<ureq::Proxy>>) -> ureq::Agent {
     if let Some(p) = proxy {
         cfg = cfg.proxy(p);
     }
-    cfg.build().into()
+    kiri_image::agent_from_config(cfg.build())
 }
 
 /// The file's SHA-256, as lowercase hex.
@@ -279,13 +279,22 @@ fn slot_replaceable(slot: &Path, kiri_cli: &Path, root: &Path) -> bool {
 #[cfg(any(target_os = "linux", test))]
 fn is_running_version_ok(bin: &Path) -> bool {
     use std::process::{Command, Stdio};
-    Command::new(bin)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    for _ in 0..50 {
+        match Command::new(bin)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            Ok(s) => return s.success(),
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// Whether a working non-Kiri `docker` CLI is already installed on `PATH` (or
@@ -491,6 +500,9 @@ pub(crate) fn install_linux_cli_pins(
         }
 
         let sys_plugin_dirs = [
+            opts.root.join("run/current-system/sw/libexec/docker/cli-plugins"),
+            opts.root.join("run/current-system/sw/lib/docker/cli-plugins"),
+            opts.root.join("nix/var/nix/profiles/default/libexec/docker/cli-plugins"),
             opts.root.join("usr/local/libexec/docker/cli-plugins"),
             opts.root.join("usr/lib/docker/cli-plugins"),
             opts.root.join("usr/libexec/docker/cli-plugins"),
@@ -703,14 +715,33 @@ mod tests {
 
         let docker_link = root.join("usr/local/bin/docker");
         assert!(docker_link.is_file());
-        let out = std::process::Command::new(&docker_link)
-            .arg("ps")
-            .env("HOME", root.join("home/empty"))
-            .env_remove("DOCKER_HOST")
-            .env_remove("DOCKER_CONTEXT")
-            .output()
-            .unwrap();
-        assert!(out.status.success());
+        let out = {
+            let mut last = None;
+            for _ in 0..50 {
+                match std::process::Command::new(&docker_link)
+                    .arg("ps")
+                    .env("HOME", root.join("home/empty"))
+                    .env_remove("DOCKER_HOST")
+                    .env_remove("DOCKER_CONTEXT")
+                    .output()
+                {
+                    Ok(o) if o.status.code() == Some(126) => {
+                        last = Some(o);
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Ok(o) => {
+                        last = Some(o);
+                        break;
+                    }
+                    Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("spawn docker wrapper: {e}"),
+                }
+            }
+            last.expect("docker wrapper output")
+        };
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(
             String::from_utf8_lossy(&out.stdout).trim(),
             "DOCKER_HOST=unix:///run/kiri/docker.sock args=ps"

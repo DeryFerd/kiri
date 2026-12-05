@@ -142,6 +142,25 @@ impl StoppedGate {
     }
 }
 
+/// Whether a bridge `CLOSE` reason describes a failure of `kiri bridge` itself
+/// (such as descriptor or thread exhaustion or socket permission errors)
+/// rather than `kiri daemon` failing to start.
+pub fn is_bridge_failure(why: &str) -> bool {
+    why.starts_with("the bridge could not ")
+        || why.contains("No file descriptors available")
+        || why.contains("Too many open files")
+}
+
+/// Whether a bridge `CLOSE` reason indicates `kiri bridge` exhausted its own
+/// file descriptors or OS resources and should be retired and replaced.
+pub fn is_bridge_exhausted(why: &str) -> bool {
+    is_bridge_failure(why)
+        && (why.contains("os error 24")
+            || why.contains("os error 23")
+            || why.contains("No file descriptors available")
+            || why.contains("Too many open files"))
+}
+
 /// What a client the engine cannot serve is told: why the bridge could not
 /// reach it, and what to do. A CLOSE with no reason says only what
 /// happened: this bridge sends one when the daemon itself closed the
@@ -149,6 +168,9 @@ impl StoppedGate {
 /// before reasons sends it for an engine it could not reach too.
 pub fn message(why: Option<&str>) -> String {
     match why {
+        Some(why) if is_bridge_failure(why) => {
+            format!("Kiri's WSL bridge failed: {why}. Run `kiri engine restart`, or restart Kiri")
+        }
         Some(why) if why.contains("emergency_ro") || why.contains("mounted read-only") || why.contains("remounted read-only") => {
             format!("Kiri's engine did not start: {why}")
         }
@@ -396,5 +418,32 @@ mod tests {
         assert_eq!(terminate_target(Some("Kiri"), "kiri"), None);
         assert_eq!(terminate_target(Some(""), "kiri"), None);
         assert_eq!(terminate_target(None, "kiri"), None);
+    }
+
+    #[test]
+    fn bridge_exhaustion_is_reported_as_bridge_failure_not_engine_start_failure() {
+        let dup_emfile = "the bridge could not duplicate its socket (No file descriptors available (os error 24))";
+        let reach_emfile = "the bridge could not reach its socket (Too many open files (os error 24))";
+        let bare_emfile = "No file descriptors available (os error 24)";
+        let perm_err = "the bridge could not reach its socket (Permission denied (os error 13))";
+
+        for why in [dup_emfile, reach_emfile, bare_emfile] {
+            assert!(is_bridge_failure(why), "{why}");
+            assert!(is_bridge_exhausted(why), "{why}");
+            let msg = message(Some(why));
+            assert!(msg.starts_with("Kiri's WSL bridge failed:"), "{msg}");
+            assert!(!msg.contains("engine did not start"), "{msg}");
+            assert!(msg.contains("kiri engine restart"), "{msg}");
+        }
+
+        assert!(is_bridge_failure(perm_err));
+        assert!(!is_bridge_exhausted(perm_err));
+        assert!(message(Some(perm_err)).starts_with("Kiri's WSL bridge failed:"));
+
+        // Actual engine start failures still use the engine start wording.
+        let engine_err = "the bridge's start of the engine ended unexpectedly";
+        assert!(!is_bridge_failure(engine_err));
+        assert!(!is_bridge_exhausted(engine_err));
+        assert!(message(Some(engine_err)).starts_with("Kiri's engine did not start:"));
     }
 }

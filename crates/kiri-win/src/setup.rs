@@ -120,6 +120,7 @@ struct State {
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static BUSY: AtomicBool = AtomicBool::new(false);
 static CANCEL: AtomicBool = AtomicBool::new(false);
+static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Kiri")).unwrap_or_else(|| PathBuf::from("."))
@@ -134,8 +135,19 @@ pub(crate) fn clean_distro_name(raw: &str) -> Option<String> {
 }
 
 fn saved_from(path: &Path) -> Saved {
-    let mut s: Saved = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let Ok(bytes) = std::fs::read(path) else {
+        return Saved::default();
+    };
+    let Ok(mut s) = serde_json::from_slice::<Saved>(&bytes) else {
+        return Saved::default();
+    };
+    let raw_distro = s.distro.clone();
     s.distro = s.distro.as_deref().and_then(clean_distro_name);
+    if raw_distro != s.distro {
+        // Best-effort self-heal of legacy NUL-contaminated setup.json files;
+        // read-only or transient write errors are ignored so startup never fails.
+        save_to(path, &s);
+    }
     s
 }
 
@@ -151,10 +163,29 @@ pub(crate) fn saved_distro() -> Option<String> {
 fn save_to(path: &Path, s: &Saved) {
     let mut cleaned = s.clone();
     cleaned.distro = cleaned.distro.as_deref().and_then(clean_distro_name);
-    if let Some(parent) = path.parent() {
+    let Ok(bytes) = serde_json::to_vec_pretty(&cleaned) else {
+        return;
+    };
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(path, serde_json::to_vec_pretty(&cleaned).unwrap_or_default());
+    let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp-{}-{seq}", std::process::id()));
+    let write_res = (|| -> io::Result<()> {
+        use std::io::Write as _;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 fn save(s: &Saved) {
@@ -181,12 +212,19 @@ pub(crate) fn verified(rel: &str) -> io::Result<PathBuf> {
         // file as is. A release must have one: otherwise building kiri-win on
         // its own would quietly skip every bundle check.
         if cfg!(debug_assertions) {
+            if !path.is_file() {
+                let contrib = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contrib/windows").join(rel);
+                if contrib.is_file() {
+                    return Ok(contrib);
+                }
+                return Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel} is missing from Kiri's folder")));
+            }
             return Ok(path);
         }
         return Err(io::Error::other(format!("this build carries no checksum for {rel}; build the bundle with `cargo xtask windows`")));
     };
     if !path.is_file() {
-        return Err(io::Error::other(format!("{rel} is missing from Kiri's folder")));
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel} is missing from Kiri's folder")));
     }
     let got = sha256(&path)?;
     if got != want {
@@ -1338,9 +1376,12 @@ mod tests {
 
     #[test]
     fn the_admin_script_takes_one_mode_per_run() {
-        let check = admin_code().position(|l| l.contains("@($Wsl.IsPresent, $Components.IsPresent, $Dns.IsPresent) -eq $true).Count -ne 1) { throw"));
+        let check = admin_code().position(|l| l.contains("@($Wsl.IsPresent, $Components.IsPresent, $Dns.IsPresent, $CompactVhdx.IsPresent) -eq $true).Count -ne 1) { throw"));
         let first_mode = admin_code().position(|l| l.starts_with("if ($Wsl) {"));
         assert!(check.is_some() && check < first_mode, "kiri-admin.ps1 must refuse two modes before running either");
+        let compact = admin_block("CompactVhdx");
+        assert!(compact.contains("Optimize-VHD"), "kiri-admin.ps1 -CompactVhdx must try Optimize-VHD first:\n{compact}");
+        assert!(compact.contains(r#"System32\diskpart.exe"#), "kiri-admin.ps1 -CompactVhdx must fall back to System32\\diskpart.exe:\n{compact}");
     }
 
     #[test]
@@ -1558,20 +1599,65 @@ mod tests {
         assert_eq!(super::clean_distro_name("\0\0  \r\n\0"), None);
         assert_eq!(super::clean_distro_name(""), None);
 
-        let tmp = std::env::temp_dir().join(format!("kiri-setup-nul-{}.json", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kiri-setup-nul-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = dir.join("setup.json");
+
+        // `saved_from` itself proactively heals a legacy NUL-contaminated setup.json on disk.
         std::fs::write(&tmp, br#"{"done":true,"linux":"kiri","distro":"k\u0000i\u0000r\u0000i\u0000\r\u0000\n\u0000"}"#).unwrap();
         let loaded = super::saved_from(&tmp);
+        assert!(loaded.done);
+        assert_eq!(loaded.linux.as_deref(), Some("kiri"));
         assert_eq!(loaded.distro.as_deref(), Some("kiri"));
         assert!(!super::needs_setup(loaded.done, loaded.distro.as_deref(), || Some(vec!["kiri".to_owned()])));
-
-        super::save_to(&tmp, &loaded);
         let disk = std::fs::read_to_string(&tmp).unwrap();
         assert!(!disk.contains("\\u0000") && !disk.contains('\0'), "{disk}");
         assert!(disk.contains(r#""distro": "kiri""#), "{disk}");
+        assert!(disk.contains(r#""done": true"#), "{disk}");
+        assert!(disk.contains(r#""linux": "kiri""#), "{disk}");
 
+        // Already-clean setup.json is left untouched (no needless rewrite).
+        let sentinel = br#"{"done":true,"linux":"kiri","distro":"kiri"}"#;
+        std::fs::write(&tmp, sentinel).unwrap();
+        let clean_loaded = super::saved_from(&tmp);
+        assert_eq!(clean_loaded.distro.as_deref(), Some("kiri"));
+        assert_eq!(std::fs::read(&tmp).unwrap(), sentinel);
+
+        // BOM + whitespace heals on disk as well.
+        std::fs::write(&tmp, "{\"done\":true,\"distro\":\"\u{feff}  Ubuntu-24.04  \"}").unwrap();
+        let bom_loaded = super::saved_from(&tmp);
+        assert_eq!(bom_loaded.distro.as_deref(), Some("Ubuntu-24.04"));
+        let disk_bom = std::fs::read_to_string(&tmp).unwrap();
+        assert!(!disk_bom.contains('\u{feff}') && disk_bom.contains(r#""distro": "Ubuntu-24.04""#), "{disk_bom}");
+
+        // NUL-only distro heals to null on disk.
         std::fs::write(&tmp, br#"{"done":true,"distro":"\u0000 \u0000"}"#).unwrap();
         let empty = super::saved_from(&tmp);
         assert_eq!(empty.distro, None);
-        let _ = std::fs::remove_file(&tmp);
+        let disk_empty = std::fs::read_to_string(&tmp).unwrap();
+        assert!(!disk_empty.contains("\\u0000") && disk_empty.contains(r#""distro": null"#), "{disk_empty}");
+
+        // Read-only NUL-contaminated file must still return cleaned distro without failing startup or leaving temp files.
+        let ro_raw = br#"{"done":true,"distro":"k\u0000i\u0000r\u0000i\u0000"}"#;
+        std::fs::write(&tmp, ro_raw).unwrap();
+        let mut perms = std::fs::metadata(&tmp).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&tmp, perms).unwrap();
+        let ro_loaded = super::saved_from(&tmp);
+        assert_eq!(ro_loaded.distro.as_deref(), Some("kiri"));
+        assert_eq!(std::fs::read(&tmp).unwrap(), ro_raw);
+
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["setup.json"]);
+
+        let mut perms = std::fs::metadata(&tmp).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&tmp, perms).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

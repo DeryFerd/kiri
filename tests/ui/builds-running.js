@@ -40,4 +40,30 @@ t("lowercase running status also polls one ask at a time", () => {
   kiri.on({ type: "builds", builds: [lower] });
   eq(asksB2(), 2, "next tick asks again");
 });
+t("finishing a running build invalidates cached empty layers and re-fetches Layers and Security", () => {
+  const forgeRun = { builder: "forge", source: "forge", id: "f1", name: "app:dev", status: "Running", started: at, completed: null, steps: 2, done: 1, cached: 0 };
+  const layerAsks = () => sent.filter((s) => s.type === "buildlayers" && s.id === "f1").length;
+  kiri.on({ type: "builds", builds: [forgeRun] });
+  document.querySelector('[data-bl="f1"]').click();
+  kiri.on({ type: "build", builder: "forge", source: "forge", id: "f1", name: "app:dev", status: "Running", started: at, waiting: "waiting for a build slot: 4 builds running", steps: [], warnings: [] });
+  if (!document.body.textContent.includes("waiting for a build slot")) throw new Error("waiting line not rendered");
+  document.querySelector('[data-bltab="layers"]').click();
+  eq(layerAsks(), 1, "initial layers ask while running");
+  kiri.on({ type: "buildlayers", builder: "forge", source: "forge", id: "f1", status: "Running", images: [], materials: [] });
+  if (!document.body.textContent.includes("This build made no image")) throw new Error("missing running empty-layers note");
+  kiri.on({ type: "builds", builds: [{ ...forgeRun, status: "Completed", completed: new Date().toISOString() }] });
+  eq(layerAsks(), 2, "re-asked layers on terminal transition");
+  // A stale pre-completion empty reply is ignored once the build is Completed.
+  kiri.on({ type: "buildlayers", builder: "forge", source: "forge", id: "f1", status: "Running", images: [], materials: [] });
+  if (ui.bl.layers !== null) throw new Error("stale Running layers reply overwrote invalidated cache");
+  kiri.on({ type: "buildlayers", builder: "forge", source: "forge", id: "f1", status: "Completed", images: [], unavailable: "Image sha256:abc is no longer in Kiri's local store." });
+  if (!document.body.textContent.includes("no longer in Kiri's local store")) throw new Error("unavailable note not rendered: " + document.body.textContent);
+  // Selecting another build while still on Layers immediately asks for its layers and ignores stale details from other sources.
+  const forgeSecond = { builder: "forge", source: "forge", id: "f2", name: "web:1", status: "Completed", started: at, completed: new Date().toISOString(), steps: 1, done: 1, cached: 0 };
+  kiri.on({ type: "builds", builds: [forgeRun, forgeSecond] });
+  document.querySelector('[data-bl="f2"]').click();
+  eq(sent.filter((s) => s.type === "buildlayers" && s.id === "f2").length, 1, "switching builds on Layers asks buildlayers");
+  kiri.on({ type: "build", builder: "kiri-build", source: "buildx", id: "f2", name: "wrong", status: "Failed", started: at, steps: [], warnings: [] });
+  if (ui.bl.d?.id === "f2" && ui.bl.d?.name === "wrong") throw new Error("wrong-source build reply overwrote detail");
+});
 report(R);

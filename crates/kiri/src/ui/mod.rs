@@ -126,6 +126,8 @@ struct PageCmd {
     cmd: String,
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    source: String,
     /// A container's ID, or a share's number: the page sends either as text
     /// or as a number.
     #[serde(default, deserialize_with = "text_or_number")]
@@ -882,6 +884,14 @@ fn storage_status() {
         }
         Err(e) => emit(serde_json::json!({"type": "storage", "error": e.to_string()}).to_string()),
     }
+}
+
+/// Settings > Storage: the engine's disk usage (images, containers, volumes,
+/// build cache), as `docker system df` reports it, for the usage bar.
+fn disk_usage() {
+    let mut v = client::get_background("/kiri/disk-usage").unwrap_or_else(|_| serde_json::json!({}));
+    v["type"] = "diskusage".into();
+    emit(v.to_string());
 }
 
 /// Volumes view: reads each volume's disk usage asynchronously without waking
@@ -2794,14 +2804,14 @@ fn handle_with(
             Ok(())
         }
         "build" => {
-            let (builder, id) = (msg.name, msg.id);
+            let (source, builder, id) = (msg.source, msg.name, msg.id);
             std::thread::spawn(move || {
-                emit(match crate::builds::detail(&builder, &id) {
+                emit(match crate::builds::detail_for(&source, &builder, &id) {
                     Ok(mut b) => {
                         b["type"] = "build".into();
                         b
                     }
-                    Err(e) => serde_json::json!({"type": "build", "builder": builder, "id": id, "error": {"message": e.to_string()}, "steps": [], "failed": true}),
+                    Err(e) => serde_json::json!({"type": "build", "builder": builder, "source": source, "id": id, "error": {"message": e.to_string()}, "steps": [], "failed": true}),
                 }.to_string())
             });
             Ok(())
@@ -2968,22 +2978,22 @@ fn handle_with(
         }
         // Builds → Layers: the image a build made.
         "buildlayers" => {
-            let (builder, id) = (msg.name, msg.id);
+            let (source, builder, id) = (msg.source, msg.name, msg.id);
             std::thread::spawn(move || {
-                emit(match crate::builds::layers(&builder, &id) {
+                emit(match crate::builds::layers_for(&source, &builder, &id) {
                     Ok(mut l) => {
                         l["type"] = "buildlayers".into();
                         l
                     }
-                    Err(e) => serde_json::json!({"type": "buildlayers", "builder": builder, "id": id, "error": e.to_string()}),
+                    Err(e) => serde_json::json!({"type": "buildlayers", "builder": builder, "source": source, "id": id, "error": e.to_string()}),
                 }.to_string())
             });
             Ok(())
         }
         "rmbuild" => {
-            let (builder, id) = (msg.name, msg.id);
+            let (source, builder, id) = (msg.source, msg.name, msg.id);
             std::thread::spawn(move || {
-                if let Err(e) = crate::builds::remove(&builder, &id) {
+                if let Err(e) = crate::builds::remove_for(&source, &builder, &id) {
                     emit(notice("error", &trf("Couldn't remove the build: {error}", &[("error", &e)])));
                 }
                 spawn_builds_fn();
@@ -3123,6 +3133,11 @@ fn handle_with(
         }
         "volumesizes" => {
             spawn_volume_sizes();
+            Ok(())
+        }
+        // Settings > Storage: what uses Kiri's space, without waking the VM.
+        "diskusage" => {
+            std::thread::spawn(disk_usage);
             Ok(())
         }
         "storagepick" => {

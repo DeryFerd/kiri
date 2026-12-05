@@ -77,7 +77,7 @@ LimitCORE=infinity
 TasksMax=infinity
 KillMode=mixed
 Restart=on-failure
-ExecStartPost=-/bin/sh -c '[ "$$(readlink /run/docker.sock)" = /run/kiri/docker.sock ] || [ -e /run/docker.sock ] || [ -L /run/docker.sock ] || ln -s /run/kiri/docker.sock /run/docker.sock'
+ExecStartPost=-/bin/sh -c '[ -e /etc/kiri/no-docker-sock ] || [ "$$(readlink /run/docker.sock)" = /run/kiri/docker.sock ] || [ -e /run/docker.sock ] || [ -L /run/docker.sock ] || ln -s /run/kiri/docker.sock /run/docker.sock'
 ExecStopPost=-/bin/sh -c '[ "$$(readlink /run/docker.sock)" != /run/kiri/docker.sock ] || rm -f /run/docker.sock'
 RuntimeDirectory=kiri
 RuntimeDirectoryMode=0755

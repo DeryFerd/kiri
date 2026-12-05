@@ -310,6 +310,10 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         }
         ("GET", "/kiri/build-path") => return super::nativebuild::get_path(req, engine, w),
         ("POST", "/kiri/build-path") => return reply(w, super::nativebuild::post_path(req), 204),
+        ("GET", "/kiri/builds") => return reply(w, super::nativebuild::list_builds(), 200),
+        ("GET", p) if p.strip_prefix("/kiri/builds/").and_then(|r| r.strip_suffix("/layers")).is_some_and(super::nativebuild::valid_build_id) => return reply(w, super::nativebuild::build_layers(engine, p.strip_prefix("/kiri/builds/").and_then(|r| r.strip_suffix("/layers")).unwrap_or_default()), 200),
+        ("GET", p) if p.strip_prefix("/kiri/builds/").is_some_and(super::nativebuild::valid_build_id) => return reply(w, super::nativebuild::build_detail(p.strip_prefix("/kiri/builds/").unwrap_or_default()), 200),
+        ("DELETE", p) if p.strip_prefix("/kiri/builds/").is_some_and(super::nativebuild::valid_build_id) => return reply(w, super::nativebuild::remove_build(p.strip_prefix("/kiri/builds/").unwrap_or_default()), 204),
         ("POST", "/build/cancel") => return reply(w, super::builder::cancel(req, engine), 200),
         ("POST", "/build/prune") => return reply(w, super::builder::prune(req, engine), 200),
         ("POST", "/grpc") => return super::grpc::grpc(req, engine, w, r),
@@ -564,7 +568,8 @@ fn info(engine: &Engine) -> Value {
     let running = states.iter().filter(|s| **s == Status::Running).count();
     let images = engine.store.images().map(|v| v.len()).unwrap_or(0);
     let (mem_total, _) = engine.guest_memory().unwrap_or((0, 0));
-    json!({
+    let mem_status = engine.memory_status();
+    let mut v = json!({
         "ID": "kiri",
         "Name": "kiri",
         "Containers": states.len(),
@@ -586,7 +591,11 @@ fn info(engine: &Engine) -> Value {
         "CgroupVersion": "2",
         "DefaultRuntime": "kiri",
         "Runtimes": {"kiri": {"path": "kiri-init"}},
-        "SecurityOptions": super::apparmor::info_option().into_iter().chain(["name=seccomp,profile=builtin", "name=cgroupns"]).collect::<Vec<_>>(),
+        "SecurityOptions": super::apparmor::info_option()
+            .into_iter()
+            .chain(super::selinux::info_option())
+            .chain(["name=seccomp,profile=builtin", "name=cgroupns"])
+            .collect::<Vec<_>>(),
         // Compose needs it to attach in `up` and `logs -f` (#346).
         "SystemTime": time::rfc3339(std::time::SystemTime::now()),
         // Not in Docker's /info (the ping's Builder-Version header is), but
@@ -609,7 +618,12 @@ fn info(engine: &Engine) -> Value {
         "KiriStorageReadOnly": engine.storage_readonly(),
         "KiriStorageZfs": engine.storage_zfs(),
         "Warnings": engine.records_damage().into_iter().chain(engine.image_damage()).chain(engine.host_warnings()).collect::<Vec<_>>(),
-    })
+    });
+    v["KiriMemoryAvailable"] = json!(engine.memory_available_bytes());
+    v["KiriMemoryBalloon"] = json!(mem_status.balloon_bytes);
+    v["KiriMemoryCommitted"] = json!(mem_status.committed_bytes);
+    v["KiriMemoryReason"] = json!(mem_status.reason.map(|r| r.as_str()));
+    v
 }
 
 pub(super) fn filters(req: &Request, known: &[&str]) -> Result<Filters, Error> {
@@ -820,7 +834,7 @@ fn images(req: &Request, engine: &Engine) -> Result<Value, Error> {
     // strict boolean; `before`/`since` name images (the oldest `before`,
     // the newest `since`, an unknown name is an error); `until` is a time
     // and narrows `before`; `reference` never lists an untagged image.
-    let dangling = image_list_dangling(&f)?;
+    let dangling = f.bool("dangling").map_err(Error::BadRequest)?;
     let mut before: Option<f64> = None;
     let mut since: Option<f64> = None;
     for (key, slot) in [("before", &mut before), ("since", &mut since)] {
@@ -891,18 +905,6 @@ fn images(req: &Request, engine: &Engine) -> Result<Value, Error> {
             })
             .collect(),
     ))
-}
-
-/// The image list's `dangling` filter as Docker's `GetBoolOrDefault` reads
-/// it: `true`/`1` or `false`/`0`; both, or anything else, is refused.
-fn image_list_dangling(f: &Filters) -> Result<Option<bool>, Error> {
-    let Some(v) = f.values("dangling") else { return Ok(None) };
-    let yes = v.iter().any(|s| s == "1" || s == "true");
-    let no = v.iter().any(|s| s == "0" || s == "false");
-    if yes == no {
-        return Err(Error::BadRequest(format!("invalid filter 'dangling=[{}]'", v.join(" "))));
-    }
-    Ok(Some(yes))
 }
 
 fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
@@ -1302,7 +1304,7 @@ fn resources_payload(
 /// no_proxy: [..], pac}`, used while the mode is "system".
 fn set_host_proxy(req: &Request) -> Result<Value, Error> {
     let body: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
-    let url = |k: &str| body[k].as_str().map(str::trim).filter(|v| !v.is_empty()).map(|v| if v.contains("://") { v.to_owned() } else { format!("http://{v}") });
+    let url = |k: &str| body[k].as_str().and_then(super::proxy::normalize_proxy_url);
     let no_proxy = body["no_proxy"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).map(str::to_owned).collect();
     super::proxy::set_host(super::proxy::Effective { http: url("http"), https: url("https"), no_proxy, pac: body["pac"].as_bool().unwrap_or(false) });
     // kiri-win's relay to Windows' loopback: {"7892": 41234}. A kiri-win
@@ -1329,14 +1331,26 @@ fn set_host_roots(req: &Request, caller: &Caller) -> Result<Value, Error> {
     super::hostroots::set(&body).map_err(Error::Io)
 }
 
+fn validate_custom_proxy(k: &str, v: &str) -> Result<(), Error> {
+    if v.is_empty() {
+        return Ok(());
+    }
+    match ureq::Proxy::new(v) {
+        Ok(p) if matches!(p.protocol(), ureq::ProxyProtocol::Socks4 | ureq::ProxyProtocol::Socks4A) => {
+            Err(Error::BadRequest(format!("{k} proxy: SOCKS4 is not supported; use socks5:// or socks5h://")))
+        }
+        Ok(_) => Ok(()),
+        Err(_) => Err(Error::BadRequest(format!("{k} proxy: not a proxy address: {v}"))),
+    }
+}
+
 fn set_proxy(req: &Request) -> Result<Value, Error> {
     let body: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
     let mode = body["mode"].as_str().filter(|m| ["system", "custom", "none"].contains(m)).ok_or_else(|| Error::BadRequest("mode must be system, custom or none".into()))?;
     let field = |k: &str| body[k].as_str().unwrap_or("").trim().to_owned();
-    for k in ["http", "https"] {
-        let v = field(k);
-        if mode == "custom" && !v.is_empty() && ureq::Proxy::new(&v).is_err() {
-            return Err(Error::BadRequest(format!("{k} proxy: not a proxy address: {v}")));
+    if mode == "custom" {
+        for k in ["http", "https"] {
+            validate_custom_proxy(k, &field(k))?;
         }
     }
     super::proxy::save(&json!({"mode": mode, "http": field("http"), "https": field("https"), "no_proxy": field("no_proxy"), "containers": body["containers"].as_bool().unwrap_or(false)}))
@@ -1590,7 +1604,10 @@ fn auth(req: &Request) -> Result<Value, Error> {
         Err(kiri_image::registry::Error::Status { status: 401 | 403, body, .. }) => {
             Err(Error::Unauthorized(if body.is_empty() { "unauthorized: incorrect username or password".into() } else { body }))
         }
-        Err(e) => Err(Error::BadRequest(format!("login to {server} failed: {e}"))),
+        Err(e) => {
+            let detail = format_registry_transport_error(&e, &server, false);
+            Err(Error::BadRequest(format!("login to {server} failed: {detail}")))
+        }
     }
 }
 
@@ -1749,10 +1766,12 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
                     message = why;
                 }
             }
+            let eff = super::proxy::effective();
             let proxy = super::proxy::shown();
+            let has_mirrors = super::daemon_json::current().usable_mirrors().next().is_some();
             if let Some(why) = local_network_hint(&e, &reference.registry, proxy.is_some(), &crate::flavor::APP.to_string()) {
                 message = format!("{message}. {why}");
-            } else if let Some(why) = pull_hint(&e, &reference.registry, proxy.as_deref()) {
+            } else if let Some(why) = pull_hint_with(&e, &reference.registry, proxy.as_deref(), eff.pac, has_mirrors) {
                 message = format!("{why} ({message})");
             }
             line(json!({"errorDetail": {"message": message}, "error": message}))
@@ -1832,32 +1851,135 @@ fn private_addr(ip: std::net::IpAddr) -> bool {
     }
 }
 
+fn is_hub_registry(registry: &str) -> bool {
+    let r = registry.trim().trim_end_matches('.').to_ascii_lowercase();
+    let host = r.strip_prefix("https://").or_else(|| r.strip_prefix("http://")).unwrap_or(&r);
+    let host = host.split('/').next().unwrap_or(host);
+    let host = match host.rsplit_once(':') {
+        Some((h, p)) if p.parse::<u16>().is_ok() => h,
+        _ => host,
+    };
+    host.is_empty() || host == "docker.io" || host.ends_with(".docker.io") || host == "hub.docker.com"
+}
+
+/// Formats a registry error, enriching transport/TLS failures (such as Docker
+/// Hub TLS handshake resets or un-evaluated PAC scripts) with actionable
+/// `Settings → Registries` / `Settings → Network` guidance while leaving status
+/// and `NotFound` errors untouched.
+pub(crate) fn format_registry_transport_error(
+    e: &kiri_image::registry::Error,
+    registry: &str,
+    mirrors_apply: bool,
+) -> String {
+    let raw = e.to_string();
+    if !matches!(e, kiri_image::registry::Error::Http(_)) {
+        return raw;
+    }
+    let eff = super::proxy::effective();
+    let proxy = super::proxy::shown();
+    let suppress_mirrors = !mirrors_apply
+        || super::daemon_json::current().usable_mirrors().next().is_some();
+    match pull_hint_with(e, registry, proxy.as_deref(), eff.pac, suppress_mirrors) {
+        Some(why) => format!("{why} ({raw})"),
+        None => raw,
+    }
+}
+
 /// What a failed pull most likely means, in words that say what to fix: the
 /// network, the proxy, a login or the registry's rate limit. None when the
 /// error says it well enough itself.
+#[cfg(test)]
 fn pull_hint(e: &kiri_image::registry::Error, registry: &str, proxy: Option<&str>) -> Option<String> {
+    pull_hint_with(e, registry, proxy, false, false)
+}
+
+fn pull_hint_with(
+    e: &kiri_image::registry::Error,
+    registry: &str,
+    proxy: Option<&str>,
+    pac: bool,
+    has_mirrors: bool,
+) -> Option<String> {
     use kiri_image::registry::Error;
-    let name = if registry == "docker.io" || registry.ends_with(".docker.io") { "Docker Hub".to_owned() } else { registry.to_owned() };
+    let is_hub = is_hub_registry(registry);
+    let name = if is_hub { "Docker Hub".to_owned() } else { registry.to_owned() };
+    let auth_scheme = |p: &str| {
+        if p.starts_with("socks5h://") {
+            "socks5h"
+        } else if p.starts_with("socks") {
+            "socks5"
+        } else if p.starts_with("https://") {
+            "https"
+        } else {
+            "http"
+        }
+    };
     match e {
         Error::Http(m) => {
             let m = m.to_ascii_lowercase();
-            let refused = m.contains("refused") || m.contains("reset") || m.contains("unexpected eof") || m.contains("broken pipe");
+            let proxy_auth = m.contains("proxy authentication") || m.contains("proxy server responded 407");
+            let conn_reset = m.contains("reset")
+                || m.contains("unexpected eof")
+                || m.contains("unexpected end of file")
+                || m.contains("connection aborted");
+            let refused = m.contains("refused") || conn_reset || m.contains("broken pipe");
+            let tls_reset = m.contains("tls handshake eof")
+                || m.contains("close_notify")
+                || m.contains("received corrupt message")
+                || m.starts_with("tls:")
+                || m.contains(" tls:")
+                || (is_hub && m.contains("rustls:"));
             let timeout = m.contains("timeout") || m.contains("timed out");
-            let lookup = ["lookup", "resolve", "dns", "not known", "host not found", "no address"].iter().any(|w| m.contains(w));
+            let lookup = ["lookup", "resolve", "dns", "not known", "host not found", "no address"]
+                .iter()
+                .any(|w| m.contains(w));
+            let unreachable = m.contains("unreachable");
             Some(match proxy {
+                Some(p) if proxy_auth => format!(
+                    "the proxy {p} asked for a login: put it in the proxy address, {}://user:password@host:port",
+                    auth_scheme(p)
+                ),
                 Some(p) if refused => format!("the proxy {p} refused the connection or closed it: is it running?"),
                 Some(p) if timeout => format!("no answer from the proxy {p}"),
                 Some(p) if lookup => format!("couldn't look up the proxy {p}"),
                 Some(p) => format!("couldn't reach {name} through the proxy {p}"),
-                None if lookup => format!("couldn't look up {name}: check the network or DNS, or set a proxy in Settings → Network"),
-                None if refused || timeout || m.contains("unreachable") => format!("couldn't reach {name}: check the network, or set a proxy in Settings → Network"),
+                None if pac && (lookup || refused || tls_reset || timeout || unreachable) => {
+                    if is_hub && !has_mirrors {
+                        "couldn't reach Docker Hub: automatic proxy configuration (PAC) scripts are not evaluated; set an HTTP or SOCKS5 proxy in Settings → Network or a mirror in Settings → Registries".to_owned()
+                    } else {
+                        format!("couldn't reach {name}: automatic proxy configuration (PAC) scripts are not evaluated; set an HTTP or SOCKS5 proxy in Settings → Network")
+                    }
+                }
+                None if lookup => {
+                    if is_hub && !has_mirrors {
+                        "couldn't look up Docker Hub: check DNS, set a mirror in Settings → Registries, or set an HTTP or SOCKS5 proxy in Settings → Network".to_owned()
+                    } else {
+                        format!("couldn't look up {name}: check the network or DNS, or set a proxy in Settings → Network")
+                    }
+                }
+                None if is_hub && (tls_reset || conn_reset) => {
+                    if !has_mirrors {
+                        "Docker Hub's TLS handshake was reset or blocked: set a mirror in Settings → Registries (registry-mirrors) or an HTTP or SOCKS5 proxy in Settings → Network".to_owned()
+                    } else {
+                        "Docker Hub's TLS handshake was reset or blocked: set an HTTP or SOCKS5 proxy in Settings → Network".to_owned()
+                    }
+                }
+                None if is_hub && !has_mirrors && (timeout || refused || unreachable) => {
+                    "couldn't reach Docker Hub: check the network, set a mirror in Settings → Registries (registry-mirrors), or set an HTTP or SOCKS5 proxy in Settings → Network".to_owned()
+                }
+                None if refused || tls_reset || timeout || unreachable => {
+                    format!("couldn't reach {name}: check the network, or set a proxy in Settings → Network")
+                }
                 None => return None,
             })
         }
         Error::Status { status: 429, .. } => Some(format!("{name} limits how many pulls it serves: docker login raises the limit, or try again later")),
-        Error::Status { status: 401 | 403, .. } => Some(format!("{name} asked for a login: docker login{}", if name == "Docker Hub" { String::new() } else { format!(" {registry}") })),
+        Error::Status { status: 401 | 403, .. } => Some(format!("{name} asked for a login: docker login{}", if is_hub { String::new() } else { format!(" {registry}") })),
         Error::Status { status: 407, .. } => Some(match proxy {
-            Some(p) => format!("the proxy {p} asked for a login: put it in the proxy address, http://user:password@host:port"),
+            Some(p) => format!(
+                "the proxy {p} asked for a login: put it in the proxy address, {}://user:password@host:port",
+                auth_scheme(p)
+            ),
             None => "a proxy asked for a login".to_owned(),
         }),
         _ => None,
@@ -2212,16 +2334,33 @@ fn fresh_bind_sources_with(guest: &[String], info: &[Value], engine_socket: impl
 /// and `docker cp` time, refusing stale pre-fix `/mnt/mac` shares, symlink
 /// escapes, tab-smuggled `Destination` fields, and disallowed volume drivers,
 /// while refreshing Mac bind symlinks and Linux/WSL socket paths.
-pub(super) fn revalidate_and_refresh_mounts(engine: &Engine, guest: &[String], info: &[Value]) -> Result<Vec<String>, Error> {
-    revalidate_mounts_for(engine, guest, info, super::binds::engine_socket, cfg!(target_os = "macos"))
+pub(super) fn revalidate_and_refresh_mounts(
+    engine: &Engine,
+    guest: &[String],
+    info: &[Value],
+    selinux_relabels: bool,
+) -> Result<Vec<String>, Error> {
+    revalidate_mounts_for_selinux(engine, guest, info, super::binds::engine_socket, cfg!(target_os = "macos"), selinux_relabels)
 }
 
+#[cfg(test)]
 fn revalidate_mounts_for(
     engine: &Engine,
     guest: &[String],
     info: &[Value],
     engine_socket: impl Fn(&str) -> Option<String>,
     mac: bool,
+) -> Result<Vec<String>, Error> {
+    revalidate_mounts_for_selinux(engine, guest, info, engine_socket, mac, false)
+}
+
+fn revalidate_mounts_for_selinux(
+    engine: &Engine,
+    guest: &[String],
+    info: &[Value],
+    engine_socket: impl Fn(&str) -> Option<String>,
+    mac: bool,
+    selinux_relabels: bool,
 ) -> Result<Vec<String>, Error> {
     let mac_root = if mac { "/mnt/mac" } else { "" };
     for m in info {
@@ -2269,6 +2408,14 @@ fn revalidate_mounts_for(
             return Err(Error::BadRequest(format!("invalid mount target {dst:?}")));
         }
         let is_tmpfs_line = words.split(',').any(|w| w == "tmpfs");
+        let mut has_relabel = false;
+        for w in words.split(',').filter(|w| !w.is_empty()) {
+            if matches!(w, "relabel=z" | "relabel=Z") {
+                has_relabel = true;
+            } else if w.starts_with("relabel=") {
+                return Err(Error::BadRequest(format!("invalid mount line {line:?}: bad relabel option")));
+            }
+        }
 
         if paired {
             let m = &info[idx];
@@ -2291,6 +2438,12 @@ fn revalidate_mounts_for(
                         return Err(Error::BadRequest(format!(
                             "invalid mount source {src}: {mac_root} exists only inside the VM; name the Mac's own path, such as /Users/…"
                         )));
+                    }
+                    if has_relabel && selinux_relabels {
+                        super::selinux::check_relabel_source(src, std::path::Path::new("/")).map_err(Error::BadRequest)?;
+                        if !mac && old_src.starts_with('/') {
+                            super::selinux::check_relabel_source(old_src, std::path::Path::new("/")).map_err(Error::BadRequest)?;
+                        }
                     }
                     if !mac {
                         if is_ssh_agent_sock(old_src) || is_ssh_agent_sock(src) {
@@ -2352,7 +2505,7 @@ fn revalidate_mounts_for(
                         let (opt_flags, _) = super::volumes::mount_options(v.options.get("o").map_or("", String::as_str));
                         if opt_flags & 4096 != 0 {
                             let raw_dev = v.options.get("device").map_or("", String::as_str);
-                            let trans = volume_bind_source(raw_dev, super::binds::wsl(), v.wsl_distro.as_deref())?;
+                            let trans = volume_bind_source(raw_dev, super::binds::wsl(), v.wsl_distro.as_deref(), false)?;
                             if guest_share_path(&trans, mac_root) {
                                 return Err(Error::BadRequest(format!("invalid volume bind device {raw_dev}")));
                             }
@@ -2381,7 +2534,7 @@ fn revalidate_mounts_for(
                                 && mac
                             {
                                 let raw_dev = v.options.get("device").map_or("", String::as_str);
-                                let trans = volume_bind_source(raw_dev, super::binds::wsl(), v.wsl_distro.as_deref())?;
+                                let trans = volume_bind_source(raw_dev, super::binds::wsl(), v.wsl_distro.as_deref(), false)?;
                                 let fresh_dev = mac_source(&trans)?.map_or(trans, |r| format!("{mac_root}{r}"));
                                 let sub_tail = line_subpath.map_or_else(String::new, |s| format!("\tsubpath={s}"));
                                 out.push(format!("{old_src}\t{dst}\t{words}\t{kind}\t{fresh_dev}\t{flags_hex}\t{data}{sub_tail}"));
@@ -2666,23 +2819,25 @@ fn check_volume_device_for(options: &std::collections::BTreeMap<String, String>,
 /// Resolves a local bind volume's `device` path for WSL integration or Windows
 /// drive-letter paths before passing it to the guest, while keeping the raw
 /// `device` option in `volumes.json` for `docker volume inspect`.
-fn volume_bind_source(device: &str, wsl: Option<&super::binds::Wsl>, wsl_distro: Option<&str>) -> Result<String, Error> {
-    match (wsl, wsl_distro) {
-        (_, Some(d)) => super::binds::distro_source(device, d, wsl),
-        (Some(w), None) => super::binds::source(device, w),
-        _ => Ok(device.to_owned()),
-    }
+fn volume_bind_source(
+    device: &str,
+    wsl: Option<&super::binds::Wsl>,
+    wsl_distro: Option<&str>,
+    windows_compose: bool,
+) -> Result<String, Error> {
+    super::binds::mount_source(device, wsl, wsl_distro, windows_compose)
 }
 
 fn validate_volume_options(
     options: &std::collections::BTreeMap<String, String>,
     wsl: Option<&super::binds::Wsl>,
     wsl_distro: Option<&str>,
+    windows_compose: bool,
 ) -> Result<(), Error> {
     let (flags, _) = super::volumes::mount_options(options.get("o").map_or("", String::as_str));
     if flags & 4096 != 0 && (wsl.is_some() || wsl_distro.is_some()) {
         let device = options.get("device").map_or("", String::as_str);
-        let translated = volume_bind_source(device, wsl, wsl_distro)?;
+        let translated = volume_bind_source(device, wsl, wsl_distro, windows_compose)?;
         let mut checked = options.clone();
         checked.insert("device".into(), translated);
         return check_volume_device(&checked);
@@ -2734,7 +2889,8 @@ fn parse_volumes_from(spec: &str) -> Result<(&str, bool), Error> {
     let (name, mode) = spec.split_once(':').unwrap_or((spec, ""));
     let parts: Vec<&str> = mode.split(',').filter(|m| !m.is_empty()).collect();
     let rw_modes = parts.iter().filter(|m| matches!(**m, "ro" | "rw")).count();
-    if name.is_empty() || rw_modes > 1 || parts.iter().any(|m| !matches!(*m, "ro" | "rw" | "z" | "Z" | "nocopy")) || (!mode.is_empty() && parts.is_empty()) {
+    let both_z = parts.contains(&"z") && parts.contains(&"Z");
+    if name.is_empty() || rw_modes > 1 || both_z || parts.iter().any(|m| !matches!(*m, "ro" | "rw" | "z" | "Z" | "nocopy")) || (!mode.is_empty() && parts.is_empty()) {
         return Err(Error::BadRequest(format!("invalid mode: {mode}")));
     }
     Ok((name, parts.contains(&"ro")))
@@ -2743,7 +2899,9 @@ fn parse_volumes_from(spec: &str) -> Result<(&str, bool), Error> {
 /// The mounts `--volumes-from` takes from a container: its guest lines and
 /// inspect entries (one per line), without tmpfs mounts, which Docker does
 /// not share either. With `ro` each becomes read-only; otherwise each keeps
-/// its own mode, so `:rw` does not make a read-only mount writable.
+/// its own mode, so `:rw` does not make a read-only mount writable. Private
+/// `:Z` relabelling (`relabel=Z`) is stripped so borrowing a mount does not
+/// overwrite the donor container's private MCS label.
 fn volumes_from_mounts(guest: &[String], info: &[Value], ro: bool) -> Vec<(String, Value)> {
     guest
         .iter()
@@ -2751,7 +2909,8 @@ fn volumes_from_mounts(guest: &[String], info: &[Value], ro: bool) -> Vec<(Strin
         .filter(|(_, i)| i["Type"] != "tmpfs")
         .map(|(line, i)| {
             let mut i = i.clone();
-            if !ro {
+            let has_private_relabel = line.split('\t').nth(2).is_some_and(|w| w.split(',').any(|f| f == "relabel=Z"));
+            if !ro && !has_private_relabel {
                 return (line.clone(), i);
             }
             // `source\ttarget\tflags[\t…]`: "ro" joins the flags.
@@ -2759,10 +2918,14 @@ fn volumes_from_mounts(guest: &[String], info: &[Value], ro: bool) -> Vec<(Strin
             if fields.len() < 3 {
                 fields.resize(3, String::new());
             }
-            if !fields[2].split(',').any(|f| f == "ro") {
-                fields[2] = if fields[2].is_empty() { "ro".to_owned() } else { format!("{},ro", fields[2]) };
+            let mut flags: Vec<&str> = fields[2].split(',').filter(|f| !f.is_empty() && *f != "relabel=Z").collect();
+            if ro && !flags.contains(&"ro") {
+                flags.push("ro");
             }
-            i["RW"] = json!(false);
+            fields[2] = flags.join(",");
+            if ro {
+                i["RW"] = json!(false);
+            }
             (fields.join("\t"), i)
         })
         .collect()
@@ -2857,7 +3020,28 @@ fn mounts(body: &Value, engine: &Engine, image: &kiri_image::Image) -> Result<Mo
     mounts_for(body, engine, image, &super::caller::Caller::Host)
 }
 
+#[cfg(test)]
+fn mounts_with_selinux(body: &Value, engine: &Engine, image: &kiri_image::Image, selinux_relabels: bool) -> Result<Mounts, Error> {
+    mounts_for_selinux(body, engine, image, &super::caller::Caller::Host, selinux_relabels)
+}
+
 fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: &super::caller::Caller) -> Result<Mounts, Error> {
+    let host = &body["HostConfig"];
+    let security_opt = strings(&host["SecurityOpt"]).unwrap_or_default();
+    let unconfined_by_mode = host["Privileged"].as_bool().unwrap_or(false)
+        || host["IpcMode"].as_str() == Some("host")
+        || host["PidMode"].as_str() == Some("host");
+    let selinux_relabels = super::selinux::host_relabels(&security_opt, unconfined_by_mode);
+    mounts_for_selinux(body, engine, image, caller, selinux_relabels)
+}
+
+fn mounts_for_selinux(
+    body: &Value,
+    engine: &Engine,
+    image: &kiri_image::Image,
+    caller: &super::caller::Caller,
+    selinux_relabels: bool,
+) -> Result<Mounts, Error> {
     let wsl_distro = caller.wsl_distro();
     let host = &body["HostConfig"];
     let mounts = host["Mounts"].as_array().into_iter().flatten();
@@ -2881,6 +3065,10 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
         }
     }
     let mut out = Mounts { guest: Vec::new(), info: Vec::new(), volumes: Vec::new(), anon: Vec::new() };
+    // From the docker CLI on Windows (into WSL), `C:\src:/app` and the like,
+    // or from an integrated WSL distro (`wsl_distro`).
+    let wsl = super::binds::wsl();
+    let windows_compose = is_windows_compose(caller, &body["Labels"]);
     let check_target = |t: &str| -> Result<(), Error> {
         if !t.starts_with('/') {
             return Err(Error::BadRequest(format!("invalid mount target {t}: must be an absolute path")));
@@ -2890,7 +3078,7 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
     };
     // One entry: kind is "bind" | "volume" | "tmpfs"; for binds `create_missing`
     // says whether a missing source directory is made (-v) or an error (--mount).
-    let add = |kind: &str, src: &str, dst: &str, ro: bool, extra: &str, subpath: &str, create_missing: bool, out: &mut Mounts| -> Result<(), Error> {
+    let add = |kind: &str, src: &str, dst: &str, ro: bool, extra: &str, mode: &str, subpath: &str, create_missing: bool, out: &mut Mounts| -> Result<(), Error> {
         check_target(dst)?;
         // A source and a target are joined with tabs for the guest; so are
         // tmpfs options. Reject a separator or NUL inside any of them.
@@ -2910,6 +3098,7 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
             }
             f.join(",")
         };
+        let relabel = extra.split(',').find(|x| matches!(*x, "relabel=z" | "relabel=Z")).unwrap_or("");
         // The engine's own socket (Testcontainers' Ryuk, CI runners): the VM's
         // relay to this daemon on a Mac, or Kiri's socket on a Linux host.
         let engine_sock = if kind == "bind" { super::binds::engine_socket_for_distro(src, wsl_distro) } else { None };
@@ -2921,7 +3110,7 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
         match kind {
             "bind" if engine_sock.is_some() => {
                 out.guest.push(format!("{}\t{dst}\t{}", engine_sock.as_deref().unwrap_or_default(), flag("")));
-                out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": "", "RW": !ro, "Propagation": "rprivate"}));
+                out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": mode, "RW": !ro, "Propagation": "rprivate"}));
             }
             "bind" if ssh_sock.is_some() => {
                 if let Some(SshAgentBind::MacHost(Some(ref host_path))) = ssh_sock
@@ -2930,25 +3119,36 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
                     super::ports::set_preferred_ssh_auth_sock(host_path);
                 }
                 out.guest.push(format!("{}\t{dst}\t{}", ssh_agent_source(), flag("")));
-                out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": "", "RW": !ro, "Propagation": "rprivate"}));
+                out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": mode, "RW": !ro, "Propagation": "rprivate"}));
             }
             "bind" => {
                 if !src.starts_with('/') {
                     return Err(Error::BadRequest(format!("invalid mount source {src}: must be an absolute path")));
+                }
+                if !relabel.is_empty() && selinux_relabels {
+                    super::selinux::check_relabel_source(src, std::path::Path::new("/")).map_err(Error::BadRequest)?;
                 }
                 // Where the source is on this machine: itself, or on a Mac
                 // the path it leads to (a file Kiri keeps for /etc/passwd).
                 let here = if cfg!(target_os = "macos") { mac_source(src)? } else { Some(src.to_owned()) };
                 let Some(here) = here else {
                     // The guest makes a missing source itself, as Docker does on Linux.
-                    out.guest.push(format!("{src}\t{dst}\t{}", flag(if create_missing { "create" } else { "" })));
-                    out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": "", "RW": !ro, "Propagation": "rprivate"}));
+                    let base_flags = if create_missing {
+                        if relabel.is_empty() { "create".to_owned() } else { format!("create,{relabel}") }
+                    } else {
+                        relabel.to_owned()
+                    };
+                    out.guest.push(format!("{src}\t{dst}\t{}", flag(&base_flags)));
+                    out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": mode, "RW": !ro, "Propagation": "rprivate"}));
                     return Ok(());
                 };
+                if !relabel.is_empty() && selinux_relabels && here != src {
+                    super::selinux::check_relabel_source(&here, std::path::Path::new("/")).map_err(Error::BadRequest)?;
+                }
                 prepare_bind_source(src, &here, create_missing)?;
                 // After a missing source was made, so its links are followed too.
-                out.guest.push(format!("{}\t{dst}\t{}", guest_bind_source(src)?, flag("")));
-                out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": "", "RW": !ro, "Propagation": "rprivate"}));
+                out.guest.push(format!("{}\t{dst}\t{}", guest_bind_source(src)?, flag(relabel)));
+                out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": mode, "RW": !ro, "Propagation": "rprivate"}));
             }
             "volume" => {
                 let (name, anonymous) = if src.is_empty() { (super::engine::random_hex(32), true) } else { (src.to_owned(), false) };
@@ -2970,11 +3170,11 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
                 // must not be reachable this way either: not as a virtiofs
                 // tag, and not as a bind of /mnt/mac.
                 let vol_distro = v.wsl_distro.as_deref().or(wsl_distro);
-                validate_volume_options(&v.options, super::binds::wsl(), vol_distro)?;
+                validate_volume_options(&v.options, wsl, vol_distro, windows_compose)?;
                 let (opt_flags, _) = super::volumes::mount_options(v.options.get("o").map_or("", String::as_str));
                 let bind_guest_dev = if opt_flags & 4096 != 0 {
                     let raw_dev = v.options.get("device").map_or("", String::as_str);
-                    let translated = volume_bind_source(raw_dev, super::binds::wsl(), vol_distro)?;
+                    let translated = volume_bind_source(raw_dev, wsl, vol_distro, windows_compose)?;
                     Some(guest_bind_source(&translated)?)
                 } else {
                     None
@@ -2982,7 +3182,12 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
                 let path = super::volumes::guest_path(&name);
                 // When mounting a subpath, never auto-copy the container target's
                 // image contents into the volume root.
-                let copy = if extra.contains("nocopy") || !subpath.is_empty() { "create" } else { "create,copyup" };
+                let has_nocopy = extra.split(',').any(|x| x == "nocopy");
+                let mut copy = if has_nocopy || !subpath.is_empty() { "create".to_owned() } else { "create,copyup".to_owned() };
+                if !relabel.is_empty() {
+                    copy.push(',');
+                    copy.push_str(relabel);
+                }
                 // A volume with driver options (`type=nfs`, `o=bind` …) is
                 // mounted at its path by the guest at start, then bound in.
                 let vol = super::volumes::guest_mount_fields(
@@ -2991,7 +3196,7 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
                     resolve_server,
                 );
                 let sub_field = if subpath.is_empty() { String::new() } else { format!("\tsubpath={subpath}") };
-                out.guest.push(format!("{path}\t{dst}\t{}{vol}{sub_field}", flag(copy)));
+                out.guest.push(format!("{path}\t{dst}\t{}{vol}{sub_field}", flag(&copy)));
                 let mut info = json!({"Type": "volume", "Name": name, "Source": path, "Destination": dst, "Driver": "local", "Mode": "z", "RW": !ro, "Propagation": ""});
                 if !subpath.is_empty() {
                     info["Subpath"] = json!(subpath);
@@ -3013,24 +3218,35 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
         }
         Ok(())
     };
-    // From the docker CLI on Windows (into WSL), `C:\src:/app` and the like,
-    // or from an integrated WSL distro (`wsl_distro`).
-    let wsl = super::binds::wsl();
     for b in strings(&host["Binds"]).unwrap_or_default() {
-        let (src, dst, opts) = super::binds::split_for(&b, wsl, wsl_distro)?;
+        let (src, dst, opts) = super::binds::split_for(&b, wsl, wsl_distro, windows_compose)?;
         let (src, dst, opts) = (src.as_str(), dst.as_str(), opts.as_str());
+        let has_z = opts.split(',').any(|o| o == "z");
+        let has_big_z = opts.split(',').any(|o| o == "Z");
+        if has_z && has_big_z {
+            return Err(Error::BadRequest(format!("invalid mode: {opts}")));
+        }
         let ro = opts.split(',').any(|o| o == "ro");
         let kind = if src.starts_with('/') { "bind" } else { "volume" };
-        let extra = if opts.split(',').any(|o| o == "nocopy") { "nocopy" } else { "" };
-        add(kind, src, dst, ro, extra, "", true, &mut out)?;
+        let mut extra_parts = Vec::new();
+        if opts.split(',').any(|o| o == "nocopy") {
+            extra_parts.push("nocopy");
+        }
+        if has_z {
+            extra_parts.push("relabel=z");
+        } else if has_big_z {
+            extra_parts.push("relabel=Z");
+        }
+        let extra = extra_parts.join(",");
+        add(kind, src, dst, ro, &extra, opts, "", true, &mut out)?;
     }
     for m in mounts {
         let kind = m["Type"].as_str().unwrap_or("bind");
         let src = m["Source"].as_str().unwrap_or("");
-        let src = match (wsl, wsl_distro) {
-            (_, Some(d)) if kind == "bind" => super::binds::distro_source(src, d, wsl)?,
-            (Some(w), None) if kind == "bind" => super::binds::source(src, w)?,
-            _ => src.to_owned(),
+        let src = if kind == "bind" {
+            super::binds::mount_source(src, wsl, wsl_distro, windows_compose)?
+        } else {
+            src.to_owned()
         };
         let src = src.as_str();
         let dst = m["Target"].as_str().unwrap_or("");
@@ -3070,16 +3286,16 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
                 d => return Err(Error::BadRequest(format!("Kiri supports only local volumes, not {d}"))),
             }
             let options = super::volumes::local_options(&driver_opts["Options"]).map_err(Error::BadRequest)?;
-            validate_volume_options(&options, wsl, wsl_distro)?;
+            validate_volume_options(&options, wsl, wsl_distro, windows_compose)?;
             engine.volume_ensure_with_distro(src, m["VolumeOptions"]["Labels"].clone(), options, wsl_distro.map(str::to_owned))?;
         }
-        add(kind, src, dst, ro, &extra, subpath, false, &mut out)?;
+        add(kind, src, dst, ro, &extra, "", subpath, false, &mut out)?;
     }
     if let Some(map) = host["Tmpfs"].as_object() {
         for (dst, opts) in map {
             // `--tmpfs /x:noexec,size=64m`: flags and options alike.
             let opts = opts.as_str().unwrap_or("").split(',').filter(|o| !o.is_empty() && *o != "tmpfs").collect::<Vec<_>>().join(",");
-            add("tmpfs", "", dst, false, &opts, "", false, &mut out)?;
+            add("tmpfs", "", dst, false, &opts, "", "", false, &mut out)?;
         }
     }
     // `--volumes-from other[:ro]`: every volume and bind of the other
@@ -3093,6 +3309,13 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
             let dst = i["Destination"].as_str().unwrap_or_default().trim_end_matches('/').to_owned();
             if out.info.iter().any(|m| m["Destination"].as_str().map(|d| d.trim_end_matches('/')) == Some(dst.as_str())) {
                 continue;
+            }
+            if selinux_relabels
+                && i["Type"] == "bind"
+                && line.split('\t').nth(2).is_some_and(|w| w.split(',').any(|f| matches!(f, "relabel=z" | "relabel=Z")))
+                && let Some(bsrc) = i["Source"].as_str()
+            {
+                super::selinux::check_relabel_source(bsrc, std::path::Path::new("/")).map_err(Error::BadRequest)?;
             }
             // The volume is the other container's too: kept, never taken
             // with this one on `--rm`.
@@ -3119,7 +3342,7 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
     for dst in anonymous {
         let taken = out.info.iter().any(|i| i["Destination"].as_str().map(|d| d.trim_end_matches('/')) == Some(dst.trim_end_matches('/')));
         if !taken {
-            add("volume", "", &dst, false, "", "", false, &mut out)?;
+            add("volume", "", &dst, false, "", "", "", false, &mut out)?;
         }
     }
     Ok(out)
@@ -3227,7 +3450,8 @@ fn volume_create(req: &Request, engine: &Engine, caller: &super::caller::Caller)
     };
     let options = super::volumes::local_options(&body["DriverOpts"]).map_err(Error::BadRequest)?;
     let wsl_distro = caller.wsl_distro();
-    validate_volume_options(&options, super::binds::wsl(), wsl_distro)?;
+    let windows_compose = is_windows_compose(caller, &body["Labels"]);
+    validate_volume_options(&options, super::binds::wsl(), wsl_distro, windows_compose)?;
     let v = engine.volume_ensure_with_distro(&name, body["Labels"].clone(), options, wsl_distro.map(str::to_owned))?;
     Ok(volume_json(&v))
 }
@@ -3267,6 +3491,7 @@ fn volume_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
 
 fn volumes(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let f = filters(req, &["name", "label", "label!", "dangling", "driver"])?;
+    let dangling = f.bool("dangling").map_err(Error::BadRequest)?;
     let list: Vec<Value> = engine
         .volume_list()
         .iter()
@@ -3274,7 +3499,7 @@ fn volumes(req: &Request, engine: &Engine) -> Result<Value, Error> {
             f.name(&v.name)
                 && f.labels(&v.labels)
                 && f.any("driver", |d| d == "local")
-                && f.bool("dangling").is_none_or(|d| d == engine.volume_users(&v.name).is_empty())
+                && dangling.is_none_or(|d| d == engine.volume_users(&v.name).is_empty())
         })
         .map(volume_json)
         .collect();
@@ -3551,26 +3776,103 @@ pub(super) fn limits_from(h: &Value, base: super::engine::Limits) -> Result<supe
     }
     // Only a memory limit: as much swap again, which Docker writes down.
     l.memory_swap = l.memory_swap();
-    if let Some(n) = h["NanoCpus"].as_u64().filter(|n| *n > 0) {
-        // --cpus 1.5 -> 150 ms of CPU time every 100 ms.
-        l.cpu_period = 100_000;
-        l.cpu_quota = (n / 10_000) as i64;
+    const MAX_CPU_QUOTA: i64 = (1 << 44) - 1;
+    let nano_cpus = match &h["NanoCpus"] {
+        Value::Null => None,
+        v if v.as_i64() == Some(0) => None,
+        v => match v.as_i64() {
+            Some(n) if n >= 10_000_000 && n / 10_000 <= MAX_CPU_QUOTA => Some(n),
+            _ => {
+                return Err(Error::BadRequest(
+                    "range of CPUs is from 0.01 (NanoCpus cannot be less than 10000000)".into(),
+                ));
+            }
+        },
+    };
+    let cpu_period = match &h["CpuPeriod"] {
+        Value::Null => None,
+        v if v.as_i64() == Some(0) => None,
+        v => match v.as_i64() {
+            Some(p) if (1_000..=1_000_000).contains(&p) => Some(p as u32),
+            _ => {
+                return Err(Error::BadRequest(
+                    "CPU cfs period can not be less than 1ms (i.e. 1000) or larger than 1s (i.e. 1000000)".into(),
+                ));
+            }
+        },
+    };
+    let cpu_quota = match &h["CpuQuota"] {
+        Value::Null => None,
+        v if v.as_i64() == Some(0) => None,
+        v => match v.as_i64() {
+            Some(-1) => Some(-1),
+            Some(q) if (1_000..=MAX_CPU_QUOTA).contains(&q) => Some(q),
+            _ => {
+                return Err(Error::BadRequest(
+                    "CPU cfs quota can not be less than 1ms (i.e. 1000)".into(),
+                ));
+            }
+        },
+    };
+    if nano_cpus.is_some() {
+        if cpu_quota.is_some_and(|q| q > 0) {
+            return Err(Error::BadRequest(
+                "Conflicting options: Nano CPUs and CPU Quota cannot both be set".into(),
+            ));
+        }
+        if cpu_period.is_some() {
+            return Err(Error::BadRequest(
+                "Conflicting options: Nano CPUs and CPU Period cannot both be set".into(),
+            ));
+        }
+        if cpu_quota != Some(-1) {
+            if l.cpu_period > 0 {
+                return Err(Error::Conflict(
+                    "Conflicting options: Nano CPUs cannot be updated as CPU Period has already been set".into(),
+                ));
+            }
+            if l.cpu_quota > 0 {
+                return Err(Error::Conflict(
+                    "Conflicting options: Nano CPUs cannot be updated as CPU Quota has already been set".into(),
+                ));
+            }
+        }
     }
-    if let Some(period) = h["CpuPeriod"].as_u64().filter(|p| *p > 0) {
-        l.cpu_period = u32::try_from(period).map_err(|_| Error::BadRequest("CpuPeriod is too large".into()))?;
+    if cpu_quota.is_some_and(|q| q > 0) && l.nano_cpus > 0 {
+        return Err(Error::Conflict(
+            "Conflicting options: CPU Quota cannot be updated as NanoCPUs has already been set".into(),
+        ));
     }
-    if let Some(q) = h["CpuQuota"].as_i64().filter(|q| *q != 0) {
+    if cpu_period.is_some() && l.nano_cpus > 0 {
+        return Err(Error::Conflict(
+            "Conflicting options: CPU Period cannot be updated as NanoCPUs has already been set".into(),
+        ));
+    }
+    if let Some(n) = nano_cpus {
+        // --cpus 1.5 -> 150 ms of CPU time every 100 ms on the guest wire.
+        l.nano_cpus = n;
+        l.cpu_quota = 0;
+        l.cpu_period = 0;
+    }
+    if let Some(period) = cpu_period {
+        l.cpu_period = period;
+    }
+    if let Some(q) = cpu_quota {
         l.cpu_quota = q;
-        if q > 0 && l.cpu_period == 0 {
-            l.cpu_period = 100_000;
+        if q < 0 {
+            l.nano_cpus = 0;
         }
     }
     if let Some(shares) = h["CpuShares"].as_u64().filter(|s| *s > 0) {
         l.cpu_shares = shares;
         l.cpu_weight = cpu_weight(shares);
     }
-    if let Some(p) = h["PidsLimit"].as_u64().filter(|p| *p > 0) {
+    if h["PidsLimit"].as_i64().is_some_and(|p| p <= 0) {
+        l.pids_max = 0;
+        l.pids_limit_cleared = true;
+    } else if let Some(p) = h["PidsLimit"].as_u64() {
         l.pids_max = u32::try_from(p).map_err(|_| Error::BadRequest("PidsLimit is too large".into()))?;
+        l.pids_limit_cleared = false;
     }
     Ok(l)
 }
@@ -3652,6 +3954,34 @@ fn looks_windows_drive_path(s: &str) -> bool {
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
 }
 
+/// Whether `caller` is the Windows host CLI running Docker Compose against a
+/// project located on a Windows drive (`C:\...`, `I:/...`), rather than inside
+/// a `\\wsl.localhost\<distro>\...` UNC folder (#417).
+fn is_windows_compose(caller: &Caller, labels: &Value) -> bool {
+    if *caller != Caller::Host {
+        return false;
+    }
+    let mut saw_drive = false;
+    for p in [
+        "com.docker.compose.project.working_dir",
+        "com.docker.compose.project.config_files",
+        "com.docker.compose.project.environment_file",
+    ]
+    .into_iter()
+    .filter_map(|k| labels[k].as_str())
+    .flat_map(|v| v.split(',').map(str::trim))
+    .filter(|v| !v.is_empty())
+    {
+        if unc_wsl_distro(p).is_some() {
+            return false;
+        }
+        if looks_windows_drive_path(p) {
+            saw_drive = true;
+        }
+    }
+    saw_drive
+}
+
 fn created_wsl_distro(caller: &Caller, engine_distro: Option<&str>, labels: &Value) -> Option<String> {
     match caller {
         Caller::Wsl(d) if super::binds::valid_distro_name(d) => Some(d.clone()),
@@ -3718,8 +4048,9 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         super::seccomp::Choice::Unconfined => true,
         super::seccomp::Choice::Default => false,
     };
-    // So is an AppArmor profile name the kernel could not be asked for.
+    // So is an AppArmor profile name or SELinux label option the kernel could not be asked for.
     super::apparmor::choice(&security_opt).map_err(Error::BadRequest)?;
+    super::selinux::parse_label_opts(&security_opt).map_err(Error::BadRequest)?;
     // NetworkMode `bridge` too: Docker joins only the endpoints' networks
     // when there are any, whatever the mode names (k3d sends `bridge` with
     // its cluster network, #727), unless they list bridge.
@@ -3809,8 +4140,19 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         host_opts["IpcMode"] = json!(format!("container:{id}"));
     }
     super::hostopts::guest_lines(&host_opts, network_mode == "host").map_err(Error::BadRequest)?;
+    if host_opts["UTSMode"].as_str() == Some("host")
+        && (!body["Hostname"].as_str().unwrap_or_default().is_empty()
+            || !body["Domainname"].as_str().unwrap_or_default().is_empty())
+    {
+        return Err(Error::BadRequest("conflicting options: hostname and the UTS mode".into()));
+    }
     super::hostopts::check_device_requests(host).map_err(Error::BadRequest)?;
-    let limits = super::engine::Limits { shm_size: host["ShmSize"].as_u64().unwrap_or(0), ..limits_from(host, super::engine::Limits::default())? };
+    let limits = super::engine::Limits {
+        shm_size: host["ShmSize"].as_u64().unwrap_or(0),
+        // Docker treats a nonpositive limit at create as unset; only an update clears it.
+        pids_limit_cleared: false,
+        ..limits_from(host, super::engine::Limits::default())?
+    };
     if let Some(s) = body["StopSignal"].as_str().filter(|s| !s.is_empty()) {
         parse_signal(s)?;
     }
@@ -3940,6 +4282,8 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         volumes_from: strings(&host["VolumesFrom"]).unwrap_or_default(),
         pid_mode,
         wsl_distro: record_wsl_distro,
+        process_label: String::new(),
+        mount_label: String::new(),
         mounts: mounts.guest,
         mount_info: mounts.info,
         mount_request: mount_request(&body, &image_cfg),
@@ -4374,7 +4718,7 @@ fn inspect(c: &Container, nets: &[super::network::Network], anon_vols: &[String]
             } else {
                 0
             },
-            "PidsLimit": if c.spec.limits.pids_max > 0 { Value::from(c.spec.limits.pids_max) } else { Value::Null },
+            "PidsLimit": c.spec.limits.pids_limit(),
             "NetworkMode": c.spec.network_mode,
             "PidMode": c.spec.pid_mode,
             "VolumesFrom": if c.spec.volumes_from.is_empty() { Value::Null } else { json!(c.spec.volumes_from) },
@@ -4400,6 +4744,8 @@ fn inspect(c: &Container, nets: &[super::network::Network], anon_vols: &[String]
         c.started.is_some(),
         super::apparmor::host(),
     ));
+    v["ProcessLabel"] = json!(c.spec.process_label);
+    v["MountLabel"] = json!(c.spec.mount_label);
     for key in ["MaskedPaths", "ReadonlyPaths"] {
         v["HostConfig"][key] = super::hostopts::system_paths(&c.spec.host_opts, key, c.spec.privileged);
     }
@@ -4521,7 +4867,7 @@ fn network_json(engine: &Engine, n: &super::network::Network, with_members: bool
     })
 }
 
-fn network_matches(f: &Filters, engine: &Engine, n: &super::network::Network) -> bool {
+fn network_matches(f: &Filters, dangling: Option<bool>, engine: &Engine, n: &super::network::Network) -> bool {
     let labels = if n.labels.is_object() { n.labels.clone() } else { json!({}) };
     f.name(&n.name)
         && f.network_id(&n.id)
@@ -4529,15 +4875,16 @@ fn network_matches(f: &Filters, engine: &Engine, n: &super::network::Network) ->
         && f.labels(&labels)
         && f.any("scope", |v| v == "local")
         && f.any("type", |v| (v == "custom") != n.builtin())
-        && f.bool("dangling").is_none_or(|d| d == (!n.builtin() && engine.network_members(&n.name).is_empty()))
+        && dangling.is_none_or(|d| d == (!n.builtin() && engine.network_members(&n.name).is_empty()))
 }
 
 const NETWORK_FILTERS: &[&str] = &["name", "id", "driver", "label", "label!", "scope", "type", "dangling"];
 
 fn networks(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let f = filters(req, NETWORK_FILTERS)?;
+    let dangling = f.bool("dangling").map_err(Error::BadRequest)?;
     let list: Vec<super::network::Network> = engine.lock_net().all().to_vec();
-    Ok(Value::Array(list.iter().filter(|n| network_matches(&f, engine, n)).map(|n| network_json(engine, n, false)).collect()))
+    Ok(Value::Array(list.iter().filter(|n| network_matches(&f, dangling, engine, n)).map(|n| network_json(engine, n, false)).collect()))
 }
 
 fn network_inspect(engine: &Engine, key: &str) -> Result<Value, Error> {
@@ -4734,9 +5081,19 @@ fn exec_start(req: &Request, engine: &Arc<Engine>, id: &str, w: &mut UnixStream,
     if let Some(size) = console_size(&body["ConsoleSize"]) {
         engine.exec_console(id, size);
     }
-    let stdin = engine.with_exec(id, |e| e.config.stdin).unwrap_or(false);
+    let (stdin, tty_cfg) = engine.with_exec(id, |e| (e.config.stdin, e.config.tty)).unwrap_or((false, false));
     let (tty, rx) = match engine.exec_start(id) {
         Ok(v) => v,
+        Err(Error::BadRequest(m)) if !detach && m.starts_with("unable to start container process: ") => {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let line = if tty_cfg { format!("{m}\r\n") } else { format!("{m}\n") };
+            let _ = tx.send((Stream::Stderr, line.into_bytes()));
+            drop(tx);
+            http::upgrade_if_asked(req, w)?;
+            pump(rx, tty_cfg, true, true, w)?;
+            let _ = w.shutdown(std::net::Shutdown::Write);
+            return Ok(Next::Close);
+        }
         Err(e) => {
             error(w, e)?;
             return Ok(Next::KeepAlive);
@@ -8181,7 +8538,7 @@ mod network_option_tests {
     #[test]
     fn a_cpu_quota_can_be_removed_and_set_again() {
         let set = limits_from(&json!({"CpuPeriod": 60_000, "CpuQuota": 30_000}), Default::default()).unwrap();
-        assert_eq!(set.nano_cpus(), 500_000_000);
+        assert_eq!(set.nano_cpus(), 0);
         for update in [json!({}), json!({"CpuQuota": 0})] {
             assert_eq!(limits_from(&update, set).unwrap(), set);
         }
@@ -8191,16 +8548,24 @@ mod network_option_tests {
         assert_eq!(unlimited.wire().cpu_period, 60_000);
 
         let restored = limits_from(&json!({"CpuQuota": 15_000}), unlimited).unwrap();
-        assert_eq!((restored.wire().cpu_quota, restored.cpu_period, restored.nano_cpus()), (15_000, 60_000, 250_000_000));
+        assert_eq!((restored.wire().cpu_quota, restored.cpu_period, restored.nano_cpus()), (15_000, 60_000, 0));
 
-        // `--cpus 1.5` after `--cpu-quota=-1` resets period to 100_000 and quota to 150_000.
-        let by_cpus = limits_from(&json!({"NanoCpus": 1_500_000_000u64}), unlimited).unwrap();
-        assert_eq!((by_cpus.cpu_quota, by_cpus.cpu_period, by_cpus.nano_cpus()), (150_000, 100_000, 1_500_000_000));
+        // Period-only update preserves an active CpuQuota.
+        let new_period = limits_from(&json!({"CpuPeriod": 50_000}), restored).unwrap();
+        assert_eq!((new_period.cpu_quota, new_period.cpu_period, new_period.nano_cpus()), (15_000, 50_000, 0));
+
+        // When CpuPeriod is still set (60_000), Docker 29 refuses switching to NanoCpus;
+        // when only CpuQuota or NanoCpus was set (CpuPeriod == 0), `--cpu-quota=-1`
+        // followed by `--cpus 1.5` succeeds.
+        assert!(matches!(
+            limits_from(&json!({"NanoCpus": 1_500_000_000u64}), unlimited),
+            Err(Error::Conflict(_))
+        ));
+        let quota_only = limits_from(&json!({"CpuQuota": 30_000}), Default::default()).unwrap();
+        let cleared_quota_only = limits_from(&json!({"CpuQuota": -1}), quota_only).unwrap();
+        let by_cpus = limits_from(&json!({"NanoCpus": 1_500_000_000u64}), cleared_quota_only).unwrap();
+        assert_eq!((by_cpus.cpu_quota, by_cpus.cpu_period, by_cpus.nano_cpus()), (0, 0, 1_500_000_000));
         assert_eq!((by_cpus.wire().cpu_quota, by_cpus.wire().cpu_period), (150_000, 100_000));
-
-        // Period-only update preserves the active quota.
-        let new_period = limits_from(&json!({"CpuPeriod": 50_000}), by_cpus).unwrap();
-        assert_eq!((new_period.cpu_quota, new_period.cpu_period, new_period.nano_cpus()), (150_000, 50_000, 3_000_000_000));
 
         // Initial container creation (`api::create`) with `--cpu-quota=-1` and inspect round-trip.
         let initial_unlimited = limits_from(&json!({"CpuQuota": -1}), Default::default()).unwrap();
@@ -8246,18 +8611,197 @@ mod network_option_tests {
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
 
-        // Backwards-compatible serde deserialization of persisted 0.3.0 unsigned `cpu_quota` JSON
+        // Backwards-compatible serde deserialisation of persisted 0.3.0 unsigned `cpu_quota` JSON
         // and round-trip of negative `cpu_quota`.
         let saved_v030: super::super::engine::Limits = serde_json::from_str(
             r#"{"memory_max":0,"cpu_quota":50000,"cpu_period":100000,"cpu_weight":0,"pids_max":0}"#,
         )
         .unwrap();
-        assert_eq!((saved_v030.cpu_quota, saved_v030.cpu_period, saved_v030.nano_cpus()), (50_000, 100_000, 500_000_000));
-        assert_eq!(saved_v030.wire().cpu_quota, 50_000);
+        assert_eq!((saved_v030.cpu_quota, saved_v030.cpu_period, saved_v030.nano_cpus()), (50_000, 100_000, 0));
+        assert_eq!((saved_v030.wire().cpu_quota, saved_v030.wire().cpu_period), (50_000, 100_000));
 
         let persisted = serde_json::to_string(&unlimited).unwrap();
         let reloaded: super::super::engine::Limits = serde_json::from_str(&persisted).unwrap();
         assert_eq!(reloaded, unlimited);
+    }
+
+    #[test]
+    fn cpu_limits_validate_bounds_reject_conflicts_and_match_docker_inspect() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+
+        let root = std::env::temp_dir().join(format!(
+            "kiri-cpu-bounds-{}-{}",
+            std::process::id(),
+            super::super::engine::random_hex(6)
+        ));
+        let engine = super::super::engine::boot_without_vm(&root);
+        let cfg = json!({
+            "architecture": "arm64",
+            "os": "linux",
+            "config": {"Cmd": ["sleep", "10"]},
+            "rootfs": {"type": "layers", "diff_ids": []}
+        });
+        let mut w = engine.store.ingest().unwrap();
+        std::io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let (cfg_digest, _) = w.finish().unwrap();
+        engine
+            .store
+            .put_image(kiri_image::archive::from_config("empty:local".into(), &cfg_digest, &cfg, Vec::new()))
+            .unwrap();
+
+        let create_hc = |hc: Value| {
+            let body = json!({"Image": "empty:local", "HostConfig": hc});
+            let req = Request::internal("POST", "/containers/create", &[], serde_json::to_vec(&body).unwrap());
+            super::create(&req, &engine)
+        };
+        let update_http = |id: &str, body: Value| -> (u16, Value) {
+            let req = Request::internal(
+                "POST",
+                &format!("/containers/{id}/update"),
+                &[],
+                serde_json::to_vec(&body).unwrap(),
+            );
+            let (mut client, mut server) = UnixStream::pair().unwrap();
+            super::super::ops::route(&req, &engine, &Caller::Host, &mut server)
+                .unwrap()
+                .unwrap();
+            drop(server);
+            let mut raw = String::new();
+            client.read_to_string(&mut raw).unwrap();
+            let (head, payload) = raw.split_once("\r\n\r\n").unwrap();
+            let code: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+            (code, serde_json::from_str(payload).unwrap_or(Value::Null))
+        };
+
+        // 1. Out-of-range CpuPeriod, CpuQuota, and sub-0.01 / negative NanoCpus fail with 400
+        // before creating any container (never truncating NanoCpus 1..=9999 to 0 = unlimited).
+        for bad_period in [json!(-1), json!(1), json!(500), json!(999), json!(1_000_001), json!(2_000_000), json!(u64::MAX)] {
+            let (code, msg) = super::status_of(create_hc(json!({"CpuPeriod": bad_period})).unwrap_err());
+            assert_eq!(code, 400, "{bad_period}");
+            assert_eq!(msg, "CPU cfs period can not be less than 1ms (i.e. 1000) or larger than 1s (i.e. 1000000)");
+        }
+        for bad_quota in [json!(-5), json!(-2), json!(1), json!(500), json!(999), json!(u64::MAX)] {
+            let (code, msg) = super::status_of(create_hc(json!({"CpuQuota": bad_quota})).unwrap_err());
+            assert_eq!(code, 400, "{bad_quota}");
+            assert_eq!(msg, "CPU cfs quota can not be less than 1ms (i.e. 1000)");
+        }
+        for bad_nanos in [json!(-1), json!(1), json!(5_000), json!(9_999), json!(9_999_999), json!(u64::MAX)] {
+            let (code, msg) = super::status_of(create_hc(json!({"NanoCpus": bad_nanos})).unwrap_err());
+            assert_eq!(code, 400, "{bad_nanos}");
+            assert!(msg.contains("0.01"));
+        }
+        assert_eq!(
+            super::status_of(create_hc(json!({"NanoCpus": 500_000_000, "CpuQuota": 20_000})).unwrap_err()),
+            (400, "Conflicting options: Nano CPUs and CPU Quota cannot both be set".into()),
+        );
+        assert_eq!(
+            super::status_of(create_hc(json!({"NanoCpus": 500_000_000, "CpuPeriod": 50_000})).unwrap_err()),
+            (400, "Conflicting options: Nano CPUs and CPU Period cannot both be set".into()),
+        );
+        assert!(
+            super::list(&Request::internal("GET", "/containers/json", &[("all", "1")], Vec::new()), &engine)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "rejected creates must leave zero containers"
+        );
+
+        // 2. Minimum valid NanoCpus (0.01 CPU = 10_000_000) and Docker inspect parity.
+        let min_id = create_hc(json!({"NanoCpus": 10_000_000})).unwrap()["Id"].as_str().unwrap().to_owned();
+        let min_wire = engine.with(&min_id, |c| c.spec.limits.wire()).unwrap();
+        assert_eq!((min_wire.cpu_quota, min_wire.cpu_period), (1_000, 100_000));
+
+        let cpus_id = create_hc(json!({"NanoCpus": 500_000_000})).unwrap()["Id"].as_str().unwrap().to_owned();
+        let hc_cpus = &super::container_inspect(&engine, &cpus_id).unwrap()["HostConfig"];
+        assert_eq!(
+            (hc_cpus["NanoCpus"].as_i64(), hc_cpus["CpuQuota"].as_i64(), hc_cpus["CpuPeriod"].as_u64()),
+            (Some(500_000_000), Some(0), Some(0)),
+        );
+
+        let quota_id = create_hc(json!({"CpuQuota": 30_000})).unwrap()["Id"].as_str().unwrap().to_owned();
+        let hc_quota = &super::container_inspect(&engine, &quota_id).unwrap()["HostConfig"];
+        assert_eq!(
+            (hc_quota["NanoCpus"].as_i64(), hc_quota["CpuQuota"].as_i64(), hc_quota["CpuPeriod"].as_u64()),
+            (Some(0), Some(30_000), Some(0)),
+        );
+
+        // 3. `docker update` validation, conflicts (400 vs 409), and `--cpu-quota -1` -> `--cpus 1.0`.
+        for bad in [
+            json!({"CpuPeriod": 500}),
+            json!({"CpuQuota": 500}),
+            json!({"CpuQuota": -5}),
+            json!({"NanoCpus": 5_000}),
+            json!({"NanoCpus": -1}),
+            json!({"NanoCpus": 500_000_000, "CpuQuota": 20_000}),
+        ] {
+            let (code, _) = update_http(&cpus_id, bad.clone());
+            assert_eq!(code, 400, "expected 400 for {bad}");
+        }
+        assert_eq!(update_http(&cpus_id, json!({"CpuQuota": 20_000})).0, 409);
+        assert_eq!(update_http(&cpus_id, json!({"CpuPeriod": 50_000})).0, 409);
+        assert_eq!(update_http(&quota_id, json!({"NanoCpus": 500_000_000})).0, 409);
+
+        // Clearing quota with `--cpu-quota -1` works on BOTH `--cpus` and `--cpu-quota` containers,
+        // and subsequent `--cpus 1.0` works when CpuPeriod was not pinned.
+        assert_eq!(update_http(&cpus_id, json!({"CpuQuota": -1})).0, 200);
+        assert_eq!(engine.with(&cpus_id, |c| c.spec.limits.wire().cpu_quota).unwrap(), 0);
+        assert_eq!(update_http(&cpus_id, json!({"NanoCpus": 1_000_000_000})).0, 200);
+        let hc_after = &super::container_inspect(&engine, &cpus_id).unwrap()["HostConfig"];
+        assert_eq!(
+            (hc_after["NanoCpus"].as_i64(), hc_after["CpuQuota"].as_i64(), hc_after["CpuPeriod"].as_u64()),
+            (Some(1_000_000_000), Some(0), Some(0)),
+        );
+        assert_eq!(engine.with(&cpus_id, |c| (c.spec.limits.wire().cpu_quota, c.spec.limits.wire().cpu_period)).unwrap(), (100_000, 100_000));
+
+        assert_eq!(update_http(&quota_id, json!({"CpuQuota": -1})).0, 200);
+        assert_eq!(engine.with(&quota_id, |c| c.spec.limits.wire().cpu_quota).unwrap(), 0);
+        assert_eq!(update_http(&quota_id, json!({"NanoCpus": 1_000_000_000})).0, 200);
+        assert_eq!(engine.with(&quota_id, |c| (c.spec.limits.wire().cpu_quota, c.spec.limits.wire().cpu_period)).unwrap(), (100_000, 100_000));
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pid_limit_updates_preserve_missing_values_and_clear_nonpositive_values() {
+        use super::super::engine::Limits;
+        let capped = limits_from(&json!({"PidsLimit": 64}), Default::default()).unwrap();
+        assert_eq!(capped.pids_limit(), Some(64));
+        for update in [json!({}), json!({"PidsLimit": null})] {
+            assert_eq!(limits_from(&update, capped).unwrap(), capped);
+        }
+        for value in [-1, 0, -7] {
+            let cleared = limits_from(&json!({"PidsLimit": value}), capped).unwrap();
+            assert_eq!(cleared.wire().pids_max, 0, "PidsLimit={value}");
+            let saved = serde_json::to_vec(&cleared).unwrap();
+            let reloaded: Limits = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(reloaded.pids_limit(), Some(0));
+            assert_eq!(limits_from(&json!({}), reloaded).unwrap(), cleared);
+            let capped_again = limits_from(&json!({"PidsLimit": 64}), cleared).unwrap();
+            assert_eq!(capped_again, capped);
+        }
+        // Old containers stored only pids_max. Zero meant the default.
+        let mut legacy = json!({"memory_max": 0, "cpu_quota": 0, "cpu_period": 0, "cpu_weight": 0, "pids_max": 0});
+        for (stored, inspected) in [(0, None), (64, Some(64))] {
+            legacy["pids_max"] = json!(stored);
+            let limits: Limits = serde_json::from_value(legacy.clone()).unwrap();
+            assert_eq!(limits.pids_limit(), inspected);
+        }
+    }
+
+    #[test]
+    fn inspect_treats_nonpositive_pid_limits_as_unset_at_create() {
+        for (label, value, expected) in [
+            ("null", Value::Null, Value::Null),
+            ("zero", json!(0), Value::Null),
+            ("negative", json!(-1), Value::Null),
+            ("positive", json!(64), json!(64)),
+        ] {
+            let info = inspect_after_create(label, json!({"HostConfig": {"NetworkMode": "none", "PidsLimit": value}}));
+            assert_eq!(info["HostConfig"]["PidsLimit"], expected);
+        }
     }
 
     #[test]
@@ -8274,16 +8818,10 @@ mod network_option_tests {
         assert!(matches!(limits_from(&json!({"CpuQuota": 100_000, "CpuPeriod": big}), Default::default()), Err(Error::BadRequest(_))));
         assert!(matches!(limits_from(&json!({"CpuQuota": 100_000, "CpuPeriod": u64::MAX}), Default::default()), Err(Error::BadRequest(_))));
         assert_eq!(limits_from(&json!({"CpuQuota": 100_000, "CpuPeriod": 50_000}), Default::default()).unwrap().cpu_period, 50_000);
-        assert_eq!(limits_from(&json!({"CpuQuota": 100_000, "CpuPeriod": 0}), Default::default()).unwrap().cpu_period, 100_000);
-        assert_eq!(limits_from(&json!({"CpuQuota": 100_000, "CpuPeriod": -1}), Default::default()).unwrap().cpu_period, 100_000);
+        assert_eq!(limits_from(&json!({"CpuQuota": 100_000, "CpuPeriod": 0}), Default::default()).unwrap().cpu_period, 0);
+        assert!(matches!(limits_from(&json!({"CpuQuota": 100_000, "CpuPeriod": -1}), Default::default()), Err(Error::BadRequest(_))));
         assert!(matches!(limits_from(&json!({"PidsLimit": big}), Default::default()), Err(Error::BadRequest(_))));
         assert!(matches!(limits_from(&json!({"PidsLimit": u64::MAX}), Default::default()), Err(Error::BadRequest(_))));
-        let pids_set = limits_from(&json!({"PidsLimit": 256}), Default::default()).unwrap();
-        assert_eq!(pids_set.pids_max, 256);
-        assert_eq!(limits_from(&json!({"PidsLimit": 0}), Default::default()).unwrap().pids_max, 0);
-        assert_eq!(limits_from(&json!({"PidsLimit": -1}), Default::default()).unwrap().pids_max, 0);
-        assert_eq!(limits_from(&json!({"PidsLimit": 0}), pids_set).unwrap().pids_max, 256);
-        assert_eq!(limits_from(&json!({"PidsLimit": -1}), pids_set).unwrap().pids_max, 256);
         assert!(matches!(restart_policy(&json!({"Name": "on-failure", "MaximumRetryCount": big}), true), Err(Error::BadRequest(_))));
         assert!(matches!(restart_policy(&json!({"Name": "on-failure", "MaximumRetryCount": u64::MAX}), false), Err(Error::BadRequest(_))));
         assert_eq!(restart_policy(&json!({"Name": "on-failure", "MaximumRetryCount": 5}), true).unwrap().max_retries, 5);
@@ -8484,7 +9022,49 @@ mod network_option_tests {
         let p = Some("http://127.0.0.1:7892");
         assert_eq!(super::pull_hint(&http("io: Connection refused (os error 111)"), "docker.io", p).unwrap(), "the proxy http://127.0.0.1:7892 refused the connection or closed it: is it running?");
         assert_eq!(super::pull_hint(&http("timeout: connect"), "docker.io", p).unwrap(), "no answer from the proxy http://127.0.0.1:7892");
-        assert_eq!(super::pull_hint(&http("timeout: connect"), "docker.io", None).unwrap(), "couldn't reach Docker Hub: check the network, or set a proxy in Settings → Network");
+        assert_eq!(
+            super::pull_hint(&http("io: SOCKS5 proxy authentication required"), "docker.io", Some("socks5h://127.0.0.1:1080")).unwrap(),
+            "the proxy socks5h://127.0.0.1:1080 asked for a login: put it in the proxy address, socks5h://user:password@host:port"
+        );
+        assert_eq!(
+            super::pull_hint(&http("timeout: connect"), "docker.io", None).unwrap(),
+            "couldn't reach Docker Hub: check the network, set a mirror in Settings → Registries (registry-mirrors), or set an HTTP or SOCKS5 proxy in Settings → Network"
+        );
+        assert_eq!(
+            super::pull_hint_with(&http("timeout: connect"), "docker.io", None, false, true).unwrap(),
+            "couldn't reach Docker Hub: check the network, or set a proxy in Settings → Network"
+        );
+        for tls_err in [
+            "io: tls handshake eof",
+            "io: Connection reset by peer (os error 54)",
+            "io: Connection aborted (os error 53)",
+            "rustls: peer closed connection without sending TLS close_notify",
+            "tls: handshake failed",
+        ] {
+            assert_eq!(
+                super::pull_hint_with(&http(tls_err), "docker.io", None, false, false).unwrap(),
+                "Docker Hub's TLS handshake was reset or blocked: set a mirror in Settings → Registries (registry-mirrors) or an HTTP or SOCKS5 proxy in Settings → Network",
+                "{tls_err}"
+            );
+            assert_eq!(
+                super::pull_hint_with(&http(tls_err), "auth.docker.io", None, false, false).unwrap(),
+                "Docker Hub's TLS handshake was reset or blocked: set a mirror in Settings → Registries (registry-mirrors) or an HTTP or SOCKS5 proxy in Settings → Network",
+                "{tls_err}"
+            );
+        }
+        assert_eq!(
+            super::pull_hint_with(&http("io: tls handshake eof"), "docker.io", None, true, false).unwrap(),
+            "couldn't reach Docker Hub: automatic proxy configuration (PAC) scripts are not evaluated; set an HTTP or SOCKS5 proxy in Settings → Network or a mirror in Settings → Registries"
+        );
+        assert_eq!(
+            super::pull_hint_with(&http("timeout: connect"), "ghcr.io", None, true, false).unwrap(),
+            "couldn't reach ghcr.io: automatic proxy configuration (PAC) scripts are not evaluated; set an HTTP or SOCKS5 proxy in Settings → Network"
+        );
+        // UnknownIssuer on a private/local registry is a certificate trust issue, not a Docker Hub TLS reset.
+        assert_eq!(
+            super::pull_hint_with(&http("rustls: invalid peer certificate: UnknownIssuer"), "127.0.0.1:5444", None, false, false),
+            None
+        );
         assert!(super::pull_hint(&http("io: failed to lookup address information"), "ghcr.io", None).unwrap().starts_with("couldn't look up ghcr.io"));
         let status = |status| Error::Status { url: "u".into(), status, body: String::new() };
         assert!(super::pull_hint(&status(429), "docker.io", None).unwrap().starts_with("Docker Hub limits"));
@@ -8492,6 +9072,21 @@ mod network_option_tests {
         assert_eq!(super::pull_hint(&status(401), "docker.io", None).unwrap(), "Docker Hub asked for a login: docker login");
         assert_eq!(super::pull_hint(&status(500), "docker.io", None), None);
         assert_eq!(super::pull_hint(&Error::NotFound("no such image".into()), "docker.io", p), None);
+
+        // Custom proxy validation accepts HTTP/HTTPS/SOCKS5/SOCKS5h and rejects SOCKS4.
+        for valid in [
+            "127.0.0.1:7890",
+            "http://127.0.0.1:7890",
+            "https://proxy.corp:8443",
+            "socks5://127.0.0.1:1080",
+            "socks5h://alice:pw@127.0.0.1:10808",
+            "socks://127.0.0.1:1080",
+        ] {
+            super::validate_custom_proxy("https", valid).expect(valid);
+        }
+        for invalid in ["socks4://127.0.0.1:1080", "socks4a://127.0.0.1:1080", "ftp://127.0.0.1:21"] {
+            assert!(super::validate_custom_proxy("https", invalid).is_err(), "{invalid}");
+        }
     }
 
     /// macOS's "No route to host" from a registry on the local network says
@@ -8663,6 +9258,73 @@ mod network_option_tests {
         assert_eq!(super::container_inspect(&reloaded, &join_id).unwrap()["HostConfig"]["IpcMode"], format!("container:{share_id}"));
         assert_eq!(super::container_inspect(&reloaded, &uts_id).unwrap()["HostConfig"]["UTSMode"], "host");
         drop(reloaded);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uts_host_rejects_hostname_and_domainname_while_allowing_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "kiri-uts-host-hostname-{}-{}",
+            std::process::id(),
+            super::super::engine::random_hex(6)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = super::super::engine::boot_without_vm(&dir);
+        let cfg = json!({"created": "2026-11-29T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Cmd": ["true"]}});
+        let mut w = engine.store.ingest().unwrap();
+        io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let (digest, _) = w.finish().unwrap();
+        engine.store.put_image(kiri_image::archive::from_config("demo:local".into(), &digest, &cfg, Vec::new())).unwrap();
+
+        let create_body = |body: Value| {
+            super::create(&Request::internal("POST", "/containers/create", &[], serde_json::to_vec(&body).unwrap()), &engine)
+        };
+
+        // Explicit Hostname or Domainname with UTSMode=host is refused with Docker's 400 conflict,
+        // including before image lookup.
+        for bad in [
+            json!({"Image": "demo:local", "Hostname": "customhost", "HostConfig": {"UTSMode": "host"}}),
+            json!({"Image": "demo:local", "Domainname": "example.com", "HostConfig": {"UTSMode": "host"}}),
+            json!({"Image": "demo:local", "Hostname": "customhost", "Domainname": "example.com", "HostConfig": {"UTSMode": "host"}}),
+            json!({"Image": "missing:image", "Hostname": "customhost", "HostConfig": {"UTSMode": "host"}}),
+        ] {
+            assert_eq!(
+                super::status_of(create_body(bad.clone()).unwrap_err()),
+                (400, "conflicting options: hostname and the UTS mode".into()),
+                "{bad}"
+            );
+        }
+
+        // Omitted, null, or empty Hostname/Domainname with UTSMode=host continues to succeed.
+        for ok in [
+            json!({"Image": "demo:local", "HostConfig": {"UTSMode": "host"}}),
+            json!({"Image": "demo:local", "Hostname": "", "Domainname": "", "HostConfig": {"UTSMode": "host"}}),
+            json!({"Image": "demo:local", "Hostname": Value::Null, "Domainname": Value::Null, "HostConfig": {"UTSMode": "host"}}),
+        ] {
+            let id = create_body(ok.clone()).unwrap()["Id"].as_str().unwrap().to_owned();
+            let ins = super::container_inspect(&engine, &id).unwrap();
+            assert_eq!(ins["HostConfig"]["UTSMode"], "host");
+            assert_eq!(ins["Config"]["Hostname"], &id[..12]);
+            assert_eq!(ins["Config"]["Domainname"], "");
+        }
+
+        // Default UTS namespace still accepts explicit Hostname and Domainname.
+        let id = create_body(json!({
+            "Image": "demo:local",
+            "Hostname": "customhost",
+            "Domainname": "example.com",
+            "HostConfig": {"UTSMode": ""}
+        }))
+        .unwrap()["Id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let ins = super::container_inspect(&engine, &id).unwrap();
+        assert_eq!(ins["Config"]["Hostname"], "customhost");
+        assert_eq!(ins["Config"]["Domainname"], "example.com");
+
+        drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9674,6 +10336,12 @@ mod resources_disk_tests {
         assert_eq!(created_wsl_distro(&Caller::Host, None, &empty), None);
         assert_eq!(created_wsl_distro(&Caller::Container, Some("Ubuntu"), &empty), None);
         assert_eq!(created_wsl_distro(&Caller::Wsl("../evil".into()), Some("kiri"), &empty), None);
+        assert!(is_windows_compose(&Caller::Host, &json!({"com.docker.compose.project.working_dir": r"I:\src\docker\apache1"})));
+        assert!(is_windows_compose(&Caller::Host, &json!({"com.docker.compose.project.config_files": r"I:\src\docker\apache1\compose.yaml"})));
+        assert!(is_windows_compose(&Caller::Host, &json!({"com.docker.compose.project.environment_file": "C:/proj/.env"})));
+        assert!(!is_windows_compose(&Caller::Host, &json!({"com.docker.compose.project.config_files": r"\\wsl.localhost\Ubuntu-24.04\home\me\compose.yaml"})));
+        assert!(!is_windows_compose(&Caller::Wsl("Ubuntu".into()), &json!({"com.docker.compose.project.working_dir": r"I:\src\docker\apache1"})));
+        assert!(!is_windows_compose(&Caller::Host, &empty));
 
         let base_spec = || -> super::super::engine::Spec {
             serde_json::from_value(json!({
@@ -10062,6 +10730,224 @@ mod resources_disk_tests {
         }
 
         drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn exec_start_detached_returns_400_and_attached_streams_oci_refusal() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let (status, msg) = status_of(Error::BadRequest(
+            "unable to start container process: exec: \"nope\": executable file not found in $PATH".into(),
+        ));
+        assert_eq!(status, 400);
+        assert!(msg.contains("executable file not found in $PATH"), "{msg}");
+
+        // Verify multiplexed vs TTY framing when an attached `exec_start` streams a pre-exec refusal.
+        for (tty, upgrade) in [(false, true), (true, false)] {
+            let (mut client, mut server) = UnixStream::pair().unwrap();
+            let m = "unable to start container process: exec: \"/etc/passwd\": permission denied";
+            let (tx, rx) = std::sync::mpsc::channel();
+            let line = if tty { format!("{m}\r\n") } else { format!("{m}\n") };
+            tx.send((Stream::Stderr, line.into_bytes())).unwrap();
+            drop(tx);
+            let hdr = if upgrade {
+                "POST /v1.47/exec/e1/start HTTP/1.1\r\nHost: d\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Length: 16\r\n\r\n{\"Detach\":false}"
+            } else {
+                "POST /v1.47/exec/e1/start HTTP/1.1\r\nHost: d\r\nContent-Length: 16\r\n\r\n{\"Detach\":false}"
+            };
+            client.write_all(hdr.as_bytes()).unwrap();
+            let mut br = std::io::BufReader::new(server.try_clone().unwrap());
+            let req = http::read_request(&mut br, |_, _| false).unwrap().unwrap();
+            http::upgrade_if_asked(&req, &mut server).unwrap();
+            pump(rx, tty, true, true, &mut server).unwrap();
+            drop((server, br));
+            let mut raw = Vec::new();
+            client.read_to_end(&mut raw).unwrap();
+            let text = String::from_utf8_lossy(&raw);
+            if upgrade {
+                assert!(text.starts_with("HTTP/1.1 101 UPGRADED\r\n"), "{text}");
+            } else {
+                assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+            }
+            assert!(text.contains("exec: \"/etc/passwd\": permission denied"), "{text}");
+        }
+    }
+
+    #[test]
+    fn selinux_binds_relabel_modes_inspect_labels_and_security_opt_validation() {
+        let root = std::env::temp_dir().join(format!("kiri-selinux-api-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kiri-selinux-binds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&root).unwrap();
+        let sub_a = dir.join("a");
+        let sub_b = dir.join("b");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+        let (sa, sb) = (sub_a.to_str().unwrap(), sub_b.to_str().unwrap());
+
+        let engine = super::super::engine::boot_without_vm(&root);
+        let cfg = json!({"created": "2026-11-20T00:00:00Z", "architecture": std::env::consts::ARCH, "os": "linux", "config": {"Cmd": ["true"]}});
+        let mut w = engine.store.ingest().unwrap();
+        std::io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let (cfg_digest, _) = w.finish().unwrap();
+        let image = kiri_image::archive::from_config("selinux-api:1".into(), &cfg_digest, &cfg, Vec::new());
+        engine.store.put_image(image.clone()).unwrap();
+
+        // 1. `:z`, `:Z`, `:ro,Z`, `:Z,ro`, and `:rw,z` preserve Mode in inspect and encode `relabel=` for kiri-init.
+        let m = mounts(
+            &json!({"HostConfig": {"Binds": [
+                format!("{sa}:/shared:z"),
+                format!("{sb}:/priv:ro,Z"),
+            ]}}),
+            &engine,
+            &image,
+        )
+        .unwrap();
+        assert_eq!(m.info[0]["Mode"], "z");
+        assert_eq!(m.info[0]["RW"], true);
+        assert!(m.guest[0].ends_with("\t/shared\trelabel=z"), "{:?}", m.guest[0]);
+        assert_eq!(m.info[1]["Mode"], "ro,Z");
+        assert_eq!(m.info[1]["RW"], false);
+        assert!(m.guest[1].ends_with("\t/priv\trelabel=Z,ro"), "{:?}", m.guest[1]);
+
+        // `--volumes-from` keeps shared `relabel=z` while stripping private `relabel=Z`.
+        let borrowed = volumes_from_mounts(&m.guest, &m.info, false);
+        assert!(borrowed[0].0.ends_with("\t/shared\trelabel=z"), "{:?}", borrowed[0].0);
+        assert!(borrowed[1].0.ends_with("\t/priv\tro"), "private relabel=Z stripped: {:?}", borrowed[1].0);
+
+        // 2. Conflicting `:z,Z` / `:Z,z` fails with Docker's `invalid mode: ...` error.
+        for bad_mode in ["z,Z", "Z,z"] {
+            let Err(err) = mounts(
+                &json!({"HostConfig": {"Binds": [format!("{sa}:/mnt:{bad_mode}")]}}),
+                &engine,
+                &image,
+            ) else {
+                panic!("expected {bad_mode} to fail");
+            };
+            assert!(matches!(err, Error::BadRequest(ref msg) if msg == &format!("invalid mode: {bad_mode}")), "{err:?}");
+            assert!(matches!(parse_volumes_from(&format!("db:{bad_mode}")), Err(Error::BadRequest(_))));
+        }
+
+        // 3. When SELinux relabelling is active, dangerous host roots (`/`, `/etc`, `/etc/passwd`, `/usr`, `/var`, `/tmp`)
+        //    are refused; when SELinux relabelling is inactive (macOS, Windows, Ubuntu, `--privileged`, or `label=disable`),
+        //    `:z` and `:Z` remain a non-breaking no-op matching Docker 29 / `opencontainers/selinux`.
+        for bad_root in ["/", "/etc", "/etc/passwd", "/usr", "/var", "/bin", "/tmp"] {
+            let Err(err) = mounts_with_selinux(
+                &json!({"HostConfig": {"Binds": [format!("{bad_root}:/mnt:Z")]}}),
+                &engine,
+                &image,
+                true,
+            ) else {
+                panic!("expected {bad_root} relabel to fail when SELinux relabelling is active");
+            };
+            let Error::BadRequest(msg) = err else { panic!("{bad_root}: {err:?}") };
+            if bad_root != "/" {
+                assert!(msg.contains("SELinux relabelling"), "{bad_root}: {msg}");
+            }
+        }
+        assert!(
+            mounts_with_selinux(
+                &json!({"HostConfig": {"Binds": ["/tmp:/mnt:z"]}}),
+                &engine,
+                &image,
+                false,
+            )
+            .is_ok(),
+            "non-SELinux hosts and label=disable must allow -v /tmp:/mnt:z as a no-op"
+        );
+
+        // Revalidation at start/cp blocks dangerous sources when `selinux_relabels` is true and always blocks tampered relabel options.
+        assert!(
+            revalidate_mounts_for_selinux(
+                &engine,
+                &["/etc\t/mnt\trelabel=Z".to_owned()],
+                &[json!({"Type": "bind", "Source": "/etc", "Destination": "/mnt", "Mode": "Z", "RW": true})],
+                |_| None,
+                false,
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            revalidate_mounts_for_selinux(
+                &engine,
+                &["/tmp\t/mnt\trelabel=z".to_owned()],
+                &[json!({"Type": "bind", "Source": "/tmp", "Destination": "/mnt", "Mode": "z", "RW": true})],
+                |_| None,
+                false,
+                false,
+            )
+            .is_ok()
+        );
+        assert!(
+            revalidate_mounts_for(
+                &engine,
+                &[format!("{sa}\t/mnt\trelabel=evil")],
+                &[json!({"Type": "bind", "Source": sa, "Destination": "/mnt", "Mode": "Z", "RW": true})],
+                |_| None,
+                false,
+            )
+            .is_err()
+        );
+
+        // 4. `POST /containers/create` validates `--security-opt label=...` upfront and exposes ProcessLabel/MountLabel in inspect.
+        let bad_create = Request::internal(
+            "POST",
+            "/containers/create",
+            &[],
+            serde_json::to_vec(&json!({
+                "Image": "selinux-api:1",
+                "Cmd": ["true"],
+                "HostConfig": {"SecurityOpt": ["label=bogus:val"]},
+            }))
+            .unwrap(),
+        );
+        assert!(matches!(create_inner(&bad_create, &engine, &Caller::Host, None), Err(Error::BadRequest(_))));
+
+        let ok_create = Request::internal(
+            "POST",
+            "/containers/create",
+            &[("name", "se-ok")],
+            serde_json::to_vec(&json!({
+                "Image": "selinux-api:1",
+                "Cmd": ["true"],
+                "HostConfig": {
+                    "Binds": [format!("{sa}:/shared:z")],
+                    "SecurityOpt": ["label=type:spc_t", "label=level:s0:c5,c9"],
+                },
+            }))
+            .unwrap(),
+        );
+        let created = create_inner(&ok_create, &engine, &Caller::Host, None).unwrap();
+        let cid = created["Id"].as_str().unwrap().to_owned();
+        let inspected = container_inspect(&engine, &cid).unwrap();
+        assert!(inspected.get("ProcessLabel").is_some());
+        assert!(inspected.get("MountLabel").is_some());
+        assert_eq!(inspected["Mounts"][0]["Mode"], "z");
+
+        // Verify Spec::start_opts and Spec::exec_opts carry SELinux labels across start and exec,
+        // and omit `selinux-mount` / `selinux-shared` when `mount_label` is empty (`label=disable` or `--privileged`).
+        let mut unlabeled_spec = engine.with(&cid, |c| c.spec.clone()).unwrap();
+        unlabeled_spec.process_label.clear();
+        unlabeled_spec.mount_label.clear();
+        let u_opts = unlabeled_spec.start_opts(false).unwrap();
+        assert!(!u_opts.iter().any(|l| l.starts_with("selinux")), "{u_opts:?}");
+
+        let mut labeled_spec = unlabeled_spec;
+        labeled_spec.process_label = "system_u:system_r:container_t:s0:c5,c9".into();
+        labeled_spec.mount_label = "system_u:object_r:container_file_t:s0:c5,c9".into();
+        let s_opts = labeled_spec.start_opts(false).unwrap();
+        assert!(s_opts.contains(&"selinux\tsystem_u:system_r:container_t:s0:c5,c9".to_owned()), "{s_opts:?}");
+        assert!(s_opts.contains(&"selinux-mount\tsystem_u:object_r:container_file_t:s0:c5,c9".to_owned()), "{s_opts:?}");
+        assert!(s_opts.contains(&"selinux-shared\tsystem_u:object_r:container_file_t:s0".to_owned()), "{s_opts:?}");
+        let e_opts = labeled_spec.exec_opts();
+        assert!(e_opts.contains(&"selinux\tsystem_u:system_r:container_t:s0:c5,c9".to_owned()), "{e_opts:?}");
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(root);
     }
 }

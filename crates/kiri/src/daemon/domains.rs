@@ -523,20 +523,16 @@ fn route(client: &mut impl ReadWrite, engine: &Engine, scheme: &str) -> io::Resu
         return Ok(None);
     }
     let Some(target) = engine.route(&host) else {
+        if index_host(&host) {
+            respond(client, 200, "OK", &index_page(&engine.index(), scheme))?;
+            return Ok(None);
+        }
         // The running containers are listed only for this machine's own
         // names. A page reached through DNS rebinding asks with its own
         // domain as the Host, and could read the list from this answer.
-        let running = if local_host(&host) {
-            let list: String = engine.domains().iter().map(|d| { let d = escape(d); format!("<li><a href=\"{scheme}://{d}\">{d}</a></li>") }).collect();
-            format!("<p>Running containers:</p><ul>{}</ul>", if list.is_empty() { "<li>none</li>".to_owned() } else { list })
-        } else {
-            String::new()
-        };
-        let body = format!(
-            "<!doctype html><meta charset=utf-8><title>Kiri</title><body style=\"font:15px -apple-system,sans-serif;margin:40px\">\
-             <h1>No running container for {}</h1>{running}",
-            escape(&host),
-        );
+        let show_running = local_host(&host);
+        let entries = if show_running { engine.index() } else { Vec::new() };
+        let body = not_found_page(&host, &entries, scheme, show_running);
         respond(client, 404, "Not Found", &body)?;
         return Ok(None);
     };
@@ -548,6 +544,135 @@ fn route(client: &mut impl ReadWrite, engine: &Engine, scheme: &str) -> io::Resu
             Ok(None)
         }
     }
+}
+
+/// A running container on the index page.
+pub struct IndexEntry {
+    pub domain: String,
+    pub name: String,
+    pub project: Option<String>,
+    pub service: Option<String>,
+}
+
+/// The index page's list: Compose projects as collapsible groups, then the
+/// other containers as one; a hint with no containers.
+fn index_html(entries: &[IndexEntry], scheme: &str) -> String {
+    if entries.is_empty() {
+        return "<div class=\"empty\">No running containers.<br><small>Start one with <code>docker run</code> or <code>docker compose up</code>, then refresh.</small></div>".to_owned();
+    }
+    let row = |e: &IndexEntry| {
+        let (domain, label) = (escape(&e.domain), escape(e.service.as_deref().unwrap_or(&e.name)));
+        format!("<li><span class=\"name\">{label}</span><a href=\"{scheme}://{domain}\">{domain}</a></li>")
+    };
+    let group = |title: String, note: String, members: &[&IndexEntry]| {
+        let rows: String = members.iter().map(|e| row(e)).collect();
+        format!("<details open><summary>{title} <small>{note}</small></summary><ul>{rows}</ul></details>")
+    };
+    let mut projects: Vec<&str> = entries.iter().filter_map(|e| e.project.as_deref()).collect();
+    projects.sort_unstable();
+    projects.dedup();
+    let mut out = String::new();
+    for project in projects {
+        let members: Vec<&IndexEntry> = entries.iter().filter(|e| e.project.as_deref() == Some(project)).collect();
+        out.push_str(&group(escape(project), format!("compose · {}", members.len()), &members));
+    }
+    let rest: Vec<&IndexEntry> = entries.iter().filter(|e| e.project.is_none()).collect();
+    if !rest.is_empty() {
+        out.push_str(&group("Standalone".to_owned(), rest.len().to_string(), &rest));
+    }
+    out
+}
+
+const INDEX_CSS: &str = r##"  :root { color-scheme: light dark; --fg:#1f2328; --muted:#6a737d; --line:#d8dee4; --bg:#fff; --card:#f6f8fa; --link:#0969da; }
+  @media (prefers-color-scheme: dark) { :root { --fg:#e6edf3; --muted:#8b949e; --line:#30363d; --bg:#0d1117; --card:#161b22; --link:#58a6ff; } }
+  body { font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; color:var(--fg); background:var(--bg); max-width:760px; margin:40px auto; padding:0 20px; }
+  header { display:flex; align-items:center; justify-content:space-between; gap:16px; margin-bottom:20px; }
+  h1 { font-size:20px; font-weight:600; margin:0; }
+  h1 .sub { color:var(--muted); font-weight:400; margin-left:6px; }
+  input { width:220px; padding:6px 10px; font:inherit; color:var(--fg); background:var(--card); border:1px solid var(--line); border-radius:6px; outline:none; }
+  input:focus { border-color:var(--link); }
+  .empty { border:1px dashed var(--line); border-radius:8px; background:var(--card); padding:28px 14px; text-align:center; color:var(--muted); }
+  .empty small { display:block; margin-top:6px; }
+  .empty code { font:12px ui-monospace,SFMono-Regular,Menlo,monospace; }
+  #none { color:var(--muted); display:none; }
+  details { border:1px solid var(--line); border-radius:8px; margin-bottom:12px; background:var(--card); }
+  summary { cursor:pointer; padding:10px 14px; font-weight:600; font-size:13px; list-style:none; display:flex; align-items:center; gap:8px; }
+  summary::-webkit-details-marker { display:none; }
+  summary::before { content:"▸"; color:var(--muted); font-size:11px; transition:transform .12s; }
+  details[open] > summary::before { transform:rotate(90deg); }
+  summary small { color:var(--muted); font-weight:400; }
+  ul { list-style:none; margin:0; padding:0; border-top:1px solid var(--line); background:var(--bg); border-radius:0 0 8px 8px; }
+  li { display:flex; gap:12px; align-items:baseline; padding:8px 14px; }
+  li + li { border-top:1px solid var(--line); }
+  .name { flex:0 0 160px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  a { color:var(--link); text-decoration:none; font:13px ui-monospace,SFMono-Regular,Menlo,monospace; }
+  a:hover { text-decoration:underline; }
+"##;
+
+/// The search box is shown only by the script, so a browser without
+/// JavaScript gets the list alone.
+const INDEX_JS: &str = r##"  const q = document.getElementById("q"), none = document.getElementById("none");
+  q.hidden = false;
+  document.addEventListener("keydown", e => {
+    if (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey && !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) {
+      e.preventDefault();
+      q.focus();
+      q.select();
+    }
+  });
+  const groups = [...document.querySelectorAll("details")];
+  const saved = new Map(groups.map(g => [g, g.open]));
+  q.addEventListener("input", () => {
+    const t = q.value.trim().toLowerCase();
+    let shown = 0;
+    for (const g of groups) {
+      const groupName = (g.querySelector("summary")?.firstChild?.textContent || "").trim().toLowerCase();
+      const groupHit = Boolean(t) && groupName.includes(t);
+      let any = false;
+      for (const li of g.querySelectorAll("li")) {
+        const hit = !t || groupHit || li.textContent.toLowerCase().includes(t);
+        li.hidden = !hit;
+        any = any || hit;
+      }
+      g.hidden = !any;
+      g.open = t ? any : saved.get(g);
+      if (any) shown++;
+    }
+    none.style.display = shown ? "none" : "block";
+  });
+  groups.forEach(g => g.addEventListener("toggle", () => { if (!q.value.trim()) saved.set(g, g.open); }));
+"##;
+
+/// Whether the Host is this machine by address (`localhost`, `127.0.0.1`,
+/// `[::1]`) rather than a container's name: the request is for the index.
+fn index_host(host: &str) -> bool {
+    parse_host_name(host).is_some_and(|n| n == "localhost" || n.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
+}
+
+/// The 404 page for an unknown host, including the index list styles when
+/// running containers are shown so `.name` and the link stay separated.
+fn not_found_page(host: &str, entries: &[IndexEntry], scheme: &str, show_running: bool) -> String {
+    let running = if show_running {
+        format!("<p>Running containers:</p>{}", index_html(entries, scheme))
+    } else {
+        String::new()
+    };
+    format!(
+        "<!doctype html><meta charset=utf-8><title>Kiri</title><style>{INDEX_CSS}</style>\
+         <h1>No running container for {}</h1>{running}",
+        escape(host),
+    )
+}
+
+/// The index page: the running containers under a title, with a search box.
+fn index_page(entries: &[IndexEntry], scheme: &str) -> String {
+    format!(
+        "<!doctype html><meta charset=utf-8><title>Kiri · Running containers</title><style>{INDEX_CSS}</style>\
+         <header><h1>Kiri <span class=\"sub\">Running containers</span></h1>\
+         <input id=\"q\" type=\"search\" placeholder=\"Search by name…  ( / )\" hidden></header>{}\
+         <p id=\"none\">No matching containers.</p><script>{INDEX_JS}</script>",
+        index_html(entries, scheme),
+    )
 }
 
 /// A running container a domain names, and what says which port is its
@@ -773,7 +898,7 @@ fn escape(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{candidates, choose, default_ports, Kind, Target};
+    use super::{index_host, index_html, index_page, IndexEntry, candidates, choose, default_ports, Kind, Target};
 
     /// Back to the start: Kiri's routers return to 80 and 443 (or the
     /// environment's ports); a test copy's stop, unless the environment
@@ -900,5 +1025,86 @@ mod tests {
         assert_eq!(reset["http"]["port"], 80);
         assert_eq!(reset["https"]["port"], 443);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn ie(domain: &str, name: &str, project: Option<&str>) -> IndexEntry {
+        IndexEntry {
+            domain: domain.into(),
+            name: name.into(),
+            project: project.map(Into::into),
+            service: project.map(|_| name.into()),
+        }
+    }
+
+    #[test]
+    fn index_html_with_nothing_says_so() {
+        let html = index_html(&[], "http");
+        assert!(html.contains("class=\"empty\"") && html.contains("No running containers."), "{html}");
+    }
+
+    #[test]
+    fn index_html_groups_compose_and_standalone() {
+        let html = index_html(
+            &[
+                ie("web.shop.kiri.local", "web", Some("shop")),
+                ie("db.shop.kiri.local", "db", Some("shop")),
+                ie("redis.kiri.local", "redis", None),
+            ],
+            "http",
+        );
+        assert_eq!(html.matches("<details open>").count(), 2);
+        assert!(html.contains("<summary>shop <small>compose · 2</small></summary>"), "{html}");
+        assert!(html.contains("<summary>Standalone <small>1</small></summary>"), "{html}");
+        let (group, rest) = html.split_once("</details>").unwrap();
+        assert!(group.contains("web.shop.kiri.local") && group.contains("db.shop.kiri.local") && !group.contains("redis"));
+        assert!(rest.contains("<span class=\"name\">redis</span><a href=\"http://redis.kiri.local\">redis.kiri.local</a>"), "{rest}");
+    }
+
+    #[test]
+    fn index_html_without_standalone_has_no_standalone_group() {
+        assert!(!index_html(&[ie("web.shop.kiri.local", "web", Some("shop"))], "http").contains("Standalone"));
+    }
+
+    #[test]
+    fn index_html_escapes_names() {
+        let html = index_html(&[ie("x.kiri.local", "<script>", None), ie("y.kiri.local", "a", Some("<i>"))], "https");
+        assert!(!html.contains("<script>") && !html.contains("<i>"), "{html}");
+    }
+
+    #[test]
+    fn index_is_for_this_machine_by_address() {
+        for yes in ["localhost", "LOCALHOST:8080", "127.0.0.1", "[::1]:80"] {
+            assert!(index_host(yes), "{yes}");
+        }
+        for no in ["", "web.kiri.local", "foo.localhost", "rebind.example.com", "192.168.1.10", "localhost:0"] {
+            assert!(!index_host(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn index_page_is_not_a_not_found_page() {
+        let html = index_page(&[ie("a.kiri.local", "a", None)], "http");
+        assert!(html.contains("<title>Kiri · Running containers</title>") && html.contains("<h1>Kiri ") && html.contains("a.kiri.local"));
+        assert!(html.contains("id=\"q\"") && html.contains("hidden>") && html.contains("e.key === \"/\""));
+        assert!(!html.contains("No running container"));
+    }
+
+    #[test]
+    fn not_found_page_includes_list_styles_and_respects_rebind_guard() {
+        let entries = [ie("web.shop.kiri.local", "web", Some("shop"))];
+        let local = super::not_found_page("missing.kiri.local", &entries, "http", true);
+        assert!(local.contains("<style>") && local.contains("li { display:flex; gap:12px;") && local.contains(".name {"));
+        assert!(local.contains("No running container for missing.kiri.local"));
+        assert!(local.contains("web.shop.kiri.local"));
+
+        let external = super::not_found_page("rebind.example.com", &entries, "http", false);
+        assert!(external.contains("No running container for rebind.example.com"));
+        assert!(!external.contains("web.shop.kiri.local"));
+    }
+
+    #[test]
+    fn index_js_matches_compose_project_summary_for_custom_domain_services() {
+        assert!(super::INDEX_JS.contains("g.querySelector(\"summary\")?.firstChild?.textContent"));
+        assert!(super::INDEX_JS.contains("groupHit || li.textContent.toLowerCase().includes(t)"));
     }
 }

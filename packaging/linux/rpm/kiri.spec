@@ -2,7 +2,7 @@
 # buildx) or `kiri-lite` (engine only), chosen by packaging/linux/build.sh
 # through kiri_name and with_cli. Static (musl) binaries: no runtime
 # dependencies, no debuginfo. With with_window, `kiri` also carries the
-# window (kiri built against GTK 3 and WebKitGTK 4.1), which needs those.
+# window (kiri built against GTK 3 and WebKitGTK 4.1) and recommends those.
 %global debug_package %{nil}
 %global __strip /bin/true
 %global __brp_mangle_shebangs %{nil}
@@ -40,8 +40,12 @@ Source15:       kiri-app-icon-128.png
 Source16:       kiri-app-icon-256.png
 Source17:       kiri-app-icon-512.png
 Source19:       dev.kiri.Kiri.metainfo.xml
-Requires:       gtk3
-Requires:       webkit2gtk4.1
+# Weak dependencies: dnf installs Recommends automatically on Fedora and
+# openSUSE desktops, while RHEL, Rocky Linux and AlmaLinux (where webkit2gtk4.1
+# lives in EPEL) and headless servers install the static engine and Docker CLI
+# cleanly without EPEL.
+Recommends:     gtk3
+Recommends:     webkit2gtk4.1
 # The window's setup checklist asks for the password through pkexec.
 Recommends:     polkit
 %endif
@@ -52,8 +56,10 @@ BuildArch:      %{kiri_arch}
 # Static binaries: nothing to find by scanning them.
 AutoReq:        no
 # On a host with AppArmor enabled (openSUSE), the engine loads its container
-# profile with apparmor_parser; elsewhere (SELinux) it is not used.
+# profile with apparmor_parser; on SELinux hosts (Fedora, RHEL, Rocky, Alma),
+# container-selinux provides container_t and container_file_t.
 Suggests:       apparmor-parser
+Recommends:     container-selinux
 Requires(pre):  shadow-utils
 %if 0%{?with_cli}
 Requires(post): %{_sbindir}/update-alternatives

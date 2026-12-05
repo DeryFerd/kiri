@@ -231,6 +231,135 @@ pub fn reclaimable_bytes(disk_host: Option<u64>, disk_in_use: Option<u64>) -> Op
     Some(if diff > RECLAIM_THRESHOLD { diff } else { 0 })
 }
 
+/// Message surfaced when the user declines Windows' UAC elevation prompt (or
+/// elevation cannot be acquired) while compacting `ext4.vhdx`.
+pub(crate) const UAC_COMPACT_REQUIRED: &str = "Administrator approval is required to compact ext4.vhdx";
+
+/// Poll budget (24 * 250 ms = 6 s) after `wsl --terminate <distro>` before
+/// escalating to `wsl --shutdown`.
+pub(crate) const VHDX_TERMINATE_WAIT_POLLS: usize = 24;
+
+/// Additional poll budget (16 * 250 ms = 4 s) after `wsl --shutdown`.
+pub(crate) const VHDX_SHUTDOWN_WAIT_POLLS: usize = 16;
+
+/// Delay between exclusive-open probes while waiting for `vmwp.exe` to release `ext4.vhdx`.
+pub(crate) const VHDX_LOCK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Builds the `diskpart.exe /s` script that compacts an offline `ext4.vhdx`.
+pub(crate) fn diskpart_compact_script(vhdx: &Path) -> io::Result<String> {
+    let s = vhdx.to_string_lossy();
+    if s.is_empty() || s.contains(['"', '\r', '\n', '\0']) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid VHDX path: {}", vhdx.display())));
+    }
+    Ok(format!(
+        "select vdisk file=\"{s}\"\r\nattach vdisk readonly\r\ncompact vdisk\r\ndetach vdisk\r\n"
+    ))
+}
+
+/// Builds a best-effort `diskpart.exe /s` script to detach a VHDX if an earlier
+/// `compact vdisk` aborted after `attach vdisk readonly`.
+pub(crate) fn diskpart_detach_script(vhdx: &Path) -> io::Result<String> {
+    let s = vhdx.to_string_lossy();
+    if s.is_empty() || s.contains(['"', '\r', '\n', '\0']) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid VHDX path: {}", vhdx.display())));
+    }
+    Ok(format!("select vdisk file=\"{s}\"\r\ndetach vdisk\r\n"))
+}
+
+/// Whether `raw` is Win32 `ERROR_CANCELLED` (`1223`), returned by `ShellExecuteExW("runas")`
+/// when the user declines the UAC prompt.
+pub(crate) fn is_uac_cancelled_os_error(raw: Option<i32>) -> bool {
+    matches!(raw, Some(1223))
+}
+
+/// Extracts the actionable error line from UTF-8 compaction error output,
+/// stripping DiskPart's banner and earlier step success lines.
+pub(crate) fn extract_compact_error(raw: &str, exit_code: u32) -> String {
+    let cleaned = raw.trim_start_matches('\u{feff}');
+    let all: Vec<&str> = cleaned.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let mut start = 0usize;
+    if all.first().is_some_and(|l| l.to_ascii_lowercase().starts_with("microsoft diskpart")) {
+        start = 1;
+        if all.get(start).is_some_and(|l| l.to_ascii_lowercase().contains("microsoft")) {
+            start += 1;
+            if all.get(start).is_some_and(|l| l.contains(':') || l.contains('：')) {
+                start += 1;
+            }
+        }
+    }
+    let body: Vec<&str> = all[start..]
+        .iter()
+        .copied()
+        .filter(|l| !l.to_ascii_lowercase().starts_with("leaving diskpart"))
+        .collect();
+    for (idx, line) in body.iter().enumerate() {
+        let lower = line.to_ascii_lowercase();
+        let looks_header_colon = line.ends_with(':') || line.ends_with('：');
+        let looks_error_word = lower.contains("error")
+            || lower.contains("fehler")
+            || lower.contains("erreur")
+            || lower.contains("errore")
+            || lower.contains("failed");
+        if looks_header_colon {
+            if let Some(next) = body.get(idx + 1) {
+                return format!("{line} {next}");
+            }
+            return (*line).to_owned();
+        }
+        if looks_error_word {
+            return (*line).to_owned();
+        }
+    }
+    if let Some(last) = body.iter().rev().find(|l| {
+        let is_pct = l.chars().next().is_some_and(|c| c.is_ascii_digit()) && l.contains('0');
+        !is_pct
+    }) {
+        return (**last).to_owned();
+    }
+    format!("diskpart compact failed (exit code {exit_code})")
+}
+
+/// Maps process start / exit outcomes from elevated compaction into a clean `io::Result<()>`.
+pub(crate) fn classify_compact_result(res: io::Result<u32>, err_text: &str) -> io::Result<()> {
+    match res {
+        Ok(0) => Ok(()),
+        Ok(1223) => Err(io::Error::new(io::ErrorKind::PermissionDenied, UAC_COMPACT_REQUIRED)),
+        Err(e) if is_uac_cancelled_os_error(e.raw_os_error()) || e.raw_os_error() == Some(740) => {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, UAC_COMPACT_REQUIRED))
+        }
+        Ok(code) => Err(io::Error::other(extract_compact_error(err_text, code))),
+        Err(e) => Err(e),
+    }
+}
+
+/// Polls until `ext4.vhdx` is openable with exclusive read+write access after
+/// `wsl --terminate`, running `shutdown_wsl` (`wsl --shutdown`) only if the VHDX
+/// remains locked by `vmwp.exe` across the initial poll window.
+pub(crate) fn wait_for_vhdx_unlock(
+    mut is_unlocked: impl FnMut() -> bool,
+    mut sleep: impl FnMut(std::time::Duration),
+    shutdown_wsl: impl FnOnce(),
+) -> bool {
+    for i in 0..=VHDX_TERMINATE_WAIT_POLLS {
+        if is_unlocked() {
+            return true;
+        }
+        if i < VHDX_TERMINATE_WAIT_POLLS {
+            sleep(VHDX_LOCK_POLL_INTERVAL);
+        }
+    }
+    shutdown_wsl();
+    for i in 0..=VHDX_SHUTDOWN_WAIT_POLLS {
+        if is_unlocked() {
+            return true;
+        }
+        if i < VHDX_SHUTDOWN_WAIT_POLLS {
+            sleep(VHDX_LOCK_POLL_INTERVAL);
+        }
+    }
+    false
+}
+
 fn format_gb(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / 1e9)
 }
@@ -916,43 +1045,158 @@ mod imp {
         });
     }
 
-    fn compact_vhdx(vhdx: &Path) -> io::Result<()> {
-        // First try Hyper-V's Optimize-VHD via PowerShell if installed.
-        let escaped = vhdx.to_string_lossy().replace('\'', "''");
-        let ps = crate::win::tool("powershell.exe")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!("Optimize-VHD -Path '{escaped}' -Mode Full"),
-            ])
-            .output();
-        if ps.as_ref().is_ok_and(|o| o.status.success()) {
-            return Ok(());
+    pub(super) fn vhdx_exclusively_unlocked(vhdx: &Path) -> bool {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(vhdx)
+            .is_ok()
+    }
+
+    fn oem_encode(s: &str) -> Vec<u8> {
+        use windows_sys::Win32::Globalization::{GetOEMCP, WideCharToMultiByte};
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        if wide.is_empty() {
+            return Vec::new();
         }
-        // Fallback: diskpart compact vdisk on an offline VHDX.
-        let script = std::env::temp_dir().join(format!("kiri-compact-{}.txt", std::process::id()));
-        let vhdx_str = vhdx.to_string_lossy().replace('"', "");
-        let content = format!(
-            "select vdisk file=\"{vhdx_str}\"\r\nattach vdisk readonly\r\ncompact vdisk\r\ndetach vdisk\r\n"
-        );
-        fs::write(&script, content.as_bytes())?;
-        let res = crate::win::tool("diskpart.exe")
-            .creation_flags(CREATE_NO_WINDOW)
-            .arg("/s")
-            .arg(&script)
-            .output();
-        let _ = fs::remove_file(&script);
-        match res {
-            Ok(o) if o.status.success() => Ok(()),
-            Ok(o) => {
-                let text = crate::setup::wsl_output(&o.stdout, &o.stderr);
-                let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("diskpart compact failed");
-                Err(io::Error::other(line.to_owned()))
+        // SAFETY: `wide` is valid UTF-16; the first call queries the required byte length.
+        unsafe {
+            let cp = GetOEMCP();
+            let len = WideCharToMultiByte(cp, 0, wide.as_ptr(), wide.len() as i32, std::ptr::null_mut(), 0, std::ptr::null(), std::ptr::null_mut());
+            if len <= 0 {
+                return s.as_bytes().to_vec();
             }
-            Err(e) => Err(e),
+            let mut out = vec![0u8; len as usize];
+            let written = WideCharToMultiByte(cp, 0, wide.as_ptr(), wide.len() as i32, out.as_mut_ptr(), len, std::ptr::null(), std::ptr::null_mut());
+            if written <= 0 {
+                return s.as_bytes().to_vec();
+            }
+            out.truncate(written as usize);
+            out
         }
+    }
+
+    fn oem_decode(bytes: &[u8]) -> String {
+        use windows_sys::Win32::Globalization::{GetOEMCP, MultiByteToWideChar};
+        if bytes.is_empty() {
+            return String::new();
+        }
+        // SAFETY: `bytes` is a valid slice; the first call queries the UTF-16 code unit count.
+        unsafe {
+            let cp = GetOEMCP();
+            let len = MultiByteToWideChar(cp, 0, bytes.as_ptr(), bytes.len() as i32, std::ptr::null_mut(), 0);
+            if len <= 0 {
+                return String::from_utf8_lossy(bytes).into_owned();
+            }
+            let mut wide = vec![0u16; len as usize];
+            let written = MultiByteToWideChar(cp, 0, bytes.as_ptr(), bytes.len() as i32, wide.as_mut_ptr(), len);
+            if written <= 0 {
+                return String::from_utf8_lossy(bytes).into_owned();
+            }
+            String::from_utf16_lossy(&wide[..written as usize])
+        }
+    }
+
+    fn compact_vhdx_diskpart_direct(vhdx: &Path, already_elevated: bool) -> io::Result<()> {
+        let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = crate::setup::dir();
+        let _ = fs::create_dir_all(&dir);
+        let script = dir.join(format!("compact-dp-{}-{seq}.txt", std::process::id()));
+        let content = diskpart_compact_script(vhdx)?;
+        fs::write(&script, oem_encode(&content))?;
+        let res = if already_elevated {
+            let out = crate::win::tool("diskpart.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(std::process::Stdio::null())
+                .arg("/s")
+                .arg(&script)
+                .output();
+            let _ = fs::remove_file(&script);
+            match out {
+                Ok(o) if o.status.success() => Ok(()),
+                Ok(o) => {
+                    if let Ok(detach_body) = diskpart_detach_script(vhdx) {
+                        let detach_file = dir.join(format!("detach-dp-{}-{seq}.txt", std::process::id()));
+                        if fs::write(&detach_file, oem_encode(&detach_body)).is_ok() {
+                            let _ = crate::win::tool("diskpart.exe")
+                                .creation_flags(CREATE_NO_WINDOW)
+                                .stdin(std::process::Stdio::null())
+                                .arg("/s")
+                                .arg(&detach_file)
+                                .output();
+                            let _ = fs::remove_file(&detach_file);
+                        }
+                    }
+                    let text = format!("{}\n{}", oem_decode(&o.stdout), oem_decode(&o.stderr));
+                    let code = o.status.code().unwrap_or(1) as u32;
+                    classify_compact_result(Ok(code), &text)
+                }
+                Err(e) => classify_compact_result(Err(e), ""),
+            }
+        } else {
+            let script_str = script.to_string_lossy().into_owned();
+            let code = crate::win::elevated(&crate::win::resolve("diskpart.exe"), &["/s", &script_str]);
+            let _ = fs::remove_file(&script);
+            if matches!(code, Ok(c) if c != 0 && c != 1223)
+                && let Ok(detach_body) = diskpart_detach_script(vhdx)
+            {
+                let detach_file = dir.join(format!("detach-dp-{}-{seq}.txt", std::process::id()));
+                if fs::write(&detach_file, oem_encode(&detach_body)).is_ok() {
+                    let detach_str = detach_file.to_string_lossy().into_owned();
+                    let _ = crate::win::elevated(&crate::win::resolve("diskpart.exe"), &["/s", &detach_str]);
+                    let _ = fs::remove_file(&detach_file);
+                }
+            }
+            classify_compact_result(code, "")
+        };
+        res
+    }
+
+    fn compact_vhdx(vhdx: &Path) -> io::Result<()> {
+        let _ = diskpart_compact_script(vhdx)?;
+        let already_elevated = crate::win::is_process_elevated();
+        let script = match crate::setup::verified("kiri-admin.ps1") {
+            Ok(p) => p,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return compact_vhdx_diskpart_direct(vhdx, already_elevated);
+            }
+            Err(e) => return Err(e),
+        };
+        let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = crate::setup::dir();
+        fs::create_dir_all(&dir)?;
+        let err_file = dir.join(format!("compact-err-{}-{seq}.txt", std::process::id()));
+        let _ = fs::remove_file(&err_file);
+        let vhdx_str = vhdx.to_string_lossy().into_owned();
+        let err_str = err_file.to_string_lossy().into_owned();
+        let args = ["-CompactVhdx", "-Vhdx", &vhdx_str, "-ErrorFile", &err_str];
+        let run_res: io::Result<u32> = if already_elevated {
+            let out = crate::win::tool("powershell.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(std::process::Stdio::null())
+                .args(crate::win::PS_FILE)
+                .arg(&script)
+                .args(args)
+                .output();
+            match out {
+                Ok(o) if o.status.success() => Ok(0),
+                Ok(o) => {
+                    if !err_file.is_file() {
+                        let fallback = format!("{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+                        let _ = fs::write(&err_file, fallback.trim().as_bytes());
+                    }
+                    Ok(o.status.code().unwrap_or(1) as u32)
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            crate::win::elevated_script(&script, &args)
+        };
+        let err_text = fs::read_to_string(&err_file).unwrap_or_default();
+        let _ = fs::remove_file(&err_file);
+        classify_compact_result(run_res, &err_text)
     }
 
     /// Reclaims unused space in Kiri's WSL 2 `ext4.vhdx` via `fstrim` + sparse
@@ -1023,6 +1267,16 @@ mod imp {
                     let pipe_guard = GATE.block_pipe();
                     crate::serve::renew_bridge();
                     let _ = wsl_run(&[std::ffi::OsStr::new("--terminate"), std::ffi::OsStr::new(&distro)]);
+                    if !wait_for_vhdx_unlock(
+                        || vhdx_exclusively_unlocked(&vhdx),
+                        std::thread::sleep,
+                        || {
+                            crate::serve::log("storage reclaim: ext4.vhdx still held after wsl --terminate; running wsl --shutdown");
+                            let _ = wsl_run(&[std::ffi::OsStr::new("--shutdown")]);
+                        },
+                    ) {
+                        crate::serve::log("storage reclaim: ext4.vhdx remained locked after wsl --shutdown wait");
+                    }
                     if let Err(e) = compact_vhdx(&vhdx) {
                         crate::serve::log(&format!("storage reclaim compact failed: {e}"));
                         compact_err = Some(e.to_string());
@@ -1266,5 +1520,150 @@ mod tests {
         let (eff2, clamp2) = effective_vhdx_in_use(Some(17_400_000_000), Some(16_000_000_000), read_vhdx_overhead(&d));
         assert_eq!((eff2, clamp2), (Some(17_400_000_000), Some(1_400_000_000)));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn compact_script_and_admin_helper_validate_paths_and_fallback_order() {
+        let vhdx = Path::new(r"C:\Users\Müller\AppData\Local\Kiri\wsl\kiri\ext4.vhdx");
+        assert_eq!(
+            diskpart_compact_script(vhdx).unwrap(),
+            "select vdisk file=\"C:\\Users\\Müller\\AppData\\Local\\Kiri\\wsl\\kiri\\ext4.vhdx\"\r\nattach vdisk readonly\r\ncompact vdisk\r\ndetach vdisk\r\n"
+        );
+        assert_eq!(
+            diskpart_detach_script(vhdx).unwrap(),
+            "select vdisk file=\"C:\\Users\\Müller\\AppData\\Local\\Kiri\\wsl\\kiri\\ext4.vhdx\"\r\ndetach vdisk\r\n"
+        );
+        for bad in ["", r#"C:\bad"quote\ext4.vhdx"#, "C:\\bad\r\nline\\ext4.vhdx"] {
+            assert_eq!(diskpart_compact_script(Path::new(bad)).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(diskpart_detach_script(Path::new(bad)).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+
+        let admin_ps1 = include_str!("../../../contrib/windows/kiri-admin.ps1");
+        assert!(admin_ps1.contains("[switch]$CompactVhdx"));
+        let opt_pos = admin_ps1.find("Optimize-VHD").expect("Optimize-VHD in kiri-admin.ps1");
+        let dp_pos = admin_ps1.find(r#"System32\diskpart.exe"#).expect("diskpart.exe in kiri-admin.ps1");
+        assert!(opt_pos < dp_pos, "Optimize-VHD must be attempted before diskpart.exe fallback");
+        assert!(admin_ps1.contains("ReparsePoint"), "kiri-admin.ps1 must guard against reparse points");
+        assert!(admin_ps1.contains("UTF8Encoding $false"), "kiri-admin.ps1 must write UTF-8 without BOM to -ErrorFile");
+    }
+
+    #[test]
+    fn compact_uac_cancel_and_utf8_diskpart_errors_classify_cleanly() {
+        assert!(classify_compact_result(Ok(0), "").is_ok());
+
+        for cancelled in [
+            classify_compact_result(Err(io::Error::from_raw_os_error(1223)), ""),
+            classify_compact_result(Ok(1223), ""),
+            classify_compact_result(Err(io::Error::from_raw_os_error(740)), ""),
+        ] {
+            let err = cancelled.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(err.to_string(), UAC_COMPACT_REQUIRED);
+        }
+        assert!(is_uac_cancelled_os_error(Some(1223)));
+        assert!(!is_uac_cancelled_os_error(Some(5)));
+        assert!(!is_uac_cancelled_os_error(None));
+
+        let en_locked = "\u{feff}\r\nMicrosoft DiskPart version 10.0.26100.1150\r\n\r\nCopyright (C) Microsoft Corporation.\r\nOn computer: PC100\r\n\r\nDiskPart has encountered an error: The process cannot access the file because it is being used by another process.\r\nSee the System Event Log for more information.\r\n\r\nThere is no virtual disk selected.\r\n";
+        assert_eq!(
+            classify_compact_result(Ok(1), en_locked).unwrap_err().to_string(),
+            "DiskPart has encountered an error: The process cannot access the file because it is being used by another process."
+        );
+
+        let de_mid_script = "Microsoft DiskPart-Version 10.0.26100.1150\r\n\r\nCopyright (C) Microsoft Corporation.\r\nAuf Computer: DESKTOP-DE\r\n\r\nDie Datei für den virtuellen Datenträger wurde von DiskPart erfolgreich ausgewählt.\r\n  100 Prozent abgeschlossen\r\nFehler beim Dienst für virtuelle Datenträger:\r\nDer Prozess kann nicht auf die Datei zugreifen, da sie von einem anderen Prozess verwendet wird.\r\n";
+        assert_eq!(
+            classify_compact_result(Ok(1), de_mid_script).unwrap_err().to_string(),
+            "Fehler beim Dienst für virtuelle Datenträger: Der Prozess kann nicht auf die Datei zugreifen, da sie von einem anderen Prozess verwendet wird."
+        );
+
+        assert_eq!(
+            classify_compact_result(Ok(1), "Failed to compact the virtual disk.\n").unwrap_err().to_string(),
+            "Failed to compact the virtual disk."
+        );
+        assert_eq!(
+            classify_compact_result(Ok(5), "   \r\n  ").unwrap_err().to_string(),
+            "diskpart compact failed (exit code 5)"
+        );
+    }
+
+    #[test]
+    fn vhdx_unlock_wait_retries_before_escalating_to_wsl_shutdown() {
+        // 1. Immediately unlocked: zero sleeps and no wsl --shutdown.
+        let mut sleeps = Vec::new();
+        let mut shutdowns = 0usize;
+        assert!(wait_for_vhdx_unlock(
+            || true,
+            |d| sleeps.push(d),
+            || shutdowns += 1,
+        ));
+        assert!(sleeps.is_empty());
+        assert_eq!(shutdowns, 0);
+
+        // 2. Unlocks on the 4th retry after wsl --terminate: no wsl --shutdown.
+        let mut probes = 0usize;
+        let mut sleeps = 0usize;
+        let mut shutdowns = 0usize;
+        assert!(wait_for_vhdx_unlock(
+            || {
+                probes += 1;
+                probes > 4
+            },
+            |d| {
+                assert_eq!(d, VHDX_LOCK_POLL_INTERVAL);
+                sleeps += 1;
+            },
+            || shutdowns += 1,
+        ));
+        assert_eq!(sleeps, 4);
+        assert_eq!(shutdowns, 0);
+
+        // 3. Another WSL distro keeps vmwp.exe holding ext4.vhdx across the terminate window;
+        //    escalates to wsl --shutdown once and unlocks 2 polls later.
+        let after_shutdown = std::cell::Cell::new(false);
+        let mut post_polls = 0usize;
+        let mut sleeps = 0usize;
+        let mut shutdowns = 0usize;
+        assert!(wait_for_vhdx_unlock(
+            || {
+                if !after_shutdown.get() {
+                    false
+                } else {
+                    post_polls += 1;
+                    post_polls > 2
+                }
+            },
+            |_| sleeps += 1,
+            || {
+                shutdowns += 1;
+                after_shutdown.set(true);
+            },
+        ));
+        assert_eq!(shutdowns, 1);
+        assert_eq!(sleeps, VHDX_TERMINATE_WAIT_POLLS + 2);
+
+        // 4. Remains locked across both windows: returns false after bounded waits.
+        let mut sleeps = 0usize;
+        let mut shutdowns = 0usize;
+        assert!(!wait_for_vhdx_unlock(
+            || false,
+            |_| sleeps += 1,
+            || shutdowns += 1,
+        ));
+        assert_eq!(shutdowns, 1);
+        assert_eq!(sleeps, VHDX_TERMINATE_WAIT_POLLS + VHDX_SHUTDOWN_WAIT_POLLS);
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let d = scratch("vhdx-lock");
+            let f = d.join("ext4.vhdx");
+            fs::write(&f, b"vhdxfile").unwrap();
+            assert!(imp::vhdx_exclusively_unlocked(&f));
+            let held = fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&f).unwrap();
+            assert!(!imp::vhdx_exclusively_unlocked(&f));
+            drop(held);
+            assert!(imp::vhdx_exclusively_unlocked(&f));
+            let _ = fs::remove_dir_all(&d);
+        }
     }
 }

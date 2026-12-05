@@ -204,12 +204,12 @@ fn distro_of(unc: &str) -> Option<String> {
 /// source is made a path in this Linux.
 #[cfg(test)]
 pub fn split(spec: &str, wsl: Option<&Wsl>) -> Result<(String, String, String), Error> {
-    split_for(spec, wsl, None)
+    split_for(spec, wsl, None, false)
 }
 
 /// [`split`], translating Linux paths from an integrated WSL distro
 /// (`wsl_distro = Some("<NAME>")`) into `/mnt/wsl/kiri/roots/<NAME>/…`.
-pub fn split_for(spec: &str, wsl: Option<&Wsl>, wsl_distro: Option<&str>) -> Result<(String, String, String), Error> {
+pub fn split_for(spec: &str, wsl: Option<&Wsl>, wsl_distro: Option<&str>, windows_compose: bool) -> Result<(String, String, String), Error> {
     let bad = || Error::BadRequest(format!("invalid volume specification: {spec}"));
     // `c:/app` is the volume `c` at /app, as in moby's Windows parser: a
     // drive is the source only when an absolute target follows it.
@@ -223,13 +223,32 @@ pub fn split_for(spec: &str, wsl: Option<&Wsl>, wsl_distro: Option<&str>) -> Res
         [d, o] => (*d, *o),
         _ => return Err(bad()),
     };
-    let src = match (wsl, wsl_distro) {
-        (_, Some(d)) if src.starts_with('/') || looks_windows(src) => distro_source(src, d, wsl)?,
-        // A volume name stays a name; only paths are translated.
-        (Some(w), None) if looks_windows(src) => source(src, w)?,
-        _ => src.to_owned(),
+    let src = if src.starts_with('/') || looks_windows(src) {
+        mount_source(src, wsl, wsl_distro, windows_compose)?
+    } else {
+        src.to_owned()
     };
     Ok((src, dst.to_owned(), opts.to_owned()))
+}
+
+/// The source of a short or long bind mount. Windows Compose can rewrite a
+/// drive path to `/c/dir`; that spelling is an ordinary Unix path for a
+/// project in a WSL distro.
+pub fn mount_source(src: &str, wsl: Option<&Wsl>, wsl_distro: Option<&str>, windows_compose: bool) -> Result<String, Error> {
+    if let Some(distro) = wsl_distro {
+        return distro_source(src, distro, wsl);
+    }
+    let Some(wsl) = wsl else { return Ok(src.to_owned()) };
+    if windows_compose
+        && let [b'/', letter, tail @ ..] = src.as_bytes()
+        && letter.is_ascii_alphabetic()
+        && (tail.is_empty() || tail.starts_with(b"/"))
+        // With a one-letter automount root, /w/c/www is already a WSL path.
+        && (wsl.root == "/" || !is_wsl_drive_path(src, &wsl.root, true))
+    {
+        return Ok(drive(wsl, *letter, &src[2..]));
+    }
+    source(src, wsl)
 }
 
 /// Whether `src` is a Windows UNC spelling for WSL or Docker pipe (`//wsl$/…`,
@@ -774,6 +793,28 @@ mod tests {
     }
 
     #[test]
+    fn windows_compose_resolves_converted_drive_mounts() {
+        let w = Wsl { root: "/windows/".into(), distro: Some("kiri".into()) };
+        let src = "/i/src/docker/apache1/www";
+        let expected = "/windows/i/src/docker/apache1/www";
+        assert_eq!(
+            split_for("/i/src/docker/apache1/www:/var/www/html:ro", Some(&w), None, true).unwrap(),
+            t(expected, "/var/www/html", "ro")
+        );
+        assert_eq!(mount_source(src, Some(&w), None, true).unwrap(), expected);
+        assert_eq!(mount_source("/I", Some(&w), None, true).unwrap(), "/windows/i");
+        assert_eq!(mount_source("/i/../www", Some(&w), None, true).unwrap(), "/windows/i/www");
+        assert_eq!(mount_source("/inside/www", Some(&w), None, true).unwrap(), "/inside/www");
+        assert_eq!(mount_source(src, Some(&w), None, false).unwrap(), src);
+        assert_eq!(mount_source(src, None, None, true).unwrap(), src);
+        assert_eq!(mount_source(src, Some(&w), Some("Ubuntu"), true).unwrap(), distro_source(src, "Ubuntu", Some(&w)).unwrap());
+        // An explicit UNC path can itself refer to a one-letter Linux directory.
+        assert_eq!(mount_source(r"\\wsl$\kiri\i\www", Some(&w), None, true).unwrap(), "/i/www");
+        let custom = Wsl { root: "/w/".into(), distro: None };
+        assert_eq!(mount_source("/w/i/www", Some(&custom), None, true).unwrap(), "/w/i/www");
+    }
+
+    #[test]
     fn linux_specs_are_unchanged_in_wsl() {
         assert_eq!(ok("/home/me/src:/app"), t("/home/me/src", "/app", ""));
         assert_eq!(ok("/mnt/c/src:/app:ro"), t("/mnt/c/src", "/app", "ro"));
@@ -932,39 +973,39 @@ mod tests {
     fn wsl_distro_path_translation_and_confinement() {
         let w = wsl();
         assert_eq!(
-            split_for("/home/me/app:/app", Some(&w), Some("Ubuntu")).unwrap(),
+            split_for("/home/me/app:/app", Some(&w), Some("Ubuntu"), false).unwrap(),
             t("/mnt/wsl/kiri/roots/Ubuntu/home/me/app", "/app", "")
         );
         assert_eq!(
-            split_for("/home/me/app:/app:ro", None, Some("Ubuntu")).unwrap(),
+            split_for("/home/me/app:/app:ro", None, Some("Ubuntu"), false).unwrap(),
             t("/mnt/wsl/kiri/roots/Ubuntu/home/me/app", "/app", "ro")
         );
         assert_eq!(
-            split_for("/mnt/c/proj:/app", Some(&w), Some("Ubuntu")).unwrap(),
+            split_for("/mnt/c/proj:/app", Some(&w), Some("Ubuntu"), false).unwrap(),
             t("/mnt/c/proj", "/app", "")
         );
         assert_eq!(
-            split_for("/var/run/docker.sock:/var/run/docker.sock", Some(&w), Some("Ubuntu")).unwrap(),
+            split_for("/var/run/docker.sock:/var/run/docker.sock", Some(&w), Some("Ubuntu"), false).unwrap(),
             t("/var/run/docker.sock", "/var/run/docker.sock", "")
         );
         assert_eq!(
-            split_for("/run/docker.sock:/var/run/docker.sock", Some(&w), Some("Ubuntu")).unwrap(),
+            split_for("/run/docker.sock:/var/run/docker.sock", Some(&w), Some("Ubuntu"), false).unwrap(),
             t("/run/docker.sock", "/var/run/docker.sock", "")
         );
         assert_eq!(
-            split_for("/run/host-services/ssh-auth.sock:/run/host-services/ssh-auth.sock", Some(&w), Some("Ubuntu")).unwrap(),
+            split_for("/run/host-services/ssh-auth.sock:/run/host-services/ssh-auth.sock", Some(&w), Some("Ubuntu"), false).unwrap(),
             t("/run/host-services/ssh-auth.sock", "/run/host-services/ssh-auth.sock", "")
         );
         assert_eq!(
-            split_for("/sys/fs/cgroup:/sys/fs/cgroup", Some(&w), Some("Ubuntu")).unwrap(),
+            split_for("/sys/fs/cgroup:/sys/fs/cgroup", Some(&w), Some("Ubuntu"), false).unwrap(),
             t("/sys/fs/cgroup", "/sys/fs/cgroup", "")
         );
         assert_eq!(
-            split_for("/sys:/hostsys:ro", Some(&w), Some("Ubuntu")).unwrap(),
+            split_for("/sys:/hostsys:ro", Some(&w), Some("Ubuntu"), false).unwrap(),
             t("/sys", "/hostsys", "ro")
         );
         assert_eq!(
-            split_for("/sys/fs/./cgroup:/mnt2", Some(&w), Some("Ubuntu")).unwrap(),
+            split_for("/sys/fs/./cgroup:/mnt2", Some(&w), Some("Ubuntu"), false).unwrap(),
             t("/sys/fs/cgroup", "/mnt2", "")
         );
         assert_eq!(
@@ -972,7 +1013,7 @@ mod tests {
             "/mnt/wsl/kiri/roots/Ubuntu/etc/passwd"
         );
         assert_eq!(
-            split_for("myvol:/data", Some(&w), Some("Ubuntu")).unwrap(),
+            split_for("myvol:/data", Some(&w), Some("Ubuntu"), false).unwrap(),
             t("myvol", "/data", "")
         );
         // `..` traversal confinement: cannot escape `<NAME>`'s root.

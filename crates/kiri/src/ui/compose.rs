@@ -6291,7 +6291,9 @@ mod tests {
     }
 
     fn tdir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("kiri-compose-{tag}-{}", std::process::id()));
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("kiri-compose-{tag}-{}-{seq}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         real_path(&d).unwrap()

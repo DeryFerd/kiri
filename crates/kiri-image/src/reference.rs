@@ -89,11 +89,18 @@ impl Reference {
         // Only a real host[:port], clean repository path segments and a valid tag
         // or digest are accepted: a quote or a backslash in a name a `docker load`
         // archive supplies would close a string wherever it is written.
+        // Docker's grammar (`distribution/reference` `pathComponent`):
+        // `[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*`.
         let alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+        let valid_sep = |sep: &str| {
+            matches!(sep, "." | "_" | "__") || (!sep.is_empty() && sep.bytes().all(|b| b == b'-'))
+        };
         let valid_seg = |s: &str| {
             s.as_bytes().first().is_some_and(|&b| alnum(b))
                 && s.as_bytes().last().is_some_and(|&b| alnum(b))
-                && s.bytes().all(|b| alnum(b) || b".-_".contains(&b))
+                && s.split(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+                    .filter(|sep| !sep.is_empty())
+                    .all(valid_sep)
         };
         if crate::config::canonical(&registry).is_none() || repository.is_empty() || !repository.split('/').all(valid_seg) {
             return Err(bad());
@@ -260,6 +267,36 @@ mod tests {
             &traversal,
         ] {
             assert!(Reference::parse(s).is_err(), "{s}");
+        }
+    }
+
+    #[test]
+    fn path_separators_follow_docker_grammar() {
+        // Docker's path component: [a-z0-9]+ joined by one `.`, one `_`,
+        // `__` or a run of `-`; anything else is "invalid reference format".
+        for s in [
+            "my..app:1",
+            "a._b:1",
+            "a_.b:1",
+            "a___b:1",
+            "a-.b:1",
+            "a.-b:1",
+            "a-_b:1",
+            "owner/my..app",
+            "localhost:5000/a..b/c",
+        ] {
+            assert!(Reference::parse(s).is_err(), "{s}");
+        }
+        for s in [
+            "a.b",
+            "a_b",
+            "a__b",
+            "a-b",
+            "a---b",
+            "a.b_c__d-e--f",
+            "localhost:5000/a__b--c.d/x.y",
+        ] {
+            assert!(Reference::parse(s).is_ok(), "{s}");
         }
     }
 

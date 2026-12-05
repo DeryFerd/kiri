@@ -385,6 +385,8 @@ code exit-127-missing-path 127 $D run --rm alpine /no/such/file
 # by the program, so a client that prints both does not say it twice (#1121).
 t missing-start-error "Error response from daemon" $D run --rm alpine no-such-binary
 t missing-said-once "said 1" bash -c "echo said \$($D run --rm alpine no-such-binary 2>&1 | grep -c 'executable file not found')"
+t run-path-missing-created "created 127" bash -c "c=\$($D create alpine /no/such/file); $D start \"\$c\" >/dev/null 2>&1; st=\$($D inspect -f '{{.State.Status}} {{.State.ExitCode}}' \"\$c\"); $D rm -f \"\$c\" >/dev/null; echo \"\$st\""
+t run-user-0700-126 "created:126 created:127" bash -c "c=\$($D run -d alpine sh -c 'cp /bin/true /usr/local/bin/secretcmd && chown 0:0 /usr/local/bin/secretcmd && chmod 0700 /usr/local/bin/secretcmd'); $D wait \"\$c\" >/dev/null; $D commit \"\$c\" kiri-test/seccmd:1 >/dev/null; $D rm -f \"\$c\" >/dev/null; c1=\$($D create --cap-drop DAC_OVERRIDE -u 65534:65534 kiri-test/seccmd:1 /usr/local/bin/secretcmd); $D start \"\$c1\" >/dev/null 2>&1; s1=\$($D inspect -f '{{.State.Status}}:{{.State.ExitCode}}' \"\$c1\"); c2=\$($D create --cap-drop DAC_OVERRIDE -u 65534:65534 kiri-test/seccmd:1 secretcmd); $D start \"\$c2\" >/dev/null 2>&1; s2=\$($D inspect -f '{{.State.Status}}:{{.State.ExitCode}}' \"\$c2\"); $D rm -f \"\$c1\" \"\$c2\" >/dev/null; $D rmi kiri-test/seccmd:1 >/dev/null 2>&1; echo \"\$s1 \$s2\""
 t run-user-unknown "Error response from daemon: unable to find user nosuchuser: no matching entries in passwd file" $D run --rm -u nosuchuser alpine true
 t run-user-unknown-said-once "said 1" bash -c "echo said \$($D run --rm -u nosuchuser alpine true 2>&1 | grep -c nosuchuser)"
 # Under --init, tini starts the program, and Docker's start goes on.
@@ -573,6 +575,7 @@ t exec-user-unknown "Error response from daemon: unable to find user nosuchuser:
 code exec-user-unknown-exit 1 $D exec -u nosuchuser web true
 t exec-user-unknown-said-once "said 1" bash -c "echo said \$($D exec -u nosuchuser web true 2>&1 | grep -c nosuchuser)"
 code exec-missing-127 127 $D exec web no-such-binary
+t exec-detach-missing-fails "1 Error response from daemon" bash -c "out=\$($D exec -d web no-such-binary 2>&1); rc=\$?; echo \"\$out\" | grep -q 'Error response from daemon' && echo \"\$rc Error response from daemon\" || echo \"\$rc \$out\""
 t exec-workdir "/etc" $D exec -w /etc web pwd
 t exec-workdir-leaked-fd "started 0" bash -c "s=0; for n in \$(seq 3 25); do $D exec -w /proc/self/fd/\$n web true >/dev/null 2>&1 && s=\$((s+1)); done; echo started \$s"
 t exec-stdin "into exec" bash -c "echo 'into exec' | $D exec -i web cat"
@@ -2267,6 +2270,10 @@ t build-65-layers-run "64" $D run --rm kiri-test/layers65 cat /layer-64
 t build-65-layers-lowest "alpine" $D run --rm kiri-test/layers65 cat /etc/os-release
 # An image with no layers starts and fails at exec, as on Docker, not at mount.
 t build-no-layers-run "no such file" bash -c "cd $BD && printf 'FROM scratch\nLABEL empty=1\nCMD [\"/nothing\"]\n' > Dockerfile.empty && BUILDX_BUILDER=$BX perl -e 'alarm 50; exec @ARGV' $D build -q -f Dockerfile.empty -t kiri-test/nolayers . >/dev/null 2>&1; $D run --rm kiri-test/nolayers 2>&1 | tr A-Z a-z"
+# Building 23 Compose services in parallel on Docker's built-in builder (`POST /grpc`
+# and `POST /session`) must complete without hitting a 16-stream Solve cap or
+# HTTP/2 GOAWAY ("the connection is draining", #1082).
+needs buildx t compose-parallel-23-grpc "1 17 23" bash -c "pb=\$(mktemp -d) && { echo 'services:'; for i in \$(seq 1 23); do mkdir -p \"\$pb/s\$i\"; printf 'FROM %s\nRUN echo %s > /id\n' $(printf %q "$FA") \"\$i\" > \"\$pb/s\$i/Dockerfile\"; printf '  s%s:\n    build: ./s%s\n    image: kiri-test/parbuild-s%s\n' \"\$i\" \"\$i\" \"\$i\"; done; } > \"\$pb/compose.yaml\" && (cd \"\$pb\" && env -u DOCKER_CONTEXT DOCKER_HOST=unix://$(printf %q "$SOCK") BUILDX_BUILDER=default perl -e 'alarm 180; exec @ARGV' $D compose build --no-cache >/dev/null 2>&1) && echo \"\$($D run --rm kiri-test/parbuild-s1 cat /id) \$($D run --rm kiri-test/parbuild-s17 cat /id) \$($D run --rm kiri-test/parbuild-s23 cat /id)\"; for i in \$(seq 1 23); do $D rmi kiri-test/parbuild-s\$i >/dev/null 2>&1; done; rm -rf \"\$pb\""
 $D rmi kiri-test/built kiri-test/net kiri-test/layers65 kiri-test/nolayers >/dev/null 2>&1; rm -rf "$BD"
 
 section "registry: login, push, pull"
@@ -2474,6 +2481,20 @@ t update-clear-cpu-quota "-1 60000 0|max 60000|max 60000" bash -ec "
   echo \"\$config|\$live|\$again\"
 "
 t update-kept "268435456" bash -c "$D restart -t 1 lim >/dev/null && $D exec lim cat /sys/fs/cgroup/memory.max"
+t update-clear-pids-limit "64|0|max|max|23" bash -ec "
+  id=\$($D run -d --network none --pids-limit 64 alpine sleep 120)
+  trap '$D rm -f \"\$id\" >/dev/null' EXIT
+  pids() { $D exec \"\$id\" cat /sys/fs/cgroup/pids.max; }
+  $D update --cpu-shares 512 \"\$id\" >/dev/null
+  kept=\$(pids)
+  $D update --pids-limit=-1 \"\$id\" >/dev/null
+  config=\$($D inspect -f '{{json .HostConfig.PidsLimit}}' \"\$id\")
+  live=\$(pids)
+  $D restart -t 1 \"\$id\" >/dev/null
+  restarted=\$(pids)
+  $D update --pids-limit=23 \"\$id\" >/dev/null
+  echo \"\$kept|\$config|\$live|\$restarted|\$(pids)\"
+"
 t update-restart-policy "always" bash -c "$D update --restart always lim >/dev/null && $D inspect -f '{{.HostConfig.RestartPolicy.Name}}' lim"
 t restart-policy-refused "update=1 policy=no run=125" bash -c "
   $D rm -f lim-restart lim-negative-restart >/dev/null 2>&1
@@ -2951,6 +2972,15 @@ def probe(check_default):
     code.extend(b"\xb8\x67\x01\x00\x00\xbb\x28\x00\x00\x00\xb9\x01\x00\x00\x00\x31\xd2\xcd\x80"
                 b"\x3d\x9f\xff\xff\xff\x74\x0c")
     fail(3)
+    # socketcall(SYS_SOCKET=1, &[AF_VSOCK=40, SOCK_STREAM=1, 0]) -> -ENOSYS (-38)
+    code.extend(b"\xc7\x06\x28\x00\x00\x00\xc7\x46\x04\x01\x00\x00\x00\xc7\x46\x08\x00\x00\x00\x00"
+                b"\xb8\x66\x00\x00\x00\xbb\x01\x00\x00\x00\x89\xf1\xcd\x80\x83\xf8\xda\x74\x0c")
+    fail(4)
+    # direct socket(AF_INET=2, SOCK_STREAM=1, 0) >= 0, then close(fd)
+    code.extend(b"\xb8\x67\x01\x00\x00\xbb\x02\x00\x00\x00\xb9\x01\x00\x00\x00\x31\xd2\xcd\x80"
+                b"\x85\xc0\x7d\x0c")
+    fail(5)
+    code.extend(b"\x89\xc3\xb8\x06\x00\x00\x00\xcd\x80")
     if check_default:
         for i, (nr, a0) in enumerate([(21, 0), (22, 0), (52, 0), (88, 0), (310, 0x10000000), (288, 0), (357, 0)]):
             code.extend(b"\xb8" + struct.pack("<I", nr) + b"\xbb" + struct.pack("<I", a0)

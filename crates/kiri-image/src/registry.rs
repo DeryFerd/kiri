@@ -79,7 +79,10 @@ impl From<crate::diffid::Error> for Error {
 
 impl From<ureq::Error> for Error {
     fn from(e: ureq::Error) -> Self {
-        Error::Http(e.to_string())
+        match e {
+            ureq::Error::Tls(s) if !s.to_ascii_lowercase().contains("tls") => Error::Http(format!("tls: {s}")),
+            e => Error::Http(e.to_string()),
+        }
     }
 }
 
@@ -436,7 +439,21 @@ pub type ProxyChoice = Option<Option<(String, Vec<String>)>>;
 pub fn ureq_proxy(chosen: ProxyChoice) -> Option<Option<ureq::Proxy>> {
     let Some((url, skip)) = chosen? else { return Some(None) };
     let parsed = ureq::Proxy::new(&url).ok()?;
-    let mut b = ureq::Proxy::builder(parsed.protocol()).host(parsed.host()).port(parsed.port());
+    if !matches!(
+        parsed.protocol(),
+        ureq::ProxyProtocol::Http
+            | ureq::ProxyProtocol::Https
+            | ureq::ProxyProtocol::Socks5
+            | ureq::ProxyProtocol::Socks5h
+    ) {
+        return None;
+    }
+    // Send hostnames (ATYP = 0x03) over SOCKS5 as well as SOCKS5h so local DNS
+    // poisoning never affects `socks5://` either, matching Go/Docker.
+    let mut b = ureq::Proxy::builder(parsed.protocol())
+        .host(parsed.host())
+        .port(parsed.port())
+        .resolve_target(false);
     if let Some(u) = parsed.username() {
         b = b.username(u);
     }
@@ -447,6 +464,32 @@ pub fn ureq_proxy(chosen: ProxyChoice) -> Option<Option<ureq::Proxy>> {
         b = b.no_proxy(s);
     }
     b.build().ok().map(Some)
+}
+
+/// When no [`ProxySource`] is installed (`chosen` is `None`) and `ureq` picks
+/// up `socks5://` / `socks://` from environment variables, rebuilds the proxy
+/// with `resolve_target(false)` so hostnames resolve on the SOCKS5 server.
+fn env_socks_proxy_remote_dns() -> Option<ureq::Proxy> {
+    let parsed = ureq::Proxy::try_from_env()?;
+    if parsed.protocol() != ureq::ProxyProtocol::Socks5 {
+        return None;
+    }
+    let mut b = ureq::Proxy::builder(parsed.protocol())
+        .host(parsed.host())
+        .port(parsed.port())
+        .resolve_target(false);
+    if let Some(u) = parsed.username() {
+        b = b.username(u);
+    }
+    if let Some(p) = parsed.password() {
+        b = b.password(p);
+    }
+    if let Ok(raw) = std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")) {
+        for s in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            b = b.no_proxy(s);
+        }
+    }
+    b.build().ok()
 }
 
 /// Whether `url` matches any `no_proxy` entry in `skip`, supporting exact
@@ -703,6 +746,10 @@ fn cached_agent(slot: &Mutex<Option<(ProxyChoice, u64, ureq::Agent)>>, insecure:
     }
     if let Some(p) = ureq_proxy(chosen.clone()) {
         cfg = cfg.proxy(p);
+    } else if chosen.is_none()
+        && let Some(p) = env_socks_proxy_remote_dns()
+    {
+        cfg = cfg.proxy(Some(p));
     }
     // Happy Eyeballs rather than ureq's one address after another, so an
     // IPv6 address without a working route does not stall the pull.
@@ -1826,7 +1873,7 @@ impl Client {
 
     /// The `Authorization` header that answers a `WWW-Authenticate` challenge
     /// from `registry`, and how long it lasts.
-    fn answer(&self, challenge: &str, default_scope: &str, registry: &str, plain_http: bool) -> Result<(String, Duration), Error> {
+    fn answer(&self, challenge: &str, requested_scope: &str, registry: &str, plain_http: bool) -> Result<(String, Duration), Error> {
         if challenge.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("basic")) {
             let basic = self.credentials.as_ref().and_then(Credentials::basic).ok_or_else(|| Error::Status {
                 url: String::new(),
@@ -1836,14 +1883,18 @@ impl Client {
             return Ok((basic, Duration::from_secs(300)));
         }
         let params = parse_challenge(challenge);
-        let scope = params.get("scope").cloned().unwrap_or_else(|| default_scope.to_owned());
-        let (token, ttl) = self.token(&params, Some(&scope), registry, plain_http)?;
+        // A push first probes blobs with HEAD. Its challenge can ask only
+        // for pull, but the cached token is also used for the upload.
+        let challenged = params.get("scope").map_or("", String::as_str);
+        let merged = merge_scopes(requested_scope, challenged);
+        let scopes: Vec<&str> = merged.iter().map(String::as_str).collect();
+        let (token, ttl) = self.token(&params, &scopes, registry, plain_http)?;
         Ok((format!("Bearer {token}"), ttl))
     }
 
     /// A bearer token from the challenge's realm, as the logged-in user if
     /// any, and how long it lasts.
-    fn token(&self, params: &HashMap<String, String>, scope: Option<&str>, registry: &str, plain_http: bool) -> Result<(String, Duration), Error> {
+    fn token(&self, params: &HashMap<String, String>, scopes: &[&str], registry: &str, plain_http: bool) -> Result<(String, Duration), Error> {
         let realm = params.get("realm").ok_or_else(|| Error::Http("registry sent no token realm".into()))?;
         let service = params.get("service").map(String::as_str).unwrap_or_default();
         // The registry names the realm, so a registry (or whoever answers for
@@ -1857,15 +1908,13 @@ impl Client {
         let mut resp = if let Some(c) = creds.filter(|c| !c.identity_token.is_empty()) {
             // An identity token is an OAuth refresh token.
             let mut form = vec![("grant_type", "refresh_token"), ("refresh_token", c.identity_token.as_str()), ("service", service), ("client_id", "kiri")];
-            if let Some(s) = scope {
-                form.push(("scope", s));
+            let scope = scopes.join(" ");
+            if !scope.is_empty() {
+                form.push(("scope", &scope));
             }
             self.agent_for_hop(realm, registry).post(realm.as_str()).send_form(form)?
         } else {
-            let mut query: Vec<(&str, &str)> = Vec::new();
-            if let Some(s) = scope {
-                query.push(("scope", s));
-            }
+            let mut query: Vec<_> = scopes.iter().map(|&s| ("scope", s)).collect();
             if !service.is_empty() {
                 query.push(("service", service));
             }
@@ -2008,7 +2057,7 @@ impl Client {
                     };
                 }
                 // A token for no particular repository proves the password.
-                self.token(&parse_challenge(&challenge), None, host, plain_http).map(|_| ())
+                self.token(&parse_challenge(&challenge), &[], host, plain_http).map(|_| ())
             }
             s => Err(Error::Status { url, status: s, body: String::new() }),
         }
@@ -2166,6 +2215,45 @@ fn printable(text: &str) -> String {
     if text.chars().nth(200).is_some() {
         out.push('…');
     }
+    out
+}
+
+/// Combines whitespace-separated Docker Registry v2 token scopes from the
+/// caller's requested scope and the registry's `WWW-Authenticate` challenge,
+/// merging comma-separated actions per `<type>:<name>` resource into a single
+/// `scope=` parameter so token servers that inspect only the first `scope=`
+/// query parameter still grant `push` (#1159).
+fn merge_scopes(requested: &str, challenged: &str) -> Vec<String> {
+    let mut resources: Vec<(String, Vec<String>)> = Vec::new();
+    let mut verbatim: Vec<String> = Vec::new();
+    for raw in requested.split_ascii_whitespace().chain(challenged.split_ascii_whitespace()) {
+        if let Some((resource, actions)) = raw.rsplit_once(':')
+            && resource.contains(':')
+            && !actions.is_empty()
+        {
+            let entry = if let Some(existing) = resources.iter_mut().find(|(r, _)| r == resource) {
+                &mut existing.1
+            } else {
+                resources.push((resource.to_owned(), Vec::new()));
+                &mut resources.last_mut().expect("just pushed").1
+            };
+            for act in actions.split(',').filter(|a| !a.is_empty()) {
+                if !entry.iter().any(|x| x == act) {
+                    entry.push(act.to_owned());
+                }
+            }
+        } else if !raw.is_empty() && !verbatim.iter().any(|x| x == raw) {
+            verbatim.push(raw.to_owned());
+        }
+    }
+    let mut out: Vec<String> = resources
+        .into_iter()
+        .map(|(res, mut acts)| {
+            acts.sort_unstable();
+            format!("{res}:{}", acts.join(","))
+        })
+        .collect();
+    out.extend(verbatim);
     out
 }
 
@@ -2903,6 +2991,66 @@ mod tests {
         let image = crate::archive::from_config(format!("{name}:1"), &cfg, &config, vec![Layer { digest: layer, size, media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into() }]);
         store.put_image(image.clone()).unwrap();
         (root, store, image)
+    }
+
+    #[test]
+    fn a_pull_challenge_on_head_does_not_drop_the_push_scope() {
+        assert_eq!(
+            merge_scopes("repository:team/app:pull,push", "repository:team/app:pull"),
+            vec!["repository:team/app:pull,push"]
+        );
+        assert_eq!(
+            merge_scopes("repository:team/app:push", "repository:team/app:pull"),
+            vec!["repository:team/app:pull,push"]
+        );
+        assert_eq!(
+            merge_scopes("repository:host:5000/team/app:pull,push", "repository:host:5000/team/app:pull"),
+            vec!["repository:host:5000/team/app:pull,push"]
+        );
+        assert_eq!(
+            merge_scopes("repository:team/app:pull,push", "repository:library/alpine:pull"),
+            vec!["repository:team/app:pull,push", "repository:library/alpine:pull"]
+        );
+        assert!(merge_scopes("", "").is_empty());
+
+        let (root, store, image) = push_image("scope");
+        let addr: Arc<std::sync::OnceLock<String>> = Arc::default();
+        let realm = addr.clone();
+        let (host, seen) = recording_server(move |head| {
+            let head = head.to_ascii_lowercase();
+            if head.starts_with("get /token?") {
+                let request = head.lines().next().unwrap();
+                let query = request.split_whitespace().nth(1).unwrap_or("").split_once('?').map_or("", |(_, q)| q);
+                let scope_params: Vec<&str> = query.split('&').filter_map(|kv| kv.strip_prefix("scope=")).collect();
+                // Token servers using Go's r.FormValue("scope") inspect the first scope= parameter;
+                // duplicate scope= params with pull-only first would still issue a read-only token.
+                let token = if scope_params.len() == 1 && scope_params[0].contains("push") && scope_params[0].contains("pull") {
+                    "write"
+                } else {
+                    "read"
+                };
+                let body = format!(r#"{{"token":"{token}"}}"#);
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+            } else if head.starts_with("head ") && !head.contains("authorization: bearer ") {
+                let host = realm.get().unwrap();
+                format!("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"http://{host}/token\",service=\"registry\",scope=\"repository:team/app:pull\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            } else if head.starts_with("head ") {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+            } else if !head.contains("authorization: bearer write") {
+                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"registry\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+            } else if head.starts_with("post ") {
+                "HTTP/1.1 202 Accepted\r\nLocation: /v2/team/app/blobs/uploads/1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+            } else {
+                "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+            }
+        });
+        addr.set(host.clone()).unwrap();
+        remember_scheme(host.clone(), "http", Duration::from_secs(60));
+        let target = Reference::parse(&format!("{host}/team/app:1")).unwrap();
+        let pushed = test_client().with_credentials(me()).push(&store, &image, &target, &|_| {});
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(pushed.is_ok(), "{pushed:?}");
+        assert_eq!(seen.lock().unwrap().iter().filter(|h| h.starts_with("GET /token?")).count(), 1);
     }
 
     /// An upload started with a relative `Location` is sent under the
@@ -3960,7 +4108,7 @@ mod tests {
         for creds in [me(), None] {
             let c = listing(&["127.0.0.0/8"]).with_credentials(creds);
             let params = HashMap::from([("realm".to_owned(), format!("http://{realm_host}/token")), ("service".to_owned(), "r".to_owned())]);
-            assert!(c.token(&params, Some("repository:a:pull"), "registry.example.com", true).is_err());
+            assert!(c.token(&params, &["repository:a:pull"], "registry.example.com", true).is_err());
         }
         assert!(seen.lock().unwrap().is_empty(), "{:?}", seen.lock().unwrap());
     }
@@ -3973,7 +4121,7 @@ mod tests {
         let realm_host = realm_host.replace("127.0.0.1", "0.0.0.0");
         let c = listing(&["registry.lan:5000", &realm_host]).with_credentials(me());
         let params = HashMap::from([("realm".to_owned(), format!("http://{realm_host}/token")), ("service".to_owned(), "r".to_owned())]);
-        assert!(c.token(&params, Some("repository:a:pull"), "registry.lan:5000", true).is_err());
+        assert!(c.token(&params, &["repository:a:pull"], "registry.lan:5000", true).is_err());
         assert!(seen.lock().unwrap().is_empty(), "{:?}", seen.lock().unwrap());
     }
 
@@ -4172,7 +4320,7 @@ mod tests {
         let (a, a_seen) = tls_recording_server(move |_| redirect(&target));
         let c = listing(&[]).with_credentials(Some(Credentials { username: "me".into(), password: "secret".into(), ..Default::default() }));
         let params = HashMap::from([("realm".to_owned(), format!("https://{a}/token")), ("service".to_owned(), "r".to_owned())]);
-        let (token, _) = c.token(&params, Some("repository:a:pull"), &a, false).unwrap();
+        let (token, _) = c.token(&params, &["repository:a:pull"], &a, false).unwrap();
         assert_eq!(token, "t");
         assert_eq!(a_seen.lock().unwrap().len(), 1);
         let first = a_seen.lock().unwrap()[0].to_ascii_lowercase();

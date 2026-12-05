@@ -1130,6 +1130,7 @@ mod tests {
         let child = unsafe { libc::fork() };
         assert!(child >= 0);
         if child == 0 {
+            sys::close_now(&sys::close_ranges(&[]));
             unsafe {
                 if libc::unshare(libc::CLONE_NEWNET) != 0 {
                     libc::_exit(2);
@@ -1336,6 +1337,7 @@ mod tests {
         let child = unsafe { libc::fork() };
         assert!(child >= 0);
         if child == 0 {
+            sys::close_now(&sys::close_ranges(&[]));
             unsafe {
                 if libc::unshare(libc::CLONE_NEWNET) != 0 {
                     libc::_exit(2);

@@ -5,6 +5,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+default-run = "kiri"
+
+[[bin]]
+name = "kiri"
+path = "src/main.rs"
+
+[[bin]]
+name = "kiri-docker-socket"
+path = "src/bin/kiri_docker_socket.rs"
 
 [dependencies]
 kiri-image = { path = "../kiri-image" }

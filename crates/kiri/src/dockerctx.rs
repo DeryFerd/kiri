@@ -604,6 +604,75 @@ fn same_file_id(a: &Path, b: &Path) -> bool {
 }
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn file_sha256(path: &Path) -> io::Result<[u8; 32]> {
+    use sha2::{Digest as _, Sha256};
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn same_file_contents(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return false;
+    };
+    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
+        return false;
+    }
+    match (file_sha256(a), file_sha256(b)) {
+        (Ok(ha), Ok(hb)) => ha == hb,
+        _ => false,
+    }
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn is_kiri_plugin_file(
+    dst: &Path,
+    src: Option<&Path>,
+    our_plugins: Option<&Path>,
+    local_app_data: Option<&Path>,
+    stamp: Option<(u64, u64, u32)>,
+) -> bool {
+    is_kiri_windows_plugin_symlink(dst, our_plugins, local_app_data)
+        || src.is_some_and(|s| same_file_id(dst, s))
+        || (stamp.is_some() && file_stamp(dst) == stamp)
+        || src.is_some_and(|s| same_file_contents(dst, s))
+}
+
+/// Bitmask of external Windows Docker CLI plugins (`docker-compose.exe` in bit 0,
+/// `docker-buildx.exe` in bit 1) across `system_plugin_dirs` plus whether Docker
+/// Desktop (`Docker Desktop.exe`) is installed (bit 2), so a running `kiri-win`
+/// can detect Docker Desktop installation or removal and re-heal `~/.docker` (#1150).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn windows_external_plugin_mask(
+    system_plugin_dirs: &[&Path],
+    our_plugins: Option<&Path>,
+    local_app_data: Option<&Path>,
+    desktop_installed: bool,
+) -> u8 {
+    let mut mask = if desktop_installed { 1 << 2 } else { 0 };
+    for (idx, (_, exe_name)) in WINDOWS_CLI_PLUGINS.iter().enumerate() {
+        let present = system_plugin_dirs.iter().any(|d| {
+            let cand = d.join(exe_name);
+            cand.is_file() && !is_kiri_windows_plugin_symlink(&cand, our_plugins, local_app_data)
+        });
+        if present {
+            mask |= 1 << idx;
+        }
+    }
+    mask
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn read_managed_stamps(path: &Path) -> std::collections::BTreeMap<String, (u64, u64, u32)> {
     let mut out = std::collections::BTreeMap::new();
     let Ok(v) = read_json(path) else { return out };
@@ -645,6 +714,11 @@ fn install_plugin_file(src: &Path, dst: &Path) -> io::Result<()> {
     let _ = std::fs::remove_file(&tmp);
     if std::fs::hard_link(src, &tmp).is_err() {
         std::fs::copy(src, &tmp)?;
+        if let Ok(mtime) = std::fs::metadata(src).and_then(|m| m.modified())
+            && let Ok(f) = std::fs::File::options().write(true).open(&tmp)
+        {
+            let _ = f.set_modified(mtime);
+        }
     }
     if std::fs::rename(&tmp, dst).is_err() {
         let _ = std::fs::remove_file(dst);
@@ -693,10 +767,7 @@ pub fn uninstall_windows_cli_plugins(
     for (_, exe_name) in WINDOWS_CLI_PLUGINS {
         let dst = user_plugins_dir.join(exe_name);
         let src = our_plugins.map(|p| p.join(exe_name)).filter(|p| p.is_file());
-        let is_ours = is_kiri_windows_plugin_symlink(&dst, our_plugins, local_app_data)
-            || src.as_deref().is_some_and(|s| same_file_id(&dst, s))
-            || (stamps.get(exe_name).is_some() && file_stamp(&dst) == stamps.get(exe_name).copied());
-        if is_ours {
+        if is_kiri_plugin_file(&dst, src.as_deref(), our_plugins, local_app_data, stamps.get(exe_name).copied()) {
             let _ = std::fs::remove_file(&dst);
         }
     }
@@ -813,9 +884,13 @@ pub fn repair_windows_config(dir: &Path, opts: WindowsRepairOpts<'_>) -> io::Res
             Err(e) => return Err(e),
         };
         let dst_ours = dst_exists
-            && (is_kiri_windows_plugin_symlink(&dst, opts.plugins_dir, opts.local_app_data)
-                || src.as_deref().is_some_and(|s| same_file_id(&dst, s))
-                || (stamps.get(exe_name).is_some() && file_stamp(&dst) == stamps.get(exe_name).copied()));
+            && is_kiri_plugin_file(
+                &dst,
+                src.as_deref(),
+                opts.plugins_dir,
+                opts.local_app_data,
+                stamps.get(exe_name).copied(),
+            );
         if dst_exists && !dst_ours {
             stamps.remove(exe_name);
             out.kept_plugins.push((stem.to_owned(), plugin_origin_path(&dst)));
@@ -845,7 +920,8 @@ pub fn repair_windows_config(dir: &Path, opts: WindowsRepairOpts<'_>) -> io::Res
         };
         let up_to_date = dst_ours
             && (same_file_id(&dst, &src)
-                || (stamps.contains_key(exe_name) && file_stamp(&dst) == file_stamp(&src)));
+                || (stamps.contains_key(exe_name) && file_stamp(&dst) == file_stamp(&src))
+                || same_file_contents(&dst, &src));
         if up_to_date {
             if let Some(stamp) = file_stamp(&dst) {
                 stamps.insert(exe_name.to_owned(), stamp);
@@ -1552,6 +1628,124 @@ mod tests {
         ensure_windows_forge_exe(&bin, &kiri_exe).unwrap();
         assert_eq!(std::fs::read(&forge_exe).unwrap(), b"kiri-v2-longer");
         assert_eq!(std::fs::read(&kfg_exe).unwrap(), b"kiri-v2-longer");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unstamped_copied_cli_plugins_are_stamped_yield_to_desktop_and_keep_foreign_copies() {
+        let root = scratch_home("win-1150-copy");
+        let docker = root.join(".docker");
+        let local_app = root.join("AppData/Local");
+        let kiri_plugins = local_app.join("Kiri/bin/cli-plugins");
+        let desktop_sys = root.join("Program Files/Docker/cli-plugins");
+        let user_plugins = docker.join("cli-plugins");
+        std::fs::create_dir_all(&kiri_plugins).unwrap();
+        std::fs::create_dir_all(&user_plugins).unwrap();
+
+        let compose_bytes = b"kiri-compose-binary-cross-volume-copy";
+        let buildx_bytes = b"kiri-buildx-binary-cross-volume-copy!";
+        std::fs::write(kiri_plugins.join("docker-compose.exe"), compose_bytes).unwrap();
+        std::fs::write(kiri_plugins.join("docker-buildx.exe"), buildx_bytes).unwrap();
+
+        // Simulate cross-volume `Copy-Item` from an earlier setup without `.kiri-cli-plugins.json`:
+        // distinct inodes (`std::fs::write`) and shifted mtime so `same_file_id` is false and no stamp exists.
+        std::fs::write(user_plugins.join("docker-compose.exe"), compose_bytes).unwrap();
+        // Same byte length as `buildx_bytes`, different content -> foreign user plugin!
+        let foreign_same_len = b"user-buildx-binary-same-length-as-our";
+        assert_eq!(foreign_same_len.len(), buildx_bytes.len());
+        std::fs::write(user_plugins.join("docker-buildx.exe"), foreign_same_len).unwrap();
+        if let Ok(f) = std::fs::File::options().write(true).open(user_plugins.join("docker-compose.exe")) {
+            let _ = f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000));
+        }
+
+        // 1. Without Docker Desktop: Kiri recognises the copied `docker-compose.exe` by SHA-256,
+        //    records its stamp in `.kiri-cli-plugins.json`, and keeps the same-length foreign `docker-buildx.exe`.
+        assert_eq!(windows_external_plugin_mask(&[], Some(&kiri_plugins), Some(&local_app), false), 0);
+        let r1 = repair_windows_config(
+            &docker,
+            WindowsRepairOpts {
+                ours: "kiri",
+                description: "Kiri (WSL2)",
+                host: "npipe:////./pipe/kiri",
+                plugins_dir: Some(&kiri_plugins),
+                local_app_data: Some(&local_app),
+                system_plugin_dirs: &[],
+                force_context_write: false,
+                set_current_if_empty: true,
+                force_use: false,
+                desktop_installed: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            r1.kept_plugins,
+            vec![("docker-buildx".to_owned(), user_plugins.join("docker-buildx.exe"))]
+        );
+        let stamps = read_managed_stamps(&docker.join(WINDOWS_MANAGED_PLUGINS_FILE));
+        assert!(stamps.contains_key("docker-compose.exe"), "copied Kiri plugin must be stamped");
+        assert!(!stamps.contains_key("docker-buildx.exe"), "foreign plugin must never be stamped");
+
+        // 2. Docker Desktop installed while Kiri is already set up (even if `.kiri-cli-plugins.json` was wiped):
+        //    mask flips to `0b111` and `repair_windows_config` yields Kiri's copied `docker-compose.exe` while
+        //    keeping the user's `docker-buildx.exe`.
+        std::fs::remove_file(docker.join(WINDOWS_MANAGED_PLUGINS_FILE)).unwrap();
+        std::fs::create_dir_all(&desktop_sys).unwrap();
+        std::fs::write(desktop_sys.join("docker-compose.exe"), b"dd-compose").unwrap();
+        std::fs::write(desktop_sys.join("docker-buildx.exe"), b"dd-buildx").unwrap();
+        let sys_refs = [desktop_sys.as_path()];
+        assert_eq!(windows_external_plugin_mask(&sys_refs, Some(&kiri_plugins), Some(&local_app), true), 0b111);
+
+        let r2 = repair_windows_config(
+            &docker,
+            WindowsRepairOpts {
+                ours: "kiri",
+                description: "Kiri (WSL2)",
+                host: "npipe:////./pipe/kiri",
+                plugins_dir: Some(&kiri_plugins),
+                local_app_data: Some(&local_app),
+                system_plugin_dirs: &sys_refs,
+                force_context_write: false,
+                set_current_if_empty: false,
+                force_use: false,
+                desktop_installed: true,
+            },
+        )
+        .unwrap();
+        assert!(r2.plugins_added);
+        assert!(!user_plugins.join("docker-compose.exe").exists(), "copied Kiri compose must yield to Docker Desktop");
+        assert_eq!(std::fs::read(user_plugins.join("docker-buildx.exe")).unwrap(), foreign_same_len);
+
+        // 3. Docker Desktop uninstalled: mask drops back to `0` and Kiri re-installs `docker-compose.exe`.
+        std::fs::remove_dir_all(&desktop_sys).unwrap();
+        assert_eq!(windows_external_plugin_mask(&sys_refs, Some(&kiri_plugins), Some(&local_app), false), 0);
+        let r3 = repair_windows_config(
+            &docker,
+            WindowsRepairOpts {
+                ours: "kiri",
+                description: "Kiri (WSL2)",
+                host: "npipe:////./pipe/kiri",
+                plugins_dir: Some(&kiri_plugins),
+                local_app_data: Some(&local_app),
+                system_plugin_dirs: &sys_refs,
+                force_context_write: false,
+                set_current_if_empty: false,
+                force_use: false,
+                desktop_installed: false,
+            },
+        )
+        .unwrap();
+        assert!(r3.plugins_added);
+        assert_eq!(std::fs::read(user_plugins.join("docker-compose.exe")).unwrap(), compose_bytes);
+
+        // 4. Uninstall even with wiped `.kiri-cli-plugins.json` removes Kiri's copy and keeps foreign `docker-buildx.exe`.
+        let _ = std::fs::remove_file(docker.join(WINDOWS_MANAGED_PLUGINS_FILE));
+        // Replace hardlink with independent copy to verify SHA-256 uninstall path too.
+        std::fs::remove_file(user_plugins.join("docker-compose.exe")).unwrap();
+        std::fs::write(user_plugins.join("docker-compose.exe"), compose_bytes).unwrap();
+        uninstall_windows_cli_plugins(&docker, Some(&kiri_plugins), Some(&local_app)).unwrap();
+        assert!(!user_plugins.join("docker-compose.exe").exists());
+        assert_eq!(std::fs::read(user_plugins.join("docker-buildx.exe")).unwrap(), foreign_same_len);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

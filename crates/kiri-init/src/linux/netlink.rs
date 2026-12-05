@@ -125,6 +125,46 @@ fn set_rcvbuf(fd: libc::c_int, bytes: libc::c_int) {
     }
 }
 
+fn set_sndbuf(fd: libc::c_int, bytes: libc::c_int) {
+    let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `fd` is a valid socket descriptor and `bytes` is a valid `c_int`.
+    unsafe {
+        if libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDBUFFORCE, (&bytes as *const libc::c_int).cast(), len) != 0 {
+            libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, (&bytes as *const libc::c_int).cast(), len);
+        }
+    }
+}
+
+fn send_dgram(fd: libc::c_int, out: &[u8]) -> io::Result<()> {
+    loop {
+        // SAFETY: sending a buffer we own on a socket we own (to the kernel).
+        let ret = unsafe { libc::send(fd, out.as_ptr().cast(), out.len(), 0) };
+        if ret >= 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(io::Error::new(e.kind(), format!("netlink send: {e}")));
+    }
+}
+
+fn recv_dgram(fd: libc::c_int, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        // SAFETY: receiving into a buffer we own on a socket we own.
+        let ret = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+        if ret >= 0 {
+            return Ok(ret as usize);
+        }
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(e);
+    }
+}
+
 fn enable_cap_ack(fd: libc::c_int) {
     let one: libc::c_int = 1;
     let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
@@ -226,6 +266,65 @@ fn dump_with(
     unreachable!("second attempt either returns Ok or returns Err directly")
 }
 
+fn request_with(
+    next_seq: &mut u32,
+    buf: &mut [u8],
+    msgs: &mut [Msg],
+    mut send_fn: impl FnMut(&[u8]) -> io::Result<()>,
+    mut recv_fn: impl FnMut(&mut [u8]) -> io::Result<usize>,
+    mut on_error_drain: impl FnMut(&mut [u8]),
+) -> io::Result<()> {
+    let mut out = Vec::new();
+    let first = *next_seq;
+    for m in msgs.iter_mut() {
+        out.extend_from_slice(m.finish(*next_seq));
+        *next_seq = next_seq.wrapping_add(1);
+    }
+    let end_seq = *next_seq;
+    send_fn(&out)?;
+    let mut acked = 0;
+    let want = msgs.iter().filter(|m| u16::from_ne_bytes([m.buf[6], m.buf[7]]) & NLM_F_ACK != 0).count();
+    while acked < want {
+        let n = match recv_fn(buf) {
+            Ok(n) => n,
+            Err(e) => {
+                on_error_drain(buf);
+                return Err(io::Error::new(e.kind(), format!("netlink recv: {e}")));
+            }
+        };
+        if n == 0 {
+            on_error_drain(buf);
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "netlink recv: unexpected EOF"));
+        }
+        let mut off = 0;
+        while off + 16 <= n {
+            let len = u32::from_ne_bytes(buf[off..off + 4].try_into().expect("4")) as usize;
+            let ty = u16::from_ne_bytes(buf[off + 4..off + 6].try_into().expect("2"));
+            let seq = u32::from_ne_bytes(buf[off + 8..off + 12].try_into().expect("4"));
+            if len < 16 || off + len > n {
+                break;
+            }
+            let in_batch = if first <= end_seq {
+                seq >= first && seq < end_seq
+            } else {
+                seq >= first || seq < end_seq
+            };
+            if ty == NLMSG_ERROR && len >= 20 && in_batch {
+                let code = i32::from_ne_bytes(buf[off + 16..off + 20].try_into().expect("4"));
+                acked += 1;
+                if code != 0 {
+                    on_error_drain(buf);
+                    return Err(io::Error::from_raw_os_error(-code));
+                }
+            } else if ty == NLMSG_DONE && in_batch {
+                acked = want;
+            }
+            off += (len + 3) & !3;
+        }
+    }
+    Ok(())
+}
+
 pub struct Netlink {
     fd: OwnedFd,
     seq: u32,
@@ -240,6 +339,7 @@ impl Netlink {
         // SAFETY: `fd` is a fresh descriptor that nothing else owns.
         let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
         set_rcvbuf(fd.as_raw_fd(), DEFAULT_NETLINK_RCVBUF);
+        set_sndbuf(fd.as_raw_fd(), DEFAULT_NETLINK_RCVBUF);
         enable_cap_ack(fd.as_raw_fd());
         Ok(Netlink { fd, seq: 1, buf: vec![0u8; 16 * 1024] })
     }
@@ -252,40 +352,15 @@ impl Netlink {
 
     /// Sends messages (one batch) and waits for every acknowledgement.
     pub fn request(&mut self, msgs: &mut [Msg]) -> io::Result<()> {
-        let mut out = Vec::new();
-        let first = self.seq;
-        for m in msgs.iter_mut() {
-            out.extend_from_slice(m.finish(self.seq));
-            self.seq += 1;
-        }
-        // SAFETY: sending a buffer we own on a socket we own (to the kernel).
-        sys::check(unsafe { libc::send(self.fd.as_raw_fd(), out.as_ptr().cast(), out.len(), 0) } as _, "netlink send")?;
-        let mut acked = 0;
-        let want = msgs.iter().filter(|m| u16::from_ne_bytes([m.buf[6], m.buf[7]]) & NLM_F_ACK != 0).count();
-        while acked < want {
-            // SAFETY: receiving into a buffer we own.
-            let n = sys::check(unsafe { libc::recv(self.fd.as_raw_fd(), self.buf.as_mut_ptr().cast(), self.buf.len(), 0) } as _, "netlink recv")? as usize;
-            let mut off = 0;
-            while off + 16 <= n {
-                let len = u32::from_ne_bytes(self.buf[off..off + 4].try_into().expect("4")) as usize;
-                let ty = u16::from_ne_bytes(self.buf[off + 4..off + 6].try_into().expect("2"));
-                let seq = u32::from_ne_bytes(self.buf[off + 8..off + 12].try_into().expect("4"));
-                if len < 16 || off + len > n {
-                    break;
-                }
-                if ty == NLMSG_ERROR && len >= 20 && seq >= first && seq < self.seq {
-                    let code = i32::from_ne_bytes(self.buf[off + 16..off + 20].try_into().expect("4"));
-                    acked += 1;
-                    if code != 0 {
-                        return Err(io::Error::from_raw_os_error(-code));
-                    }
-                } else if ty == NLMSG_DONE {
-                    acked = want;
-                }
-                off += (len + 3) & !3;
-            }
-        }
-        Ok(())
+        let fd = self.fd.as_raw_fd();
+        request_with(
+            &mut self.seq,
+            &mut self.buf,
+            msgs,
+            |out| send_dgram(fd, out),
+            |buf| recv_dgram(fd, buf),
+            |buf| drain_nonblocking(fd, buf),
+        )
     }
 
     /// Sends one dump request and hands each answer's payload (after the
@@ -296,22 +371,8 @@ impl Netlink {
         dump_with(
             seq,
             msg,
-            |out| {
-                // SAFETY: sending a buffer we own on a socket we own (to the kernel).
-                sys::check(unsafe { libc::send(fd, out.as_ptr().cast(), out.len(), 0) } as _, "netlink send").map(drop)
-            },
-            |buf| loop {
-                // SAFETY: receiving into a buffer we own on a socket we own.
-                let ret = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
-                if ret >= 0 {
-                    return Ok(ret as usize);
-                }
-                let e = io::Error::last_os_error();
-                if e.raw_os_error() == Some(libc::EINTR) {
-                    continue;
-                }
-                return Err(e);
-            },
+            |out| send_dgram(fd, out),
+            |buf| recv_dgram(fd, buf),
             |buf| {
                 drain_nonblocking(fd, buf);
                 set_rcvbuf(fd, RETRY_NETLINK_RCVBUF);
@@ -1766,6 +1827,19 @@ pub fn has_unconditional_forward_drop(family: u8) -> io::Result<bool> {
     Ok(found)
 }
 
+/// Whether `iptables-nft`'s `filter INPUT` chain for `family` contains an
+/// unconditional `DROP` or `REJECT` rule (such as a trailing `-j REJECT` when
+/// the `INPUT` policy itself is `ACCEPT`).
+pub fn has_unconditional_input_drop(family: u8) -> io::Result<bool> {
+    let mut found = false;
+    dump_chain_rules(family, "filter", "INPUT", |p| {
+        if is_unconditional_drop_rule(p) {
+            found = true;
+        }
+    })?;
+    Ok(found)
+}
+
 /// `NFTA_RULE_USERDATA` TLV for `comment "kiri"` (`NFTNL_UDATA_RULE_COMMENT = 0`,
 /// length 5, `"kiri\0"`), understood by both `nft` and `iptables-nft`.
 pub const KIRI_RULE_COMMENT: &[u8] = &[0, 5, b'k', b'i', b'r', b'i', 0];
@@ -1868,20 +1942,28 @@ fn filter_forward_rules_head(family: u8, chain: &str) -> [Msg; 3] {
     [into, replies, out]
 }
 
-/// Kiri's two DNS `INPUT` rules (`iifname "kiri*" meta l4proto { udp, tcp } th dport 53 accept`),
-/// ordered TCP-then-UDP so prepending at the head leaves UDP first and TCP second.
-fn filter_dns_input_rules_head(family: u8) -> [Msg; 2] {
-    let port_rule = |proto: u8| {
+/// Kiri's `INPUT` rules (`iifname "kiri*" meta l4proto { udp, tcp } th dport 53 accept`,
+/// plus `iifname "kiri*" meta l4proto tcp th dport <mirror_port> accept` on IPv4),
+/// ordered last-to-first so prepending each at the head leaves
+/// `[udp 53, tcp 53, tcp <mirror_port>]`.
+fn filter_input_rules_head(family: u8, mirror_port: Option<u16>) -> Vec<Msg> {
+    let port_rule = |proto: u8, dport: u16| {
         filter_accept_rule_head(family, "INPUT", |r| {
             r.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 6).end().end();
             r.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
             r.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 16).end().end();
             r.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &[proto]).end().end().end();
             r.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, 2).attr_be32(3, 2).attr_be32(4, 2).end().end();
-            r.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &53u16.to_be_bytes()).end().end().end();
+            r.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &dport.to_be_bytes()).end().end().end();
         })
     };
-    [port_rule(libc::IPPROTO_TCP as u8), port_rule(libc::IPPROTO_UDP as u8)]
+    let mut rules = Vec::with_capacity(3);
+    if let Some(port) = mirror_port {
+        rules.push(port_rule(libc::IPPROTO_TCP as u8, port));
+    }
+    rules.push(port_rule(libc::IPPROTO_TCP as u8, 53));
+    rules.push(port_rule(libc::IPPROTO_UDP as u8, 53));
+    rules
 }
 
 fn del_filter_rule_handle(family: u8, chain: &str, handle: u64) -> Msg {
@@ -1890,7 +1972,7 @@ fn del_filter_rule_handle(family: u8, chain: &str, handle: u64) -> Msg {
     m
 }
 
-fn build_filter_sync_batch(family: u8, existing: &[(&str, u64)], target: Option<&str>, allow_dns_input: bool) -> Vec<Msg> {
+fn build_filter_sync_batch(family: u8, existing: &[(&str, u64)], target: Option<&str>, allow_dns_input: bool, mirror_port: Option<u16>) -> Vec<Msg> {
     if existing.is_empty() && target.is_none() && !allow_dns_input {
         return Vec::new();
     }
@@ -1904,7 +1986,7 @@ fn build_filter_sync_batch(family: u8, existing: &[(&str, u64)], target: Option<
         msgs.extend(filter_forward_rules_head(family, chain));
     }
     if allow_dns_input {
-        msgs.extend(filter_dns_input_rules_head(family));
+        msgs.extend(filter_input_rules_head(family, mirror_port));
     }
     let mut end = Msg::new(NFNL_MSG_BATCH_END, 0);
     end.raw(&nfgen(libc::AF_UNSPEC as u8, NFNL_SUBSYS_NFTABLES));
@@ -1915,7 +1997,7 @@ fn build_filter_sync_batch(family: u8, existing: &[(&str, u64)], target: Option<
 /// Atomically brings Kiri's rules in `iptables-nft`'s `filter` table of `family`
 /// (`DOCKER-USER`, `FORWARD`, and `INPUT`) in line via `NETLINK_NETFILTER`,
 /// without requiring an `iptables` or `ip6tables` binary in user space.
-pub fn sync_filter_rules(family: u8, target: Option<&str>, allow_dns_input: bool) -> io::Result<()> {
+pub fn sync_filter_rules(family: u8, target: Option<&str>, allow_dns_input: bool, mirror_port: Option<u16>) -> io::Result<()> {
     const MANAGED_CHAINS: [&str; 3] = ["DOCKER-USER", "FORWARD", "INPUT"];
     for attempt in 0..2 {
         let mut existing: Vec<(&'static str, u64)> = Vec::new();
@@ -1926,7 +2008,7 @@ pub fn sync_filter_rules(family: u8, target: Option<&str>, allow_dns_input: bool
                 }
             })?;
         }
-        let mut batch = build_filter_sync_batch(family, &existing, target, allow_dns_input);
+        let mut batch = build_filter_sync_batch(family, &existing, target, allow_dns_input, mirror_port);
         if batch.is_empty() {
             return Ok(());
         }
@@ -2925,11 +3007,11 @@ mod tests {
         foreign_rule.attr(7, &[0, 11, b'k', b'i', b'r', b'i', b'-', b'o', b't', b'h', b'e', b'r', 0]);
         assert_eq!(kiri_rule_handle(&foreign_rule.buf[16..]), None);
 
-        assert!(build_filter_sync_batch(libc::NFPROTO_IPV4 as u8, &[], None, false).is_empty());
+        assert!(build_filter_sync_batch(libc::NFPROTO_IPV4 as u8, &[], None, false, None).is_empty());
 
-        for family in [libc::NFPROTO_IPV4 as u8, libc::NFPROTO_IPV6 as u8] {
+        for (family, mirror_port, want_adds) in [(libc::NFPROTO_IPV4 as u8, Some(47_391u16), 6usize), (libc::NFPROTO_IPV6 as u8, None, 5usize)] {
             let existing = [("FORWARD", 11u64), ("INPUT", 22u64)];
-            let batch = build_filter_sync_batch(family, &existing, Some("DOCKER-USER"), true);
+            let batch = build_filter_sync_batch(family, &existing, Some("DOCKER-USER"), true, mirror_port);
             let msg_ty = |m: &Msg| u16::from_ne_bytes([m.buf[4], m.buf[5]]);
             let msg_flags = |m: &Msg| u16::from_ne_bytes([m.buf[6], m.buf[7]]);
             let delrule = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_DELRULE;
@@ -2946,7 +3028,7 @@ mod tests {
             assert_eq!(get(&attrs(&dels[1].buf[20..]), 3), &22u64.to_be_bytes());
 
             let adds: Vec<&Msg> = batch.iter().filter(|m| msg_ty(m) == newrule).collect();
-            assert_eq!(adds.len(), 5);
+            assert_eq!(adds.len(), want_adds);
             for r in &adds {
                 assert_eq!(r.buf[16], family);
                 assert_eq!(msg_flags(r) & 0x800, 0, "must omit NLM_F_APPEND so rules insert at the head of the chain");
@@ -2958,9 +3040,13 @@ mod tests {
             assert_eq!(get(&attrs(&adds[0].buf[20..]), 2), b"DOCKER-USER\0");
             assert_eq!(get(&attrs(&adds[1].buf[20..]), 2), b"DOCKER-USER\0");
             assert_eq!(get(&attrs(&adds[2].buf[20..]), 2), b"DOCKER-USER\0");
-            // DNS rules are emitted [tcp 53, udp 53] so head-insertion leaves [udp 53, tcp 53].
-            assert_eq!(get(&attrs(&adds[3].buf[20..]), 2), b"INPUT\0");
-            assert_eq!(get(&attrs(&adds[4].buf[20..]), 2), b"INPUT\0");
+            // INPUT rules are emitted [tcp mirror_port?, tcp 53, udp 53] so head-insertion leaves [udp 53, tcp 53, tcp mirror_port?].
+            for r in &adds[3..] {
+                assert_eq!(get(&attrs(&r.buf[20..]), 2), b"INPUT\0");
+            }
+            if let Some(port) = mirror_port {
+                assert!(adds[3].buf.windows(2).any(|w| w == port.to_be_bytes()), "IPv4 INPUT rule must encode mirror port {port}");
+            }
         }
     }
 
@@ -3118,5 +3204,139 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().starts_with("netlink recv:"), "got {err}");
+    }
+
+    #[test]
+    fn netlink_sndbuf_and_large_egress_batch_and_error_drain() {
+        // 1. Live netlink socket sets enlarged SO_SNDBUF (>= 8 MiB under root via SO_SNDBUFFORCE).
+        let nl = Netlink::open(libc::NETLINK_ROUTE).expect("open NETLINK_ROUTE");
+        let mut sndbuf: libc::c_int = 0;
+        let mut optlen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: reading integer socket options from our own netlink descriptor.
+        let rc = unsafe {
+            libc::getsockopt(nl.fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, (&mut sndbuf as *mut libc::c_int).cast(), &mut optlen)
+        };
+        assert_eq!(rc, 0);
+        assert!(sndbuf > 0, "expected positive SO_SNDBUF, got {sndbuf}");
+        if unsafe { libc::geteuid() } == 0 {
+            assert!(sndbuf >= DEFAULT_NETLINK_RCVBUF, "expected SO_SNDBUF >= {DEFAULT_NETLINK_RCVBUF}, got {sndbuf}");
+        }
+
+        // 2. `request_with` drains unread trailing ACKs when an earlier message returns non-zero
+        // NLMSG_ERROR or when `recv` errors, so persistent Netlink sockets stay synchronised.
+        let nlerr = |seq: u32, code: i32| -> Vec<u8> {
+            let mut m = Vec::with_capacity(20);
+            m.extend_from_slice(&20u32.to_ne_bytes());
+            m.extend_from_slice(&NLMSG_ERROR.to_ne_bytes());
+            m.extend_from_slice(&0u16.to_ne_bytes());
+            m.extend_from_slice(&seq.to_ne_bytes());
+            m.extend_from_slice(&0u32.to_ne_bytes());
+            m.extend_from_slice(&code.to_ne_bytes());
+            m
+        };
+
+        let mut pair = [0; 2];
+        // SAFETY: creating a local AF_UNIX datagram socketpair to verify error-path queue draining.
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0, pair.as_mut_ptr()) }, 0);
+        // SAFETY: both descriptors are freshly created and owned here.
+        let (rx_sock, tx_sock) = unsafe { (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])) };
+        for frame in [nlerr(1, -libc::ENOENT), nlerr(2, 0), nlerr(3, 0)] {
+            // SAFETY: sending owned slice on our datagram socketpair.
+            assert_eq!(unsafe { libc::send(tx_sock.as_raw_fd(), frame.as_ptr().cast(), frame.len(), 0) }, frame.len() as isize);
+        }
+        let mut seq = 1u32;
+        let mut buf = vec![0u8; 4096];
+        let m1 = Msg::new(RTM_NEWLINK, NLM_F_ACK);
+        let m2 = Msg::new(RTM_NEWLINK, NLM_F_ACK);
+        let m3 = Msg::new(RTM_NEWLINK, NLM_F_ACK);
+        let err = request_with(
+            &mut seq,
+            &mut buf,
+            &mut [m1, m2, m3],
+            |_| Ok(()),
+            |b| recv_dgram(rx_sock.as_raw_fd(), b),
+            |b| drain_nonblocking(rx_sock.as_raw_fd(), b),
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+        assert_eq!(seq, 4);
+        // Trailing seq 2 and seq 3 ACKs were drained, so the next request (seq 4) reads its own ACK.
+        let ack4 = nlerr(4, 0);
+        // SAFETY: sending owned slice on our datagram socketpair.
+        assert_eq!(unsafe { libc::send(tx_sock.as_raw_fd(), ack4.as_ptr().cast(), ack4.len(), 0) }, ack4.len() as isize);
+        let m4 = Msg::new(RTM_NEWLINK, NLM_F_ACK);
+        request_with(
+            &mut seq,
+            &mut buf,
+            &mut [m4],
+            |_| Ok(()),
+            |b| recv_dgram(rx_sock.as_raw_fd(), b),
+            |b| drain_nonblocking(rx_sock.as_raw_fd(), b),
+        )
+        .expect("next request on persistent socket must succeed cleanly after drain");
+
+        // 3. Root kernel verification (#1158): 600 IPv4 egress CIDRs (> 390 KiB batch, exceeding
+        // default wmem_default = 212,992 bytes) succeed atomically in an isolated netns.
+        if unsafe { libc::geteuid() } == 0 {
+            let child = unsafe { libc::fork() };
+            assert!(child >= 0);
+            if child == 0 {
+                unsafe {
+                    if libc::unshare(libc::CLONE_NEWNET) != 0 {
+                        libc::_exit(2);
+                    }
+                }
+                let routes: Vec<EgressRule> = (0..600u16)
+                    .map(|i| EgressRule {
+                        net: [10, (i >> 8) as u8, (i & 0xff) as u8, 0],
+                        prefix: 24,
+                        bypass: i % 10 == 0,
+                    })
+                    .collect();
+                let batch = build_nat_batch(
+                    1,
+                    [198, 19, 248, 254],
+                    1026,
+                    true,
+                    &[],
+                    [192, 168, 64, 1],
+                    &["kiri0".to_owned()],
+                    &[],
+                    None,
+                    1038,
+                    &routes,
+                    &[([127, 0, 0, 0], 8), ([172, 17, 0, 0], 16)],
+                    None,
+                    &[],
+                    true,
+                );
+                let total_bytes: usize = batch.iter().map(|m| m.buf.len()).sum();
+                assert!(total_bytes > 350_000, "600-CIDR batch must exceed 212 KiB wmem_default, got {total_bytes}");
+                if let Err(e) = install_nat_full(
+                    1,
+                    [198, 19, 248, 254],
+                    1026,
+                    true,
+                    &[],
+                    [192, 168, 64, 1],
+                    &["kiri0".to_owned()],
+                    &[],
+                    None,
+                    1038,
+                    &routes,
+                    &[([127, 0, 0, 0], 8), ([172, 17, 0, 0], 16)],
+                    None,
+                    &[],
+                    true,
+                ) {
+                    eprintln!("600-CIDR install_nat_full failed: {e}");
+                    unsafe { libc::_exit(3) };
+                }
+                unsafe { libc::_exit(0) };
+            }
+            let mut status = 0;
+            assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+            assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "600-CIDR child failed: {status:#x}");
+        }
     }
 }

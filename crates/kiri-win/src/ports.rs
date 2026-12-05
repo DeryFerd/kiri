@@ -859,7 +859,6 @@ mod runtime {
     static ACTIVE: AtomicBool = AtomicBool::new(false);
     static WAKE: std::sync::LazyLock<(Mutex<bool>, Condvar)> = std::sync::LazyLock::new(|| (Mutex::new(false), Condvar::new()));
     static SYNC_LOCK: Mutex<()> = Mutex::new(());
-    static LAST_SYNC: Mutex<Option<Instant>> = Mutex::new(None);
     static FORWARDERS: std::sync::LazyLock<Mutex<HashMap<ForwardSpec, ActiveForwarder>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
     static FAILED_BINDS: std::sync::LazyLock<Mutex<HashMap<ForwardSpec, FailedBind>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
     static LAST_WANT: std::sync::LazyLock<Mutex<HashSet<ForwardSpec>>> = std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
@@ -1011,7 +1010,6 @@ mod runtime {
             }
             return;
         }
-        *LAST_SYNC.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
         let payload = resp.json();
         let Some(wsl_ip) = payload["wsl_ip"].as_str().and_then(|s| s.parse::<Ipv4Addr>().ok()) else {
             clear_all_forwarders();
@@ -1093,18 +1091,13 @@ mod runtime {
     }
 
     /// Ensures the WSL daemon has received the Windows host's current interface
-    /// IPs before a container create/start request is processed.
+    /// IPs right before a container create/start request is processed, without
+    /// a staleness window that could miss a recent Wi-Fi or DHCP change.
     pub fn before_container_op() {
         if !ACTIVE.load(Ordering::Relaxed) {
             return;
         }
-        let stale = LAST_SYNC
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
-        if stale {
-            sync_inner(false);
-        }
+        sync_inner(false);
     }
 
     /// Synchronises Windows TCP and UDP port forwarders immediately after a
@@ -1146,6 +1139,11 @@ mod runtime {
         }) {
             ACTIVE.store(false, Ordering::SeqCst);
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_active_for_test(active: bool) -> bool {
+        ACTIVE.swap(active, Ordering::SeqCst)
     }
 }
 
@@ -1567,5 +1565,30 @@ mod tests {
         let want_none: HashSet<ForwardSpec> = HashSet::new();
         prune_failed_binds(&mut failed, &want_none);
         assert!(failed.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn before_container_op_syncs_immediately_without_two_second_skip() {
+        let prev_active = runtime::set_active_for_test(true);
+        if crate::serve::is_stopped() {
+            crate::serve::set_stopped(false);
+        }
+
+        let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 35\r\n\r\n{\"wsl_ip\":\"172.24.0.2\",\"ports\":[]}";
+        let wire1 = crate::client::mock_reply(reply);
+        let wire2 = crate::client::mock_reply(reply);
+
+        // Two back-to-back calls within milliseconds must both push `host_ips`
+        // so a Wi-Fi/DHCP change right after a background sync is never missed.
+        before_container_op();
+        before_container_op();
+
+        runtime::set_active_for_test(prev_active);
+
+        let req1 = String::from_utf8_lossy(&wire1.lock().unwrap()).into_owned();
+        let req2 = String::from_utf8_lossy(&wire2.lock().unwrap()).into_owned();
+        assert!(req1.starts_with("POST /kiri/win-ports ") && req1.contains("\"host_ips\""), "{req1}");
+        assert!(req2.starts_with("POST /kiri/win-ports ") && req2.contains("\"host_ips\""), "{req2}");
     }
 }

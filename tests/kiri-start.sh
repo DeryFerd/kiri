@@ -51,9 +51,24 @@ K
   S=/var/lib/kiri-daemon/.kiri/run/docker.sock
   daemons() { pgrep -f "/usr/local/bin/[k]iri daemon"; }
   fail=0
+  # Probe failures must not prevent ordinary containers starting.
+  cat >/usr/local/bin/modprobe <<"M"
+#!/bin/sh
+for arg; do mod=$arg; done
+echo "$mod" >>/tmp/modules
+exit 1
+M
+  chmod 755 /usr/local/bin/modprobe
+  expected=
+  if [ ! -c /dev/kvm ]; then
+    if grep -qw vmx /proc/cpuinfo; then expected=kvm_intel
+    elif grep -qw svm /proc/cpuinfo; then expected=kvm_amd
+    fi
+  fi
   echo up >/tmp/mode
   for n in 1 2 3 4; do { sh /usr/local/bin/kiri-start >/tmp/out$n 2>&1; echo $? >/tmp/code$n; } & done
   wait
+  [ "$(cat /tmp/modules 2>/dev/null)" = "$expected" ] || { echo "FAIL: unexpected KVM module probes"; fail=1; }
   [ "$(wc -l </tmp/launches)" -eq 1 ] || { echo "FAIL: $(wc -l </tmp/launches) daemons started"; fail=1; }
   [ "$(cat /tmp/code* | tr -d "\n")" = 0000 ] || { echo "FAIL: four at once: exit codes $(cat /tmp/code* | tr "\n" " ")"; cat /tmp/out*; fail=1; }
   pid=$(daemons | head -1)

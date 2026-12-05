@@ -90,9 +90,13 @@ pub fn effective() -> Effective {
         }
     }
     let list = |v: &str| v.split([',', ' ']).map(str::trim).filter(|x| !x.is_empty()).map(str::to_owned).collect::<Vec<_>>();
-    let url = |v: &str| (!v.trim().is_empty()).then(|| if v.contains("://") { v.trim().to_owned() } else { format!("http://{}", v.trim()) });
     let e = match mode {
-        "custom" => Effective { http: url(s["http"].as_str().unwrap_or("")), https: url(s["https"].as_str().unwrap_or("")), no_proxy: list(s["no_proxy"].as_str().unwrap_or("")), pac: false },
+        "custom" => Effective {
+            http: normalize_proxy_url(s["http"].as_str().unwrap_or("")),
+            https: normalize_proxy_url(s["https"].as_str().unwrap_or("")),
+            no_proxy: list(s["no_proxy"].as_str().unwrap_or("")),
+            pac: false,
+        },
         "none" => Effective::default(),
         _ => system(),
     };
@@ -131,13 +135,35 @@ fn has_env_proxy() -> bool {
         .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
 }
 
+pub(super) fn normalize_proxy_url(raw: &str) -> Option<String> {
+    let v = raw.trim();
+    if v.is_empty() {
+        return None;
+    }
+    if let Some((scheme, rest)) = v.split_once("://") {
+        if scheme.eq_ignore_ascii_case("socks") {
+            return Some(format!("socks5h://{rest}"));
+        }
+        return Some(format!("{}://{rest}", scheme.to_ascii_lowercase()));
+    }
+    Some(format!("http://{v}"))
+}
+
 fn env_effective() -> Effective {
-    let var = |k: &str| std::env::var(k).or_else(|_| std::env::var(k.to_ascii_lowercase())).ok().filter(|v| !v.trim().is_empty());
-    let all = var("ALL_PROXY");
-    let no_proxy = var("NO_PROXY").map(|v| v.split(',').map(str::trim).filter(|x| !x.is_empty()).map(str::to_owned).collect()).unwrap_or_default();
+    let var = |k: &str| {
+        std::env::var(k)
+            .or_else(|_| std::env::var(k.to_ascii_lowercase()))
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    let all = var("ALL_PROXY").and_then(|v| normalize_proxy_url(&v));
+    let no_proxy = var("NO_PROXY")
+        .map(|v| v.split(',').map(str::trim).filter(|x| !x.is_empty()).map(str::to_owned).collect())
+        .unwrap_or_default();
     Effective {
-        http: var("HTTP_PROXY").or_else(|| all.clone()),
-        https: var("HTTPS_PROXY").or(all),
+        http: var("HTTP_PROXY").and_then(|v| normalize_proxy_url(&v)).or_else(|| all.clone()),
+        https: var("HTTPS_PROXY").and_then(|v| normalize_proxy_url(&v)).or(all),
         no_proxy,
         pac: false,
     }
@@ -179,12 +205,16 @@ fn parse_scutil(text: &str) -> Effective {
             (key.trim() == k).then(|| v.trim().to_owned())
         })
     };
-    let proxy = |kind: &str| {
-        (field(&format!("{kind}Enable")).as_deref() == Some("1")).then(|| ())?;
-        let host = field(&format!("{kind}Proxy"))?;
-        let port = field(&format!("{kind}Port")).unwrap_or_else(|| "8080".into());
-        Some(format!("http://{host}:{port}"))
+    let host_for_uri = |h: &str| {
+        if h.contains(':') && !h.starts_with('[') { format!("[{h}]") } else { h.to_owned() }
     };
+    let proxy = |kind: &str, scheme: &str, default_port: &str| {
+        (field(&format!("{kind}Enable")).as_deref() == Some("1")).then_some(())?;
+        let host = field(&format!("{kind}Proxy")).filter(|h| !h.is_empty())?;
+        let port = field(&format!("{kind}Port")).filter(|p| !p.is_empty()).unwrap_or_else(|| default_port.into());
+        Some(format!("{scheme}://{}:{port}", host_for_uri(&host)))
+    };
+    let socks = proxy("SOCKS", "socks5h", "1080");
     // ExceptionsList : <array> { 0 : *.local ... }
     let mut no_proxy = Vec::new();
     let mut inside = false;
@@ -199,7 +229,12 @@ fn parse_scutil(text: &str) -> Effective {
             }
         }
     }
-    Effective { http: proxy("HTTP"), https: proxy("HTTPS"), no_proxy, pac: field("ProxyAutoConfigEnable").as_deref() == Some("1") }
+    Effective {
+        http: proxy("HTTP", "http", "8080").or_else(|| socks.clone()),
+        https: proxy("HTTPS", "http", "8080").or(socks),
+        no_proxy,
+        pac: field("ProxyAutoConfigEnable").as_deref() == Some("1"),
+    }
 }
 
 /// Windows loopback ports and the distro ports that lead to them, from
@@ -293,8 +328,14 @@ pub fn container_env() -> Vec<String> {
     if settings()["containers"] != true {
         return Vec::new();
     }
-    let e = effective();
-    let inside = |u: &str| u.replace("://127.0.0.1", "://host.docker.internal").replace("://localhost", "://host.docker.internal");
+    container_env_for(&effective())
+}
+
+pub(super) fn container_env_for(e: &Effective) -> Vec<String> {
+    let inside = |u: &str| match crate::hostrelay::loopback(u) {
+        Some((port, span)) => format!("{}host.docker.internal:{port}{}", &u[..span.start], &u[span.end..]),
+        None => u.replace("://127.0.0.1", "://host.docker.internal").replace("://localhost", "://host.docker.internal"),
+    };
     let mut env = Vec::new();
     for (k, v) in [("HTTP_PROXY", e.http.as_deref()), ("HTTPS_PROXY", e.https.as_deref().or(e.http.as_deref()))] {
         if let Some(v) = v {
@@ -391,5 +432,55 @@ mod tests {
         assert!(!e.pac);
         let none = super::parse_scutil("<dictionary> {\n  ExceptionsList : <array> {\n    0 : *.local\n  }\n  FTPPassive : 1\n}\n");
         assert_eq!((none.http, none.https), (None, None));
+    }
+
+    #[test]
+    fn scutil_and_custom_urls_support_socks5_and_container_loopback_rewrite() {
+        let socks_only = "<dictionary> {\n  ExceptionsList : <array> {\n    0 : *.local\n  }\n  SOCKSEnable : 1\n  SOCKSPort : 10808\n  SOCKSProxy : 127.0.0.1\n}\n";
+        let e = super::parse_scutil(socks_only);
+        assert_eq!(e.http.as_deref(), Some("socks5h://127.0.0.1:10808"));
+        assert_eq!(e.https.as_deref(), Some("socks5h://127.0.0.1:10808"));
+        assert_eq!(e.no_proxy, ["*.local"]);
+        assert!(!e.pac);
+
+        // Default SOCKS port (1080) and raw IPv6 address bracketing.
+        let socks_v6 = "<dictionary> {\n  SOCKSEnable : 1\n  SOCKSProxy : ::1\n}\n";
+        let e_v6 = super::parse_scutil(socks_v6);
+        assert_eq!(e_v6.http.as_deref(), Some("socks5h://[::1]:1080"));
+        assert_eq!(e_v6.https.as_deref(), Some("socks5h://[::1]:1080"));
+
+        // Explicit HTTP proxy keeps HTTP while unset HTTPS falls back to SOCKS5h.
+        let mixed = "<dictionary> {\n  HTTPEnable : 1\n  HTTPPort : 3128\n  HTTPProxy : 127.0.0.1\n  SOCKSEnable : 1\n  SOCKSPort : 1080\n  SOCKSProxy : 127.0.0.1\n}\n";
+        let e_mixed = super::parse_scutil(mixed);
+        assert_eq!(e_mixed.http.as_deref(), Some("http://127.0.0.1:3128"));
+        assert_eq!(e_mixed.https.as_deref(), Some("socks5h://127.0.0.1:1080"));
+
+        // Explicit HTTP and HTTPS proxies take precedence over SOCKS.
+        let both = "<dictionary> {\n  HTTPEnable : 1\n  HTTPPort : 3128\n  HTTPProxy : proxy.corp\n  HTTPSEnable : 1\n  HTTPSPort : 3129\n  HTTPSProxy : proxy.corp\n  SOCKSEnable : 1\n  SOCKSPort : 1080\n  SOCKSProxy : 127.0.0.1\n}\n";
+        let e_both = super::parse_scutil(both);
+        assert_eq!(e_both.http.as_deref(), Some("http://proxy.corp:3128"));
+        assert_eq!(e_both.https.as_deref(), Some("http://proxy.corp:3129"));
+
+        // PAC without static proxy sets pac = true and no http/https URLs.
+        let pac = "<dictionary> {\n  ProxyAutoConfigEnable : 1\n  ProxyAutoConfigURLString : http://wpad.corp/proxy.pac\n}\n";
+        let e_pac = super::parse_scutil(pac);
+        assert_eq!((e_pac.http, e_pac.https, e_pac.pac), (None, None, true));
+
+        // Normalization preserves socks5:// and socks5h://, maps socks:// -> socks5h://, and adds http:// when bare.
+        assert_eq!(super::normalize_proxy_url(" socks5://127.0.0.1:1080 "), Some("socks5://127.0.0.1:1080".into()));
+        assert_eq!(super::normalize_proxy_url("SOCKS5H://alice:pw@127.0.0.1:1080"), Some("socks5h://alice:pw@127.0.0.1:1080".into()));
+        assert_eq!(super::normalize_proxy_url("socks://127.0.0.1:1080"), Some("socks5h://127.0.0.1:1080".into()));
+        assert_eq!(super::normalize_proxy_url("127.0.0.1:7890"), Some("http://127.0.0.1:7890".into()));
+        assert_eq!(super::normalize_proxy_url("   "), None);
+
+        // Container env rewrites loopback SOCKS5 URLs (including user:pass@ and [::1]) to host.docker.internal.
+        let env = super::container_env_for(&super::Effective {
+            http: Some("socks5h://alice:pw@127.0.0.1:1080".into()),
+            https: Some("socks5h://[::1]:10808".into()),
+            no_proxy: vec!["*.local".into()],
+            pac: false,
+        });
+        assert!(env.contains(&"HTTP_PROXY=socks5h://alice:pw@host.docker.internal:1080".to_owned()), "{env:?}");
+        assert!(env.contains(&"HTTPS_PROXY=socks5h://host.docker.internal:10808".to_owned()), "{env:?}");
     }
 }

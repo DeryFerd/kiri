@@ -22,9 +22,10 @@
 //!   docker contexts (docker-py, Go's `client.FromEnv`, docker-java,
 //!   Testcontainers, IDE plugins), when no other engine has it: asked for
 //!   with `*.kiri.local`'s password (`--docker-socket` does only this), and
-//!   put back at boot by a LaunchDaemon. Until then, or if the password is
-//!   declined, `~/.testcontainers.properties` points Testcontainers at Kiri,
-//!   unless the user has a file of their own there
+//!   put back at boot by a root-owned helper in `/Library/PrivilegedHelperTools`
+//!   and LaunchDaemon attributed to `dev.kiri.app` in Login Items. Until then,
+//!   or if the password is declined, `~/.testcontainers.properties` points
+//!   Testcontainers at Kiri, unless the user has a file of their own there
 //!
 //! `kiri setup --uninstall` takes back exactly those, and the `kiri` kubectl
 //! context that `kiri k8s` adds.
@@ -295,18 +296,26 @@ pub fn domains() -> io::Result<()> {
         println!("containers answer at http://<name>.kiri.local");
         return Ok(());
     }
-    // /var/run/docker.sock with the same password, when it is free. Its
-    // failing must not undo the names: how it went is read back after.
-    let link = docker_socket_script()?;
+    // /var/run/docker.sock with the same password, when it is free (or when an
+    // earlier LaunchDaemon plist needs migrating). Its failing must not undo
+    // the names: how it went is read back after.
+    let socket = crate::daemon::socket_path().ok();
+    let claiming_sock = socket
+        .as_deref()
+        .is_some_and(|ours| !dev() && docker_sock_at_ours(ours) == Endpoint::Free);
+    let link = docker_socket_script().ok().flatten();
     let command = resolver_install_command(dns::PORT, dns::RESOLVER, link.as_deref());
-    let why = if link.is_some() {
+    let why = if claiming_sock && link.is_some() {
         "Kiri wants to give your containers names like myapp.kiri.local, and to answer at /var/run/docker.sock for tools that look for Docker there."
     } else {
         "Kiri wants to give your containers names like myapp.kiri.local."
     };
     let result = as_admin(&command, why);
-    if link.is_some() {
-        let _ = docker_socket_fallback(&crate::daemon::socket_path()?);
+    if claiming_sock
+        && link.is_some()
+        && let Some(ours) = socket.as_deref()
+    {
+        let _ = docker_socket_fallback(ours);
     }
     result?;
     println!("containers answer at http://<name>.kiri.local");
@@ -317,7 +326,7 @@ fn resolver_install_command(port: u16, resolver: &str, link_cmd: Option<&str>) -
     let r_new = sh_quote(&format!("{resolver}.new"));
     let r_dst = sh_quote(resolver);
     let base = format!(
-        "mkdir -p /etc/resolver && printf '%s\\n' '# Kiri: container names (kiri setup --uninstall removes this)' 'nameserver 127.0.0.1' 'port {port}' > {r_new} && chown root:wheel {r_new} && chmod 644 {r_new} && mv -f {r_new} {r_dst}"
+        "/bin/mkdir -p /etc/resolver && printf '%s\\n' '# Kiri: container names (kiri setup --uninstall removes this)' 'nameserver 127.0.0.1' 'port {port}' > {r_new} && /usr/sbin/chown root:wheel {r_new} && /bin/chmod 644 {r_new} && /bin/mv -f {r_new} {r_dst}"
     );
     match link_cmd {
         Some(l) => format!("{base} && ({l} || true)"),
@@ -334,6 +343,11 @@ const DOCKER_SOCK: &str = "/var/run/docker.sock";
 /// replace each other's.
 const SOCKET_LABEL: &str = "dev.kiri.docker-socket";
 const SOCKET_DAEMON: &str = "/Library/LaunchDaemons/dev.kiri.docker-socket.plist";
+/// Root-owned copy of Kiri's standalone signed `kiri-docker-socket` helper, so
+/// launchd never runs `/bin/sh` ("Unknown Developer") or user-writable code as
+/// root (#1168).
+const SOCKET_HELPER: &str = "/Library/PrivilegedHelperTools/dev.kiri.docker-socket";
+const SOCKET_HELPER_BIN_NAME: &str = "kiri-docker-socket";
 
 /// Who has `/var/run/docker.sock`.
 pub fn docker_sock() -> Endpoint {
@@ -370,52 +384,358 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// The commands for when /var/run/docker.sock is free; None when it is
-/// Kiri's already or another engine's, or for Kiri Dev.
-fn docker_socket_script() -> io::Result<Option<String>> {
-    let ours = crate::daemon::socket_path()?;
-    if dev() || docker_sock_at_ours(&ours) != Endpoint::Free {
-        return Ok(None);
+fn validate_plist_path_arg<'a>(path: &'a Path, what: &str) -> io::Result<&'a str> {
+    let Some(s) = path.to_str() else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{what} is not valid UTF-8")));
+    };
+    if s.is_empty() || !path.is_absolute() || s.contains(['\0', '\n', '\r', '\'', '"']) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{what} contains unsupported characters or is not absolute")));
     }
-    docker_socket_command_for(&ours).map(Some)
+    Ok(s)
 }
 
-fn docker_socket_command_for(ours: &Path) -> io::Result<String> {
-    let Some(ours_s) = ours.to_str() else {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "socket path is not valid UTF-8"));
-    };
-    if ours_s.is_empty() || ours_s.contains(['\0', '\n', '\r', '\'', '"']) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "socket path contains unsupported characters"));
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn docker_socket_plist_xml_for(ours: &Path, helper_path: &Path, app_id: &str) -> io::Result<String> {
+    let ours_s = validate_plist_path_arg(ours, "socket path")?;
+    let helper_s = validate_plist_path_arg(helper_path, "helper path")?;
+    if app_id.is_empty() || !app_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid bundle identifier"));
     }
-    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-    let boot = format!("[ -e {DOCKER_SOCK} ] || [ -L {DOCKER_SOCK} ] || ln -s \"$1\" {DOCKER_SOCK}");
-    let lines = [
-        r#"<?xml version="1.0" encoding="UTF-8"?>"#.to_owned(),
-        r#"<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">"#.to_owned(),
-        r#"<plist version="1.0">"#.to_owned(),
-        r#"<dict>"#.to_owned(),
-        format!("  <key>Label</key><string>{SOCKET_LABEL}</string>"),
-        format!(
-            "  <key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>{}</string><string>kiri-docker-socket</string><string>{}</string></array>",
-            esc(&boot),
-            esc(ours_s)
-        ),
-        r#"  <key>RunAtLoad</key><true/>"#.to_owned(),
-        r#"</dict>"#.to_owned(),
-        r#"</plist>"#.to_owned(),
-    ];
-    let quoted_lines = lines.iter().map(|l| sh_quote(l)).collect::<Vec<_>>().join(" ");
-    let plist_new = sh_quote(&format!("{SOCKET_DAEMON}.new"));
-    let plist_dst = sh_quote(SOCKET_DAEMON);
-    // `[ ! -e ]` again as root: another engine may have started since. A
-    // link left dangling by a removed engine is replaced.
     Ok(format!(
-        "mkdir -p /Library/LaunchDaemons && printf '%s\\n' {quoted_lines} > {plist_new} && chown root:wheel {plist_new} && chmod 644 {plist_new} && mv -f {plist_new} {plist_dst} && [ ! -e {DOCKER_SOCK} ] && rm -f {DOCKER_SOCK} && ln -s {} {DOCKER_SOCK}",
-        sh_quote(ours_s)
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{SOCKET_LABEL}</string>
+  <key>AssociatedBundleIdentifiers</key><array><string>{app_id}</string></array>
+  <key>Program</key><string>{helper}</string>
+  <key>ProgramArguments</key><array><string>{helper}</string><string>{ours}</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><false/>
+</dict>
+</plist>
+"#,
+        helper = xml_escape(helper_s),
+        ours = xml_escape(ours_s),
     ))
 }
 
-/// `kiri setup --docker-socket`: /var/run/docker.sock to Kiri, if free
+#[cfg(test)]
+fn docker_socket_plist_xml(ours: &Path) -> io::Result<String> {
+    docker_socket_plist_xml_for(ours, Path::new(SOCKET_HELPER), APP_ID.get())
+}
+
+fn find_docker_socket_helper_in(bundle_contents: Option<&Path>, exe: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = bundle_contents
+        .map(|c| c.join("Resources/bin").join(SOCKET_HELPER_BIN_NAME))
+        .filter(|p| p.is_file())
+    {
+        return Some(p);
+    }
+    exe.and_then(|e| e.parent().map(|d| d.join(SOCKET_HELPER_BIN_NAME)))
+        .filter(|p| p.is_file())
+}
+
+fn find_docker_socket_helper() -> io::Result<PathBuf> {
+    let found = find_docker_socket_helper_in(bundle_contents().as_deref(), resolved_exe().as_deref())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{SOCKET_HELPER_BIN_NAME} helper binary not found")))?;
+    Ok(found.canonicalize().unwrap_or(found))
+}
+
+fn sha256_file_hex(path: &Path) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path)?;
+    Ok(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn parse_codesign_team_id(stderr: &str) -> Option<String> {
+    let team = stderr
+        .lines()
+        .find_map(|l| l.strip_prefix("TeamIdentifier="))?
+        .trim();
+    if team.is_empty() || team == "not set" {
+        return None;
+    }
+    (team.len() == 10 && team.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+        .then(|| team.to_owned())
+}
+
+fn exe_team_identifier(exe: &Path) -> Option<String> {
+    let out = Command::new("/usr/bin/codesign")
+        .args(["-dv"])
+        .arg(exe)
+        .stdout(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    parse_codesign_team_id(&String::from_utf8_lossy(&out.stderr))
+}
+
+fn helper_codesign_requirement(team_id: Option<&str>) -> io::Result<Option<String>> {
+    let Some(team) = team_id else {
+        return Ok(None);
+    };
+    if team.len() != 10 || !team.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid Apple TeamIdentifier"));
+    }
+    Ok(Some(format!(
+        "anchor apple generic and identifier \"{SOCKET_LABEL}\" and certificate leaf[subject.OU] = \"{team}\""
+    )))
+}
+
+fn verify_helper_signature(path: &Path, team_id: Option<&str>) -> io::Result<()> {
+    let req = helper_codesign_requirement(team_id)?;
+    let mut cmd = Command::new("/usr/bin/codesign");
+    cmd.args(["--verify", "--strict"]);
+    if let Some(r) = &req {
+        cmd.arg(format!("-R={r}"));
+    }
+    let out = cmd.arg(path).output()?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&out.stderr);
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("helper signature verification failed for {}: {}", path.display(), detail.trim()),
+    ))
+}
+
+fn is_executable_regular_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.file_type().is_file() && (m.permissions().mode() & 0o111 != 0))
+}
+
+fn docker_socket_needs_migration_in(
+    plist_path: &Path,
+    helper_path: &Path,
+    ours: &Path,
+    app_id: &str,
+    expected_team_id: Option<&str>,
+) -> bool {
+    match std::fs::symlink_metadata(plist_path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+        Ok(meta) if !meta.file_type().is_file() => return true,
+        Ok(_) => {}
+    }
+    let Ok(plist_xml) = std::fs::read_to_string(plist_path) else {
+        return true;
+    };
+    let Ok(expected_xml) = docker_socket_plist_xml_for(ours, helper_path, app_id) else {
+        return true;
+    };
+    if plist_xml.trim() != expected_xml.trim() {
+        return true;
+    }
+    if !is_executable_regular_file(helper_path) {
+        return true;
+    }
+    if expected_team_id.is_some() && verify_helper_signature(helper_path, expected_team_id).is_err() {
+        return true;
+    }
+    false
+}
+
+/// The commands for when `/var/run/docker.sock` is free, or when an existing
+/// `/Library/LaunchDaemons/dev.kiri.docker-socket.plist` needs migrating to
+/// the signed helper (#1168); `None` when nothing needs doing or for Kiri Dev.
+fn docker_socket_script() -> io::Result<Option<String>> {
+    if dev() {
+        return Ok(None);
+    }
+    let ours = crate::daemon::socket_path()?;
+    let endpoint = docker_sock_at_ours(&ours);
+    let team_id = resolved_exe().and_then(|e| exe_team_identifier(&e));
+    let (needed, link_now) = match &endpoint {
+        Endpoint::Free => (true, true),
+        Endpoint::Kiri => (
+            docker_socket_needs_migration_in(
+                Path::new(SOCKET_DAEMON),
+                Path::new(SOCKET_HELPER),
+                &ours,
+                APP_ID.get(),
+                team_id.as_deref(),
+            ),
+            true,
+        ),
+        Endpoint::Taken(_) => (
+            docker_socket_needs_migration_in(
+                Path::new(SOCKET_DAEMON),
+                Path::new(SOCKET_HELPER),
+                &ours,
+                APP_ID.get(),
+                team_id.as_deref(),
+            ),
+            false,
+        ),
+    };
+    if !needed {
+        return Ok(None);
+    }
+    let helper_src = find_docker_socket_helper()?;
+    verify_helper_signature(&helper_src, team_id.as_deref())?;
+    let sum = sha256_file_hex(&helper_src)?;
+    docker_socket_command_for(&ours, &helper_src, &sum, team_id.as_deref(), link_now).map(Some)
+}
+
+/// Piggyback migration command for other administrator prompts (such as
+/// installing the USB helper): runs only when an existing
+/// `/Library/LaunchDaemons/dev.kiri.docker-socket.plist` needs migrating, and
+/// never claims `/var/run/docker.sock` if Kiri does not already have it.
+pub(crate) fn docker_socket_migration_script() -> Option<String> {
+    if dev() {
+        return None;
+    }
+    let ours = crate::daemon::socket_path().ok()?;
+    let team_id = resolved_exe().and_then(|e| exe_team_identifier(&e));
+    if !docker_socket_needs_migration_in(
+        Path::new(SOCKET_DAEMON),
+        Path::new(SOCKET_HELPER),
+        &ours,
+        APP_ID.get(),
+        team_id.as_deref(),
+    ) {
+        return None;
+    }
+    let link_now = docker_sock_at_ours(&ours) == Endpoint::Kiri;
+    let helper_src = find_docker_socket_helper().ok()?;
+    verify_helper_signature(&helper_src, team_id.as_deref()).ok()?;
+    let sum = sha256_file_hex(&helper_src).ok()?;
+    docker_socket_command_for(&ours, &helper_src, &sum, team_id.as_deref(), link_now).ok()
+}
+
+fn docker_socket_command_for(
+    ours: &Path,
+    helper_src: &Path,
+    helper_sha256: &str,
+    team_id: Option<&str>,
+    link_now: bool,
+) -> io::Result<String> {
+    docker_socket_command_in(
+        ours,
+        helper_src,
+        helper_sha256,
+        team_id,
+        link_now,
+        Path::new(SOCKET_HELPER),
+        Path::new(SOCKET_DAEMON),
+        Path::new(DOCKER_SOCK),
+        APP_ID.get(),
+        true,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn docker_socket_command_in(
+    ours: &Path,
+    helper_src: &Path,
+    helper_sha256: &str,
+    team_id: Option<&str>,
+    link_now: bool,
+    helper_dst: &Path,
+    plist_dst: &Path,
+    sock_dst: &Path,
+    app_id: &str,
+    install_as_root: bool,
+    boot_launchd: bool,
+) -> io::Result<String> {
+    let ours_s = validate_plist_path_arg(ours, "socket path")?;
+    let Some(src_s) = helper_src.to_str() else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "helper source path is not valid UTF-8"));
+    };
+    if src_s.is_empty() || !helper_src.is_absolute() || src_s.contains(['\0', '\n', '\r']) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "helper source path contains invalid characters"));
+    }
+    if helper_sha256.len() != 64 || !helper_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid helper SHA-256 digest"));
+    }
+    let sock_dst_s = validate_plist_path_arg(sock_dst, "docker socket destination")?;
+    let plist_xml = docker_socket_plist_xml_for(ours, helper_dst, app_id)?;
+    let req = helper_codesign_requirement(team_id)?;
+
+    let helper_dir = helper_dst
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "helper destination has no parent"))?;
+    let plist_dir = plist_dst
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "plist destination has no parent"))?;
+
+    let quoted_lines = plist_xml
+        .lines()
+        .map(sh_quote)
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let q_helper_dir = sh_quote(&helper_dir.to_string_lossy());
+    let q_plist_dir = sh_quote(&plist_dir.to_string_lossy());
+    let q_src = sh_quote(src_s);
+    let q_helper_new = sh_quote(&format!("{}.new", helper_dst.display()));
+    let q_helper_dst = sh_quote(&helper_dst.to_string_lossy());
+    let q_plist_new = sh_quote(&format!("{}.new", plist_dst.display()));
+    let q_plist_dst = sh_quote(&plist_dst.to_string_lossy());
+    let q_sock_dst = sh_quote(sock_dst_s);
+    let sum_lower = helper_sha256.to_ascii_lowercase();
+
+    let install_cmd = if install_as_root {
+        format!("/usr/bin/install -o root -g wheel -m 755 {q_src} {q_helper_new}")
+    } else {
+        format!("/usr/bin/install -m 755 {q_src} {q_helper_new}")
+    };
+    let codesign_cmd = match &req {
+        Some(r) => format!("/usr/bin/codesign --verify --strict {} {q_helper_new}", sh_quote(&format!("-R={r}"))),
+        None => format!("/usr/bin/codesign --verify --strict {q_helper_new}"),
+    };
+    let chown_plist = if install_as_root {
+        format!("/usr/sbin/chown root:wheel {q_plist_new} && ")
+    } else {
+        String::new()
+    };
+
+    // Explicit `&&` chaining throughout (never relying on `set -e`, which POSIX
+    // sh suppresses inside `( ... ) || true` subshells when piggybacked onto
+    // `domains()` or `usb::helper::install()`), staging `.new` files directly in
+    // the root-owned target directories rather than `/tmp` or `$TMPDIR`.
+    let mut cmd = format!(
+        "/bin/mkdir -p {q_helper_dir} {q_plist_dir} && \
+         {install_cmd} && \
+         if [ \"$(/usr/bin/shasum -a 256 {q_helper_new} | /usr/bin/awk '{{print $1}}')\" != '{sum_lower}' ] || ! {codesign_cmd} >/dev/null 2>&1; then \
+           /bin/rm -f {q_helper_new}; \
+           echo 'Docker socket helper verification failed' >&2; \
+           false; \
+         fi && \
+         /bin/mv -f {q_helper_new} {q_helper_dst} && \
+         printf '%s\\n' {quoted_lines} > {q_plist_new} && \
+         {chown_plist}/bin/chmod 644 {q_plist_new} && \
+         /bin/mv -f {q_plist_new} {q_plist_dst}"
+    );
+    if boot_launchd {
+        cmd.push_str(&format!(
+            " && (/bin/launchctl bootout system/{SOCKET_LABEL} 2>/dev/null || true) && (/bin/launchctl bootstrap system {q_plist_dst} 2>/dev/null || true)"
+        ));
+    }
+    if link_now {
+        // `[ ! -e ]` again as root: another engine may have started since, or
+        // `/var/run/docker.sock` may already be Kiri's live socket during
+        // migration (so `[ -e ]` being true must still exit 0). A link left
+        // dangling by a removed engine is replaced.
+        cmd.push_str(&format!(
+            " && if [ ! -e {q_sock_dst} ]; then /bin/rm -f {q_sock_dst} && /bin/ln -s {} {q_sock_dst}; fi",
+            sh_quote(ours_s)
+        ));
+    }
+    Ok(cmd)
+}
+
+/// `kiri setup --docker-socket`: /var/run/docker.sock to Kiri, if free, or
+/// migrates an earlier LaunchDaemon plist to Kiri's signed helper
 /// (macOS asks for the password).
 pub fn docker_socket() -> io::Result<()> {
     let Some(command) = docker_socket_script()? else { return Ok(()) };
@@ -493,22 +813,58 @@ pub fn docker_socket_note() -> Option<String> {
     }
 }
 
-/// Takes /var/run/docker.sock back, if it is still Kiri's, and the
-/// LaunchDaemon that put it there.
+/// Takes /var/run/docker.sock back, if it is still Kiri's, and removes both
+/// the LaunchDaemon plist and the root-owned helper in
+/// `/Library/PrivilegedHelperTools`.
 fn remove_docker_socket() -> io::Result<()> {
     let ours = crate::daemon::socket_path()?;
     let _ = testcontainers(&ours, false);
     let linked = docker_sock_at_ours(&ours) == Endpoint::Kiri;
-    if !linked && !Path::new(SOCKET_DAEMON).exists() {
+    if !linked && !Path::new(SOCKET_DAEMON).exists() && !Path::new(SOCKET_HELPER).exists() {
         return Ok(());
     }
-    let mut command = format!("launchctl bootout system/{SOCKET_LABEL} 2>/dev/null; rm -f {SOCKET_DAEMON}");
-    if linked {
-        command.push_str(&format!("; [ \"$(readlink {DOCKER_SOCK})\" = {} ] && rm -f {DOCKER_SOCK}; true", sh_quote(&ours.to_string_lossy())));
-    }
+    let command = remove_docker_socket_command(&ours, linked);
     as_admin(&command, "Kiri wants to remove its /var/run/docker.sock.")?;
     println!("removed {DOCKER_SOCK}");
     Ok(())
+}
+
+fn remove_docker_socket_command(ours: &Path, linked: bool) -> String {
+    remove_docker_socket_command_in(
+        ours,
+        linked,
+        Path::new(SOCKET_DAEMON),
+        Path::new(SOCKET_HELPER),
+        Path::new(DOCKER_SOCK),
+        true,
+    )
+}
+
+fn remove_docker_socket_command_in(
+    ours: &Path,
+    linked: bool,
+    plist_dst: &Path,
+    helper_dst: &Path,
+    sock_dst: &Path,
+    boot_launchd: bool,
+) -> String {
+    let mut command = String::new();
+    if boot_launchd {
+        command.push_str(&format!("/bin/launchctl bootout system/{SOCKET_LABEL} 2>/dev/null || true; "));
+    }
+    command.push_str(&format!(
+        "/bin/rm -f {} {}",
+        sh_quote(&plist_dst.to_string_lossy()),
+        sh_quote(&helper_dst.to_string_lossy()),
+    ));
+    if linked {
+        let q_sock = sh_quote(&sock_dst.to_string_lossy());
+        command.push_str(&format!(
+            "; [ \"$(/usr/bin/readlink {q_sock})\" = {} ] && /bin/rm -f {q_sock}; true",
+            sh_quote(&ours.to_string_lossy()),
+        ));
+    }
+    command
 }
 
 /// Takes `*.kiri.local` back; containers stay on `*.kiri.localhost`.
@@ -517,7 +873,7 @@ pub fn remove_domains() -> io::Result<()> {
     if !Path::new(resolver).exists() {
         return Ok(());
     }
-    as_admin(&format!("rm -f {resolver}"), "Kiri wants to remove its *.kiri.local names.")?;
+    as_admin(&format!("/bin/rm -f {}", sh_quote(resolver)), "Kiri wants to remove its *.kiri.local names.")?;
     println!("removed *.kiri.local");
     Ok(())
 }
@@ -714,7 +1070,8 @@ fn bundled_cli(contents: &Path) -> io::Result<()> {
     default_context()?;
     let plugins = bin.join("cli-plugins");
     let extra_kiri = extra_kiri_plugin_dirs();
-    let system_dirs: Vec<&Path> = SYSTEM_PLUGIN_DIRS.iter().map(Path::new).collect();
+    let sys_bufs = system_plugin_dirs(std::env::var_os("HOMEBREW_PREFIX").as_deref());
+    let system_dirs: Vec<&Path> = sys_bufs.iter().map(PathBuf::as_path).collect();
     setup_cli_plugins_in(&docker_dir()?, &plugins, &extra_kiri, &system_dirs, &mut io::stdout())?;
     if brew_linked || home().is_ok_and(|h| no_profiles_file(&h).exists()) {
         println!("docker and kiri commands: {}", ours.display());
@@ -729,14 +1086,33 @@ fn bundled_cli(contents: &Path) -> io::Result<()> {
 const CLI_PLUGINS: [&str; 2] = ["docker-compose", "docker-buildx"];
 
 /// The standard system directories the Docker CLI searches for plugins on
-/// Unix (`cli-plugins/manager/manager_unix.go` in docker/cli), after
-/// `cliPluginsExtraDirs` and `~/.docker/cli-plugins`.
-const SYSTEM_PLUGIN_DIRS: [&str; 4] = [
+/// Unix (`cli-plugins/manager/manager_unix.go` in docker/cli, Apple Silicon
+/// Homebrew `/opt/homebrew/lib/docker/cli-plugins`, and NixOS profiles), after
+/// `cliPluginsExtraDirs` and `~/.docker/cli-plugins` (#1054, #1150).
+const SYSTEM_PLUGIN_DIRS: [&str; 8] = [
+    "/opt/homebrew/lib/docker/cli-plugins",
+    "/run/current-system/sw/libexec/docker/cli-plugins",
+    "/run/current-system/sw/lib/docker/cli-plugins",
+    "/nix/var/nix/profiles/default/libexec/docker/cli-plugins",
     "/usr/local/lib/docker/cli-plugins",
     "/usr/local/libexec/docker/cli-plugins",
     "/usr/lib/docker/cli-plugins",
     "/usr/libexec/docker/cli-plugins",
 ];
+
+fn system_plugin_dirs(homebrew_prefix: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(SYSTEM_PLUGIN_DIRS.len() + 1);
+    if let Some(prefix) = homebrew_prefix.filter(|p| !p.is_empty()) {
+        out.push(PathBuf::from(prefix).join("lib/docker/cli-plugins"));
+    }
+    for dir in SYSTEM_PLUGIN_DIRS {
+        let p = PathBuf::from(dir);
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
 
 fn extra_kiri_plugin_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -1420,14 +1796,71 @@ pub(crate) fn set_plist_run_at_load(xml: &str, on: bool) -> Option<String> {
     Some(out)
 }
 
+/// Flips `<key>RunAtLoad</key>` in a LaunchAgent plist between `<true/>` and
+/// `<false/>`, or inserts `<key>RunAtLoad</key>` before the outer `</dict>`
+/// when a `homebrew.mxcl.kiri.plist` omits that key (#1134).
+pub(crate) fn set_or_insert_plist_run_at_load(xml: &str, on: bool) -> Option<String> {
+    if let Some(updated) = set_plist_run_at_load(xml, on) {
+        return Some(updated);
+    }
+    if xml.contains("<key>RunAtLoad</key>") {
+        return None;
+    }
+    let close_at = xml.rfind("</dict>")?;
+    let tag = if on { "<true/>" } else { "<false/>" };
+    let mut out = String::with_capacity(xml.len() + 36);
+    if let Some(nl) = xml[..close_at].rfind('\n')
+        && xml[nl + 1..close_at].chars().all(|c| c == ' ' || c == '\t')
+    {
+        out.push_str(&xml[..nl + 1]);
+        out.push_str("  <key>RunAtLoad</key>");
+        out.push_str(tag);
+        out.push('\n');
+        out.push_str(&xml[nl + 1..]);
+    } else {
+        out.push_str(&xml[..close_at]);
+        out.push_str("<key>RunAtLoad</key>");
+        out.push_str(tag);
+        out.push_str(&xml[close_at..]);
+    }
+    Some(out)
+}
+
+/// Updates `RunAtLoad` for an active `brew services` (`homebrew.mxcl.kiri`)
+/// installation without ever falling back to writing a duplicate
+/// `dev.kiri.daemon.plist`, and cleans up any stale `dev.kiri.daemon.plist` (#1134).
+pub(crate) fn set_homebrew_start_at_login_at(
+    brew_plist: &Path,
+    dup_agent_plist: &Path,
+    bootout_dup: impl FnOnce(),
+    on: bool,
+) -> io::Result<()> {
+    if dup_agent_plist.exists() {
+        bootout_dup();
+        let _ = std::fs::remove_file(dup_agent_plist);
+    }
+    match std::fs::read_to_string(brew_plist) {
+        Ok(xml) => {
+            if let Some(updated) = set_or_insert_plist_run_at_load(&xml, on) {
+                std::fs::write(brew_plist, updated)?;
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Whether the LaunchAgent is set to start Kiri at sign-in (`RunAtLoad`).
 pub fn start_at_login() -> bool {
-    let plist = if is_homebrew_service_active() {
-        homebrew_agent_plist()
-    } else {
-        agent_plist()
-    };
-    plist
+    if is_homebrew_service_active() {
+        return homebrew_agent_plist()
+            .ok()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|xml| plist_run_at_load(&xml).unwrap_or(true))
+            .unwrap_or(false);
+    }
+    agent_plist()
         .ok()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|xml| plist_run_at_load(&xml))
@@ -1453,12 +1886,21 @@ pub(crate) fn set_start_at_login_at(path: &Path, exe: &Path, log: &Path, on: boo
 /// Settings → Appearance → Start Kiri at sign-in: updates `RunAtLoad` in the
 /// LaunchAgent plist while keeping the plist valid for on-demand launchd.
 pub fn set_start_at_login(on: bool) -> io::Result<()> {
-    if is_homebrew_service_active()
-        && let Ok(brew_plist) = homebrew_agent_plist()
-        && let Ok(xml) = std::fs::read_to_string(&brew_plist)
-        && let Some(updated) = set_plist_run_at_load(&xml, on)
-    {
-        return std::fs::write(&brew_plist, updated);
+    if is_homebrew_service_active() {
+        let brew_plist = homebrew_agent_plist()?;
+        let dup = agent_plist()?;
+        return set_homebrew_start_at_login_at(
+            &brew_plist,
+            &dup,
+            || {
+                let _ = Command::new("/bin/launchctl")
+                    .args(["bootout", &format!("gui/{}/{AGENT}", uid())])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            },
+            on,
+        );
     }
     let path = agent_plist()?;
     let exe = persisted_exe()?;
@@ -2137,19 +2579,36 @@ mod tests {
         assert!(super::apple_script_source("echo\nboom", "why").is_err());
         assert!(super::apple_script_source("echo\0boom", "why").is_err());
 
-        let sock_cmd = super::docker_socket_command_for(std::path::Path::new("/Users/ada/.kiri/run/docker.sock")).unwrap();
+        let dummy_sum = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let helper_src = std::path::Path::new("/Applications/Kiri.app/Contents/Resources/bin/kiri-docker-socket");
+        let sock_cmd = super::docker_socket_command_for(
+            std::path::Path::new("/Users/ada/.kiri/run/docker.sock"),
+            helper_src,
+            dummy_sum,
+            Some("Z44N5GDT9Q"),
+            true,
+        )
+        .unwrap();
         assert!(!sock_cmd.contains("TMPDIR") && !sock_cmd.contains("/tmp/") && !sock_cmd.contains("/var/folders/"), "{sock_cmd}");
-        assert!(sock_cmd.contains("/Library/LaunchDaemons/dev.kiri.docker-socket.plist.new"), "{sock_cmd}");
-        assert!(sock_cmd.contains("chown root:wheel") && sock_cmd.contains("chmod 644") && sock_cmd.contains("mv -f"), "{sock_cmd}");
+        assert!(!sock_cmd.contains("<string>/bin/sh</string>") && !sock_cmd.contains("'/bin/sh'") && !sock_cmd.contains(" /bin/sh "), "{sock_cmd}");
+        assert!(sock_cmd.contains("'/Library/PrivilegedHelperTools/dev.kiri.docker-socket.new'"), "{sock_cmd}");
+        assert!(sock_cmd.contains("'/Library/LaunchDaemons/dev.kiri.docker-socket.plist.new'"), "{sock_cmd}");
+        assert!(sock_cmd.contains("/usr/bin/install -o root -g wheel -m 755"), "{sock_cmd}");
+        assert!(sock_cmd.contains("/usr/sbin/chown root:wheel") && sock_cmd.contains("/bin/chmod 644") && sock_cmd.contains("/bin/mv -f"), "{sock_cmd}");
         assert!(super::apple_script_source(&sock_cmd, "prompt").is_ok());
 
-        for bad in ["/Users/ada/bad\nsock", "/Users/ada/bad'sock", "/Users/ada/bad\"sock", ""] {
-            assert!(super::docker_socket_command_for(std::path::Path::new(bad)).is_err(), "{bad:?}");
+        for bad in ["/Users/ada/bad\nsock", "/Users/ada/bad'sock", "/Users/ada/bad\"sock", "relative/docker.sock", ""] {
+            assert!(
+                super::docker_socket_command_for(std::path::Path::new(bad), helper_src, dummy_sum, None, true).is_err(),
+                "{bad:?}"
+            );
         }
+        assert!(super::docker_socket_command_for(std::path::Path::new("/Users/ada/.kiri/run/docker.sock"), helper_src, "not-a-sha256", None, true).is_err());
+        assert!(super::docker_socket_command_for(std::path::Path::new("/Users/ada/.kiri/run/docker.sock"), helper_src, dummy_sum, Some("BADTEAM"), true).is_err());
 
         let res_cmd = super::resolver_install_command(19353, "/etc/resolver/kiri.local", Some(&sock_cmd));
         assert!(!res_cmd.contains("/tmp/") && !res_cmd.contains("kiri-resolver-"), "{res_cmd}");
-        assert!(res_cmd.contains("'/etc/resolver/kiri.local.new'") && res_cmd.contains("mv -f '/etc/resolver/kiri.local.new' '/etc/resolver/kiri.local'"), "{res_cmd}");
+        assert!(res_cmd.contains("'/etc/resolver/kiri.local.new'") && res_cmd.contains("/bin/mv -f '/etc/resolver/kiri.local.new' '/etc/resolver/kiri.local'"), "{res_cmd}");
         assert!(super::apple_script_source(&res_cmd, "prompt").is_ok());
     }
 
@@ -2675,6 +3134,266 @@ mod tests {
             super::select_login_agent(&home, std::path::Path::new("/Applications/Kiri.app/Contents/MacOS/kiri"), false, |_| true),
             super::AgentSelection::Kiri(home.join("Library/LaunchAgents/dev.kiri.daemon.plist")),
         );
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn apple_silicon_homebrew_plugins_and_brew_services_login_toggle_never_create_duplicate_plist() {
+        // 1. Default system plugin search list covers Apple Silicon Homebrew (`/opt/homebrew/lib/docker/cli-plugins`),
+        //    NixOS `/run/current-system/sw/libexec/docker/cli-plugins`, and custom `$HOMEBREW_PREFIX`.
+        let default_dirs = super::system_plugin_dirs(None);
+        assert!(default_dirs.contains(&std::path::PathBuf::from("/opt/homebrew/lib/docker/cli-plugins")));
+        assert!(default_dirs.contains(&std::path::PathBuf::from("/run/current-system/sw/libexec/docker/cli-plugins")));
+        let custom_dirs = super::system_plugin_dirs(Some(std::ffi::OsStr::new("/Volumes/Brew")));
+        assert_eq!(custom_dirs[0], std::path::PathBuf::from("/Volumes/Brew/lib/docker/cli-plugins"));
+
+        let d = scratch("brew-login-1134");
+        let docker_dir = d.join(".docker");
+        let kiri_plugins = d.join("Applications/Kiri.app/Contents/Resources/bin/cli-plugins");
+        let arm_brew_plugins = d.join("opt/homebrew/lib/docker/cli-plugins");
+        make_fake_plugins(&kiri_plugins);
+        std::fs::create_dir_all(&arm_brew_plugins).unwrap();
+        std::fs::write(arm_brew_plugins.join("docker-compose"), "#!/bin/sh\n").unwrap();
+        let mut out = Vec::new();
+        super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[arm_brew_plugins.as_path()], &mut out).unwrap();
+        assert!(
+            docker_dir.join("cli-plugins/docker-compose").symlink_metadata().is_err(),
+            "kiri setup must not shadow /opt/homebrew/lib/docker/cli-plugins/docker-compose"
+        );
+        assert_eq!(
+            std::fs::read_link(docker_dir.join("cli-plugins/docker-buildx")).unwrap(),
+            kiri_plugins.join("docker-buildx")
+        );
+
+        // 2. Active `brew services run kiri` (`homebrew.mxcl.kiri.plist` absent on disk, stale `dev.kiri.daemon.plist` present):
+        //    toggling start-at-login removes the stale duplicate and returns `Ok(())` without writing `dev.kiri.daemon.plist`.
+        let launch_agents = d.join("Library/LaunchAgents");
+        std::fs::create_dir_all(&launch_agents).unwrap();
+        let brew_plist = launch_agents.join("homebrew.mxcl.kiri.plist");
+        let dup_plist = launch_agents.join("dev.kiri.daemon.plist");
+        std::fs::write(&dup_plist, "<plist><dict><key>Label</key><string>dev.kiri.daemon</string></dict></plist>\n").unwrap();
+        let mut booted_out = false;
+        super::set_homebrew_start_at_login_at(&brew_plist, &dup_plist, || booted_out = true, false).unwrap();
+        assert!(booted_out, "stale dev.kiri.daemon job must be booted out");
+        assert!(!dup_plist.exists(), "stale dev.kiri.daemon.plist must be removed");
+        assert!(!brew_plist.exists(), "absent homebrew.mxcl.kiri.plist must not be fabricated");
+
+        // 3. `homebrew.mxcl.kiri.plist` present without `<key>RunAtLoad</key>`: inserts `<key>RunAtLoad</key>` cleanly
+        //    and flips it back and forth without ever creating `dev.kiri.daemon.plist`.
+        let minimal_brew = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>homebrew.mxcl.kiri</string>\n</dict>\n</plist>\n";
+        std::fs::write(&brew_plist, minimal_brew).unwrap();
+        super::set_homebrew_start_at_login_at(&brew_plist, &dup_plist, || {}, false).unwrap();
+        let after_off = std::fs::read_to_string(&brew_plist).unwrap();
+        assert_eq!(super::plist_run_at_load(&after_off), Some(false), "{after_off}");
+        assert!(!dup_plist.exists());
+
+        super::set_homebrew_start_at_login_at(&brew_plist, &dup_plist, || {}, true).unwrap();
+        let after_on = std::fs::read_to_string(&brew_plist).unwrap();
+        assert_eq!(super::plist_run_at_load(&after_on), Some(true), "{after_on}");
+        assert!(!dup_plist.exists());
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // #1168: `/Library/LaunchDaemons/dev.kiri.docker-socket.plist` must set
+    // `AssociatedBundleIdentifiers` = `["dev.kiri.app"]` and invoke a verified
+    // root-owned helper in `/Library/PrivilegedHelperTools/dev.kiri.docker-socket`
+    // instead of `/bin/sh` ("Unknown Developer"), migrate legacy `/bin/sh` plists
+    // even when `/var/run/docker.sock` already points to Kiri (without replacing
+    // another engine's socket), and remove both the helper and plist on uninstall.
+    #[test]
+    fn docker_socket_plist_helper_migration_and_uninstall_preserve_security_and_attribution() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::path::PathBuf;
+        use std::process::Command;
+
+        // Short `/tmp` root so `UnixListener::bind(&ours)` stays well below macOS's 104-byte `SUN_LEN`
+        // even when `$TMPDIR` is a long `/var/folders/...` path.
+        let d = PathBuf::from(format!("/tmp/kiri-1168-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let ours = d.join("u/.kiri/run/docker.sock");
+        std::fs::create_dir_all(ours.parent().unwrap()).unwrap();
+
+        // 1. Plist XML attributes the daemon to `dev.kiri.app`, never references
+        //    `/bin/sh` or user-writable `Kiri.app`, stays one-shot, and escapes XML.
+        let xml = super::docker_socket_plist_xml(&ours).unwrap();
+        assert!(xml.contains("<key>Label</key><string>dev.kiri.docker-socket</string>"), "{xml}");
+        assert!(xml.contains("<key>AssociatedBundleIdentifiers</key><array><string>dev.kiri.app</string></array>"), "{xml}");
+        assert!(xml.contains("<key>Program</key><string>/Library/PrivilegedHelperTools/dev.kiri.docker-socket</string>"), "{xml}");
+        assert!(
+            xml.contains(&format!(
+                "<key>ProgramArguments</key><array><string>/Library/PrivilegedHelperTools/dev.kiri.docker-socket</string><string>{}</string></array>",
+                ours.display()
+            )),
+            "{xml}"
+        );
+        assert!(xml.contains("<key>RunAtLoad</key><true/>"), "{xml}");
+        assert!(xml.contains("<key>KeepAlive</key><false/>"), "{xml}");
+        assert!(!xml.contains("/bin/sh") && !xml.contains("Kiri.app"), "{xml}");
+
+        let special_ours = std::path::Path::new("/Users/a&b<c>/run/docker.sock");
+        let special_xml = super::docker_socket_plist_xml(special_ours).unwrap();
+        assert!(special_xml.contains("/Users/a&amp;b&lt;c&gt;/run/docker.sock"), "{special_xml}");
+        let xml_check_file = d.join("lint.plist");
+        std::fs::write(&xml_check_file, &special_xml).unwrap();
+        assert!(
+            Command::new("/usr/bin/plutil").args(["-lint", "-s"]).arg(&xml_check_file).status().unwrap().success(),
+            "generated plist must pass plutil -lint: {special_xml}"
+        );
+
+        // 2. TeamIdentifier parsing and helper discovery (`Contents/Resources/bin` preferred over sibling).
+        assert_eq!(super::parse_codesign_team_id("Identifier=dev.kiri.app\nTeamIdentifier=Z44N5GDT9Q\n"), Some("Z44N5GDT9Q".to_owned()));
+        assert_eq!(super::parse_codesign_team_id("Identifier=foo\nTeamIdentifier=not set\n"), None);
+        assert_eq!(super::parse_codesign_team_id("TeamIdentifier=bad-team\n"), None);
+
+        let bundle_contents = d.join("Kiri.app/Contents");
+        let bundled_helper = bundle_contents.join("Resources/bin/kiri-docker-socket");
+        let sibling_dir = d.join("standalone");
+        let sibling_exe = sibling_dir.join("kiri");
+        let sibling_helper = sibling_dir.join("kiri-docker-socket");
+        std::fs::create_dir_all(bundled_helper.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        // Stage a real ad-hoc signed Mach-O binary so `/usr/bin/codesign` exercises real verification.
+        std::fs::copy("/bin/echo", &bundled_helper).unwrap();
+        assert!(
+            Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-", "--identifier", "dev.kiri.docker-socket"])
+                .arg(&bundled_helper)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::copy(&bundled_helper, &sibling_helper).unwrap();
+        std::fs::write(&sibling_exe, "").unwrap();
+        assert_eq!(super::find_docker_socket_helper_in(Some(&bundle_contents), Some(&sibling_exe)), Some(bundled_helper.clone()));
+        assert_eq!(super::find_docker_socket_helper_in(None, Some(&sibling_exe)), Some(sibling_helper.clone()));
+        super::verify_helper_signature(&bundled_helper, None).unwrap();
+        assert!(
+            super::verify_helper_signature(&bundled_helper, Some("Z44N5GDT9Q")).is_err(),
+            "ad-hoc helper must fail Developer ID TeamIdentifier requirement"
+        );
+
+        // 3. Install command execution + tamper rejection + migration detection.
+        let helper_dst = d.join("PrivilegedHelperTools/dev.kiri.docker-socket");
+        let plist_dst = d.join("LaunchDaemons/dev.kiri.docker-socket.plist");
+        let sock_dst = d.join("var/run/docker.sock");
+        std::fs::create_dir_all(sock_dst.parent().unwrap()).unwrap();
+
+        // Absent plist -> no migration needed.
+        assert!(!super::docker_socket_needs_migration_in(&plist_dst, &helper_dst, &ours, "dev.kiri.app", None));
+
+        // Legacy 0.3.0 `/bin/sh` plist with `/var/run/docker.sock` already linked to Kiri -> needs migration!
+        std::fs::create_dir_all(plist_dst.parent().unwrap()).unwrap();
+        let legacy_plist = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>dev.kiri.docker-socket</string>\n  <key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>[ -e /var/run/docker.sock ] || ln -s \"$1\" /var/run/docker.sock</string><string>kiri-docker-socket</string><string>{}</string></array>\n  <key>RunAtLoad</key><true/>\n</dict>\n</plist>\n",
+            ours.display()
+        );
+        std::fs::write(&plist_dst, &legacy_plist).unwrap();
+        let live_listener = UnixListener::bind(&ours).unwrap();
+        std::os::unix::fs::symlink(&ours, &sock_dst).unwrap();
+        assert!(super::docker_socket_needs_migration_in(&plist_dst, &helper_dst, &ours, "dev.kiri.app", None));
+
+        // Execute migration while Kiri's socket is live (`[ -e sock_dst ]` is true!): must succeed (exit 0),
+        // install helper + plist atomically, and keep `sock_dst -> ours`.
+        let sum = super::sha256_file_hex(&bundled_helper).unwrap();
+        let mig_cmd = super::docker_socket_command_in(
+            &ours,
+            &bundled_helper,
+            &sum,
+            None,
+            true,
+            &helper_dst,
+            &plist_dst,
+            &sock_dst,
+            "dev.kiri.app",
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(Command::new("/bin/sh").args(["-c", &mig_cmd]).status().unwrap().success());
+        assert_eq!(std::fs::metadata(&helper_dst).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::metadata(&plist_dst).unwrap().permissions().mode() & 0o777, 0o644);
+        assert!(!PathBuf::from(format!("{}.new", helper_dst.display())).exists());
+        assert!(!PathBuf::from(format!("{}.new", plist_dst.display())).exists());
+        assert!(Command::new("/usr/bin/plutil").args(["-lint", "-s"]).arg(&plist_dst).status().unwrap().success());
+        assert_eq!(std::fs::read_link(&sock_dst).unwrap(), ours);
+
+        // Once migrated, `docker_socket_needs_migration_in` is false (no-op on subsequent calls),
+        // UNLESS the running Kiri now carries a Developer ID TeamIdentifier that the ad-hoc helper lacks,
+        // or the helper is replaced with a symlink.
+        assert!(!super::docker_socket_needs_migration_in(&plist_dst, &helper_dst, &ours, "dev.kiri.app", None));
+        assert!(super::docker_socket_needs_migration_in(&plist_dst, &helper_dst, &ours, "dev.kiri.app", Some("Z44N5GDT9Q")));
+        drop(live_listener);
+
+        // Tampering with the helper source after SHA-256 computation is rejected even inside `(...) || true`,
+        // leaving the installed helper untouched and cleaning up `.new`.
+        let tampered_src = d.join("tampered-helper");
+        std::fs::write(&tampered_src, b"#!/bin/sh\necho pwned\n").unwrap();
+        let tampered_cmd = super::docker_socket_command_in(
+            &ours,
+            &tampered_src,
+            &sum,
+            None,
+            true,
+            &helper_dst,
+            &plist_dst,
+            &sock_dst,
+            "dev.kiri.app",
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(!Command::new("/bin/sh").args(["-c", &tampered_cmd]).status().unwrap().success());
+        let piggybacked = format!("({tampered_cmd}) || true");
+        assert!(Command::new("/bin/sh").args(["-c", &piggybacked]).status().unwrap().success());
+        assert_eq!(super::sha256_file_hex(&helper_dst).unwrap(), sum, "installed helper must not be overwritten on SHA-256 mismatch");
+        assert!(!PathBuf::from(format!("{}.new", helper_dst.display())).exists());
+
+        // When another engine (e.g. stopped OrbStack with a dangling symlink) owns `/var/run/docker.sock`,
+        // migrating the legacy plist (`link_now = false`) updates plist + helper without touching `sock_dst`.
+        std::fs::remove_file(&sock_dst).unwrap();
+        let orb_sock = d.join("Users/ada/.orbstack/run/docker.sock");
+        std::os::unix::fs::symlink(&orb_sock, &sock_dst).unwrap();
+        std::fs::write(&plist_dst, &legacy_plist).unwrap();
+        let taken_mig_cmd = super::docker_socket_command_in(
+            &ours,
+            &bundled_helper,
+            &sum,
+            None,
+            false,
+            &helper_dst,
+            &plist_dst,
+            &sock_dst,
+            "dev.kiri.app",
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(Command::new("/bin/sh").args(["-c", &taken_mig_cmd]).status().unwrap().success());
+        assert_eq!(std::fs::read_link(&sock_dst).unwrap(), orb_sock, "OrbStack's symlink must stay untouched");
+        assert!(!super::docker_socket_needs_migration_in(&plist_dst, &helper_dst, &ours, "dev.kiri.app", None));
+
+        // 4. Uninstall removes helper + plist, preserves another engine's `/var/run/docker.sock`,
+        //    and removes `/var/run/docker.sock` when it points to Kiri.
+        let uninst_taken = super::remove_docker_socket_command_in(&ours, true, &plist_dst, &helper_dst, &sock_dst, false);
+        assert!(Command::new("/bin/sh").args(["-c", &uninst_taken]).status().unwrap().success());
+        assert!(!plist_dst.exists() && !helper_dst.exists());
+        assert_eq!(std::fs::read_link(&sock_dst).unwrap(), orb_sock, "uninstall must not remove another engine's symlink");
+
+        std::fs::remove_file(&sock_dst).unwrap();
+        std::os::unix::fs::symlink(&ours, &sock_dst).unwrap();
+        std::fs::write(&plist_dst, "plist").unwrap();
+        std::fs::write(&helper_dst, "helper").unwrap();
+        let prod_uninst = super::remove_docker_socket_command(&ours, true);
+        assert!(prod_uninst.contains("/bin/launchctl bootout system/dev.kiri.docker-socket"), "{prod_uninst}");
+        assert!(prod_uninst.contains("'/Library/LaunchDaemons/dev.kiri.docker-socket.plist'"), "{prod_uninst}");
+        assert!(prod_uninst.contains("'/Library/PrivilegedHelperTools/dev.kiri.docker-socket'"), "{prod_uninst}");
+        let uninst_ours = super::remove_docker_socket_command_in(&ours, true, &plist_dst, &helper_dst, &sock_dst, false);
+        assert!(Command::new("/bin/sh").args(["-c", &uninst_ours]).status().unwrap().success());
+        assert!(!plist_dst.exists() && !helper_dst.exists() && std::fs::symlink_metadata(&sock_dst).is_err());
 
         let _ = std::fs::remove_dir_all(&d);
     }

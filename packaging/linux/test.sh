@@ -35,6 +35,9 @@ test_package() { # name full(0|1)
   check "deb carries LICENSE and NOTICE" "dpkg-deb -c '$deb' | grep -q usr/share/doc/$name/LICENSE && dpkg-deb -c '$deb' | grep -q usr/share/doc/$name/NOTICE"
   if [ "$full" = 1 ]; then
     check "deb carries docker, compose, buildx" "dpkg-deb -c '$deb' | grep -q usr/libexec/kiri/bin/docker && dpkg-deb -c '$deb' | grep -q usr/libexec/kiri/cli-plugins/docker-compose && dpkg-deb -c '$deb' | grep -q usr/libexec/kiri/cli-plugins/docker-buildx && ! dpkg-deb -c '$deb' | grep -q usr/lib/docker/"
+    if dpkg-deb -c "$deb" 2>/dev/null | grep -q 'usr/lib/kiri/kiri-window$'; then
+      check "deb recommends GTK and WebKitGTK without hard-requiring them" "! dpkg-deb -f '$deb' Depends | grep -E -q 'gtk|webkit2gtk' && dpkg-deb -f '$deb' Recommends | grep -q 'libgtk-3-0' && dpkg-deb -f '$deb' Recommends | grep -q 'libwebkit2gtk-4.1-0'"
+    fi
   else
     check "deb carries no docker CLI" "! dpkg-deb -c '$deb' | grep -q libexec/kiri"
   fi
@@ -42,6 +45,9 @@ test_package() { # name full(0|1)
   rpm -qpi "$rpm" 2>/dev/null | grep -E '^(Name|Version|Release|Architecture|License|Size|Summary)' | sed 's/^/     /'
   check "rpm lists kiri, kiri-init, kiri-forge, kfg, unit, licences" "rpm -qpl '$rpm' | grep -q '^/usr/bin/kiri$' && rpm -qpl '$rpm' | grep -q /usr/bin/kiri-init && rpm -qpl '$rpm' | grep -q /usr/bin/kiri-forge && rpm -qpl '$rpm' | grep -q /usr/bin/kfg && rpm -qpl '$rpm' | grep -q /usr/lib/systemd/system/kiri.service && rpm -qpl '$rpm' | grep -q LICENSE && rpm -qpl '$rpm' | grep -q NOTICE"
   check "rpm needs nothing beyond rpmlib, shadow-utils, /bin/sh, update-alternatives" "! rpm -qp --requires '$rpm' | grep -v -E '^(rpmlib|shadow-utils|/bin/sh|/usr/sbin/update-alternatives|rtld)'"
+  if [ "$full" = 1 ] && rpm -qpl "$rpm" | grep -q '^/usr/lib/kiri/kiri-window$'; then
+    check "rpm recommends GTK and WebKitGTK without hard-requiring them" "! rpm -qp --requires '$rpm' | grep -E -q 'gtk|webkit2gtk' && rpm -qp --recommends '$rpm' | grep -qx 'gtk3' && rpm -qp --recommends '$rpm' | grep -qx 'webkit2gtk4.1'"
+  fi
   check "rpm scripts: pre, post, preun, postun" "rpm -qp --scripts '$rpm' | grep -q preinstall && rpm -qp --scripts '$rpm' | grep -q postinstall && rpm -qp --scripts '$rpm' | grep -q preuninstall && rpm -qp --scripts '$rpm' | grep -q postuninstall"
 
   echo "== .deb in a privileged Ubuntu container"
@@ -80,14 +86,16 @@ test_package() { # name full(0|1)
   $docker rm -f "$c" >/dev/null 2>&1
 
   if [ "$full" = 1 ] && dpkg-deb -I "$deb" | grep -q 'Depends:.*libc6'; then
-    # Ubuntu 22.04 ships glibc 2.35; the .deb must install there (#252).
-    echo "== .deb installs on Ubuntu 22.04 (glibc 2.35)"
+    # Ubuntu 22.04 ships glibc 2.35; the .deb must install there (#252), and
+    # --no-install-recommends must install cleanly without GTK/WebKitGTK (#260).
+    echo "== .deb installs on Ubuntu 22.04 (glibc 2.35, --no-install-recommends)"
     local c22=kiri-deb22-test-$name debname22
     debname22=$(basename "$deb")
     $docker rm -f "$c22" >/dev/null 2>&1
     $docker run -d --name "$c22" --privileged --tmpfs /run --tmpfs /tmp -v "$out:/pkg:ro" ubuntu:22.04 sleep infinity >/dev/null
-    step "$c22" "apt installs the .deb on 22.04" "apt-get update -qq >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y /pkg/$debname22"
-    step "$c22" "window binary loads on glibc 2.35" "ldd /usr/lib/kiri/kiri-window >/dev/null 2>&1"
+    step "$c22" "apt installs the .deb on 22.04 without Recommends" "apt-get update -qq >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends /pkg/$debname22"
+    step "$c22" "window binary meets glibc 2.35 floor" "ldd /usr/lib/kiri/kiri-window >/dev/null 2>&1 && ! ldd /usr/lib/kiri/kiri-window 2>&1 | grep -q 'GLIBC_'"
+    step "$c22" "kiri ui explains missing GTK and WebKitGTK libraries" "! /usr/bin/kiri ui >/dev/null 2>&1 && /usr/bin/kiri ui 2>&1 | grep -q 'WebKitGTK 4.1 (missing:'"
     step "$c22" "dpkg -r removes the package" "dpkg -r $name && test ! -e /usr/bin/kiri"
     $docker rm -f "$c22" >/dev/null 2>&1
   fi

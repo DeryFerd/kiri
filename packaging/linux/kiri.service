@@ -38,7 +38,7 @@ Restart=on-failure
 # 0660 root:kiri is what counts. Docker's docker.socket or dockerd replaces
 # a link when it starts, so Docker keeps the path whenever it runs, and the
 # link goes when Kiri stops, if it is still Kiri's.
-ExecStartPost=-/bin/sh -c '[ "$$(readlink /run/docker.sock)" = /run/kiri/docker.sock ] || [ -e /run/docker.sock ] || [ -L /run/docker.sock ] || ln -s /run/kiri/docker.sock /run/docker.sock'
+ExecStartPost=-/bin/sh -c '[ -e /etc/kiri/no-docker-sock ] || [ "$$(readlink /run/docker.sock)" = /run/kiri/docker.sock ] || [ -e /run/docker.sock ] || [ -L /run/docker.sock ] || ln -s /run/kiri/docker.sock /run/docker.sock'
 ExecStopPost=-/bin/sh -c '[ "$$(readlink /run/docker.sock)" != /run/kiri/docker.sock ] || rm -f /run/docker.sock'
 RuntimeDirectory=kiri
 # 0755: members of kiri reach the socket (itself 0660 root:kiri) through it.

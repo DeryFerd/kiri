@@ -1063,7 +1063,12 @@ pub fn loopback(url: &str) -> Option<(u16, std::ops::Range<usize>)> {
     let (host, port) = hostport.rsplit_once(':')?;
     let port: u16 = port.parse().ok().filter(|&p| p != 0)?;
     let host = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
-    let is_loopback = host == "localhost" || host == "::1" || host.parse::<std::net::Ipv4Addr>().is_ok_and(|a| a.is_loopback());
+    let is_loopback = host == "localhost"
+        || host == "::1"
+        || host.parse::<std::net::Ipv4Addr>().is_ok_and(|a| a.is_loopback())
+        || host
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|a| a.is_loopback() || a.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()));
     is_loopback.then_some((port, start + at..start + end))
 }
 
@@ -1075,6 +1080,8 @@ pub fn relayed(url: &str, map: &HashMap<u16, u16>) -> Option<String> {
 }
 
 pub fn run() -> io::Result<()> {
+    #[cfg(unix)]
+    crate::daemon::raise_open_files();
     let out: Out = Arc::new(Mutex::new(io::stdout()));
     listen_side(io::stdin(), &out)
 }
@@ -1093,11 +1100,16 @@ mod tests {
         assert_eq!((port, &url[span]), (8080, "localhost:8080"));
         assert_eq!(loopback("http://[::1]:3128").map(|l| l.0), Some(3128));
         assert_eq!(loopback("socks5://127.0.0.2:1080").map(|l| l.0), Some(1080));
+        assert_eq!(loopback("socks5h://localhost:10808").map(|l| l.0), Some(10808));
+        assert_eq!(loopback("socks5h://[0:0:0:0:0:0:0:1]:1080").map(|l| l.0), Some(1080));
         for none in ["http://10.0.0.1:3128", "http://proxy.corp:8080", "http://127.0.0.1", "http://127.0.0.1:0", "", "http://127.0.0.1:x"] {
             assert_eq!(loopback(none), None, "{none}");
         }
-        let map = HashMap::from([(7892, 41234)]);
+        let map = HashMap::from([(7892, 41234), (10808, 41235)]);
         assert_eq!(relayed("http://u:p@127.0.0.1:7892/x", &map).as_deref(), Some("http://u:p@127.0.0.1:41234/x"));
+        assert_eq!(relayed("socks5://127.0.0.1:10808", &map).as_deref(), Some("socks5://127.0.0.1:41235"));
+        assert_eq!(relayed("socks5h://u:p@localhost:10808", &map).as_deref(), Some("socks5h://u:p@127.0.0.1:41235"));
+        assert_eq!(relayed("socks5h://[::1]:10808", &map).as_deref(), Some("socks5h://127.0.0.1:41235"));
         assert_eq!(relayed("127.0.0.1:7892", &map).as_deref(), Some("127.0.0.1:41234"));
         assert_eq!(relayed("http://127.0.0.1:9999", &map), None);
         assert_eq!(relayed("http://proxy.corp:7892", &map), None);

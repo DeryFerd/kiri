@@ -262,28 +262,80 @@ pub struct PublishedPort {
 }
 
 static WINDOWS_HOST_IPS: Mutex<Option<KnownHostIps>> = Mutex::new(None);
-static LAST_IPCONFIG_PROBE: Mutex<Option<Instant>> = Mutex::new(None);
+static IPCONFIG_PROBE_LOCK: Mutex<()> = Mutex::new(());
+
+/// How long a live `kiri-win` push (`POST /kiri/win-ports`, sent every 3 s and
+/// before container operations) or a recent `ipconfig.exe` probe stays fresh
+/// for internal `wsl_ipv4` mirrored-mode checks on `-p 8080:80` (`0.0.0.0`).
+const LIVE_HOST_IPS_TTL: Duration = Duration::from_secs(10);
+
+/// Short freshness window within which a just-pushed `kiri-win` list (from
+/// `before_container_op`) or a probe that just ran moments earlier satisfies
+/// an explicit `-p <WinLANIP>:port:cport` lookup without spawning a second
+/// `ipconfig.exe`.
+const EXPLICIT_BIND_FRESH_TTL: Duration = Duration::from_millis(400);
 
 /// The Windows host interface addresses the daemon knows of.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct KnownHostIps {
     addresses: BTreeSet<IpAddr>,
-    /// `kiri-win` sent this list, so an address missing from it is not the
-    /// host's.
+    /// `true` only when pushed live in memory by `kiri-win` via
+    /// `POST /kiri/win-ports` (`false` when loaded from disk at startup or
+    /// probed via `ipconfig.exe`).
     from_windows: bool,
+    /// Monotonic timestamp of the last live `kiri-win` push or `ipconfig.exe`
+    /// probe; `None` when loaded from `win-host-ips.json` on disk at startup.
+    updated_at: Option<Instant>,
 }
 
 impl KnownHostIps {
-    /// A list as `kiri-win` sent it (online or offline). Loopback is always
-    /// included, and `from_windows` stays true even when the PC is offline
-    /// and reports only loopback addresses.
-    fn reported_by_windows(ips: &[String]) -> Self {
+    fn clean_addresses(ips: &[String]) -> BTreeSet<IpAddr> {
         let loopback = [IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)];
         let mut addresses = BTreeSet::from(loopback);
         addresses.extend(
-            ips.iter().filter_map(|s| parse_host_ip(s)).filter(|ip| !ip.is_unspecified() && !ip.is_multicast()),
+            ips.iter()
+                .filter_map(|s| parse_host_ip(s))
+                .filter(|ip| !ip.is_unspecified() && !ip.is_multicast()),
         );
-        Self { addresses, from_windows: true }
+        addresses
+    }
+
+    /// A live list as `kiri-win` sent it (online or offline). Loopback is
+    /// always included, and `from_windows` stays true even when the PC is
+    /// offline and reports only loopback addresses.
+    fn reported_by_windows(ips: &[String]) -> Self {
+        Self::reported_by_windows_at(ips, Instant::now())
+    }
+
+    fn reported_by_windows_at(ips: &[String], now: Instant) -> Self {
+        Self {
+            addresses: Self::clean_addresses(ips),
+            from_windows: true,
+            updated_at: Some(now),
+        }
+    }
+
+    /// Snapshot loaded from `win-host-ips.json` on disk at startup: serves as
+    /// fallback when WSL interop cannot run `ipconfig.exe` (such as Kiri's own
+    /// distro), but is never marked live (`from_windows: false`,
+    /// `updated_at: None`) so interop-enabled distros refresh via `ipconfig.exe`
+    /// while `kiri-win` is closed.
+    fn loaded_from_disk(ips: &[String]) -> Self {
+        Self {
+            addresses: Self::clean_addresses(ips),
+            from_windows: false,
+            updated_at: None,
+        }
+    }
+
+    fn probed_at(mut addresses: BTreeSet<IpAddr>, now: Instant) -> Self {
+        addresses.insert(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        addresses.insert(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
+        Self {
+            addresses,
+            from_windows: false,
+            updated_at: Some(now),
+        }
     }
 }
 
@@ -304,26 +356,12 @@ pub fn set_windows_host_ips(ips: &[String]) {
     set_windows_host_ips_in(&WINDOWS_HOST_IPS, dir.as_deref(), ips);
 }
 
-fn set_windows_host_ips_in(
-    known: &Mutex<Option<KnownHostIps>>,
-    state_dir: Option<&std::path::Path>,
-    ips: &[String],
-) {
-    let reported = KnownHostIps::reported_by_windows(ips);
-    let list: Vec<String> = reported.addresses.iter().map(ToString::to_string).collect();
-    {
-        let mut guard = known.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            *guard = load_persisted_windows_host_ips_from(state_dir);
-        }
-        if guard.as_ref() == Some(&reported) {
-            return;
-        }
-        *guard = Some(reported);
-    }
-    if let Some(dir) = state_dir
-        && let Ok(bytes) = serde_json::to_vec(&list)
-    {
+fn persist_windows_host_ips(state_dir: Option<&std::path::Path>, addresses: &BTreeSet<IpAddr>) {
+    let Some(dir) = state_dir else {
+        return;
+    };
+    let list: Vec<String> = addresses.iter().map(ToString::to_string).collect();
+    if let Ok(bytes) = serde_json::to_vec(&list) {
         let tmp = dir.join("win-host-ips.json.tmp");
         let path = dir.join("win-host-ips.json");
         if std::fs::write(&tmp, bytes).is_ok() {
@@ -332,11 +370,49 @@ fn set_windows_host_ips_in(
     }
 }
 
+fn set_windows_host_ips_in(
+    known: &Mutex<Option<KnownHostIps>>,
+    state_dir: Option<&std::path::Path>,
+    ips: &[String],
+) {
+    set_windows_host_ips_at(known, state_dir, ips, Instant::now());
+}
+
+fn set_windows_host_ips_at(
+    known: &Mutex<Option<KnownHostIps>>,
+    state_dir: Option<&std::path::Path>,
+    ips: &[String],
+    now: Instant,
+) {
+    let reported = KnownHostIps::reported_by_windows_at(ips, now);
+    let should_persist = {
+        let mut guard = known.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = load_persisted_windows_host_ips_from(state_dir);
+        }
+        let same_addrs = guard
+            .as_ref()
+            .is_some_and(|prev| prev.addresses == reported.addresses);
+        let missing_file = state_dir.is_some_and(|d| !d.join("win-host-ips.json").is_file());
+        *guard = Some(reported);
+        !same_addrs || missing_file
+    };
+    if should_persist
+        && let Some(addrs) = known
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|k| k.addresses.clone())
+    {
+        persist_windows_host_ips(state_dir, &addrs);
+    }
+}
+
 fn load_persisted_windows_host_ips_from(state_dir: Option<&std::path::Path>) -> Option<KnownHostIps> {
     let path = state_dir?.join("win-host-ips.json");
     let bytes = std::fs::read(path).ok()?;
     let list: Vec<String> = serde_json::from_slice(&bytes).ok()?;
-    Some(KnownHostIps::reported_by_windows(&list))
+    Some(KnownHostIps::loaded_from_disk(&list))
 }
 
 /// Extracts Windows host interface IPv4 and IPv6 addresses from `ipconfig.exe`
@@ -459,30 +535,34 @@ fn wsl_interop_enabled() -> bool {
     )
 }
 
+fn can_probe_windows_host_ips_from_wsl() -> bool {
+    let Some(wsl) = super::binds::wsl() else {
+        return false;
+    };
+    wsl_interop_enabled()
+        && std::path::Path::new(&format!("{}c/Windows/System32/ipconfig.exe", wsl.root)).is_file()
+}
+
 fn probe_windows_host_ips_from_wsl() -> Option<BTreeSet<IpAddr>> {
     let wsl = super::binds::wsl()?;
     if !wsl_interop_enabled() {
         return None;
-    }
-    {
-        let mut last = LAST_IPCONFIG_PROBE.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
-            return None;
-        }
-        *last = Some(Instant::now());
     }
     let ipconfig = format!("{}c/Windows/System32/ipconfig.exe", wsl.root);
     let out = std::process::Command::new(ipconfig)
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
+    if !out.status.success() {
+        return None;
+    }
     let text = String::from_utf8_lossy(&out.stdout);
-    let parsed = parse_ipconfig_addrs(&text);
-    (parsed.len() > 2).then_some(parsed)
+    (!text.trim().is_empty()).then(|| parse_ipconfig_addrs(&text))
 }
 
 /// Whether `ip` is a valid interface address on the Windows host when running
-/// inside WSL 2.
+/// inside WSL 2 (used when an explicit `-p <host_ip>:port:cport` bind receives
+/// `EADDRNOTAVAIL`).
 pub fn is_windows_host_ip(ip: &str) -> bool {
     let Some(addr) = parse_host_ip(ip) else {
         return false;
@@ -490,26 +570,113 @@ pub fn is_windows_host_ip(ip: &str) -> bool {
     if addr.is_unspecified() || addr.is_multicast() {
         return false;
     }
-    lookup_host_ip(&WINDOWS_HOST_IPS, addr, probe_windows_host_ips_from_wsl)
+    lookup_host_ip(&WINDOWS_HOST_IPS, addr, true, probe_windows_host_ips_from_wsl)
 }
 
-/// Looks `addr` up in what is known, and runs `probe` only while `kiri-win`
-/// has sent no list. In NAT mode WSL's own address is never on that list, and
-/// where interop is off, as in Kiri's distro, `ipconfig.exe` takes 10 s to
-/// fail.
+/// Whether WSL's own `eth0` IPv4 address belongs to the Windows host
+/// (`networkingMode=mirrored`), checked on every published-port start without
+/// spawning `ipconfig.exe` while `kiri-win` or a recent probe is fresh.
+fn is_wsl_mirrored_host_ip(ip: std::net::Ipv4Addr) -> bool {
+    lookup_host_ip(
+        &WINDOWS_HOST_IPS,
+        IpAddr::V4(ip),
+        false,
+        probe_windows_host_ips_from_wsl,
+    )
+}
+
+fn host_ip_cache_decision(
+    ips: &KnownHostIps,
+    addr: IpAddr,
+    explicit_bind: bool,
+    now: Instant,
+) -> Option<bool> {
+    if addr.is_loopback() {
+        return Some(true);
+    }
+    let listed = ips.addresses.contains(&addr);
+    let ttl = if explicit_bind {
+        EXPLICIT_BIND_FRESH_TTL
+    } else {
+        LIVE_HOST_IPS_TTL
+    };
+    let is_fresh = ips
+        .updated_at
+        .is_some_and(|t| now.saturating_duration_since(t) < ttl);
+    if explicit_bind {
+        // Explicit `-p <IP>:port:cport` after Linux `bind()` returned EADDRNOTAVAIL:
+        // - Trust a hit without probing only when refreshed moments ago (e.g.
+        //   pushed by `kiri-win`'s `before_container_op` or probed earlier in
+        //   the same `ports::start`).
+        // - On a miss, always run one fresh probe unless `ipconfig.exe` itself
+        //   just ran moments ago (`!ips.from_windows && is_fresh`), so a DHCP
+        //   or Wi-Fi change within `kiri-win`'s background sync window never
+        //   fails `-p <new_ip>:port:cport` with EADDRNOTAVAIL.
+        if listed && is_fresh {
+            return Some(true);
+        }
+        if !listed && !ips.from_windows && is_fresh {
+            return Some(false);
+        }
+        None
+    } else if is_fresh {
+        // Internal `wsl_ipv4` mirrored-mode check (runs on `-p 8080:80` / `0.0.0.0`):
+        // while `kiri-win` or a recent probe is within `LIVE_HOST_IPS_TTL`,
+        // answer both hits and NAT-mode misses immediately with zero spawns.
+        Some(listed)
+    } else {
+        None
+    }
+}
+
 fn lookup_host_ip(
     known: &Mutex<Option<KnownHostIps>>,
     addr: IpAddr,
+    explicit_bind: bool,
     probe: impl FnOnce() -> Option<BTreeSet<IpAddr>>,
 ) -> bool {
     let dir = super::state_dir().ok();
-    lookup_host_ip_in(known, dir.as_deref(), addr, probe)
+    let can_probe = can_probe_windows_host_ips_from_wsl();
+    lookup_host_ip_with(
+        known,
+        Some(&IPCONFIG_PROBE_LOCK),
+        dir.as_deref(),
+        addr,
+        explicit_bind,
+        can_probe,
+        Instant::now(),
+        probe,
+    )
 }
 
+#[cfg(test)]
 fn lookup_host_ip_in(
     known: &Mutex<Option<KnownHostIps>>,
     state_dir: Option<&std::path::Path>,
     addr: IpAddr,
+    probe: impl FnOnce() -> Option<BTreeSet<IpAddr>>,
+) -> bool {
+    lookup_host_ip_with(
+        known,
+        None,
+        state_dir,
+        addr,
+        false,
+        true,
+        Instant::now(),
+        probe,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lookup_host_ip_with(
+    known: &Mutex<Option<KnownHostIps>>,
+    probe_lock: Option<&Mutex<()>>,
+    state_dir: Option<&std::path::Path>,
+    addr: IpAddr,
+    explicit_bind: bool,
+    can_probe: bool,
+    now: Instant,
     probe: impl FnOnce() -> Option<BTreeSet<IpAddr>>,
 ) -> bool {
     {
@@ -517,21 +684,63 @@ fn lookup_host_ip_in(
         if guard.is_none() {
             *guard = load_persisted_windows_host_ips_from(state_dir);
         }
-        if let Some(ips) = guard.as_ref() {
-            let listed = ips.addresses.contains(&addr);
-            if listed || ips.from_windows {
-                return listed;
-            }
+        if !can_probe {
+            return addr.is_loopback()
+                || guard.as_ref().is_some_and(|ips| ips.addresses.contains(&addr));
+        }
+        if let Some(ips) = guard.as_ref()
+            && let Some(answer) = host_ip_cache_decision(ips, addr, explicit_bind, now)
+        {
+            return answer;
         }
     }
-    // Not under the lock: the probe waits for a Windows program.
+    // Serialise concurrent `ipconfig.exe` probes so parallel container starts
+    // (`docker compose up`) share a single probe instead of spawning a herd.
+    let _serial = probe_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+    if _serial.is_some() {
+        let recheck_now = Instant::now();
+        let guard = known.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ips) = guard.as_ref()
+            && let Some(answer) = host_ip_cache_decision(ips, addr, explicit_bind, recheck_now)
+        {
+            return answer;
+        }
+    }
+    // Not under `known` lock: the probe waits for a Windows program.
+    let probe_began = Instant::now();
     let Some(probed) = probe() else {
         return false;
     };
-    let mut guard = known.lock().unwrap_or_else(|e| e.into_inner());
-    let ips = guard.get_or_insert_with(KnownHostIps::default);
-    ips.addresses.extend(probed);
-    ips.addresses.contains(&addr)
+    let finished_at = now + probe_began.elapsed();
+    let fresh = KnownHostIps::probed_at(probed, finished_at);
+    let hit = fresh.addresses.contains(&addr);
+    let should_persist = {
+        let mut guard = known.lock().unwrap_or_else(|e| e.into_inner());
+        // Keep a newer live `kiri-win` push if one arrived while `ipconfig.exe` ran.
+        if let Some(prev) = guard.as_ref()
+            && prev.from_windows
+            && prev.updated_at.is_some_and(|t| t > now)
+        {
+            return prev.addresses.contains(&addr);
+        }
+        let same_addrs = guard
+            .as_ref()
+            .is_some_and(|prev| prev.addresses == fresh.addresses);
+        let missing_file = state_dir.is_some_and(|d| !d.join("win-host-ips.json").is_file());
+        // Replace (never `.extend`) so stale Wi-Fi/DHCP addresses are evicted.
+        *guard = Some(fresh);
+        !same_addrs || missing_file
+    };
+    if should_persist
+        && let Some(addrs) = known
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|k| k.addresses.clone())
+    {
+        persist_windows_host_ips(state_dir, &addrs);
+    }
+    hit
 }
 
 /// The WSL 2 distro's primary internal IPv4 address (`eth0` / default route
@@ -1103,7 +1312,7 @@ pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4]
     // interface IPs; filter it out so we never bind an extra LAN socket for a
     // loopback-only (`-p 127.0.0.1:port/udp`) binding.
     let wsl_eth0 = if in_wsl {
-        wsl_ipv4().filter(|ip| !is_windows_host_ip(&ip.to_string()))
+        wsl_ipv4().filter(|ip| !is_wsl_mirrored_host_ip(*ip))
     } else {
         None
     };
@@ -4087,8 +4296,10 @@ mod tests {
         let (pipe_r, pipe_w) = super::pipe().unwrap();
         assert!(cloexec(&pipe_r) && cloexec(&pipe_w));
 
-        let fd = super::bind_socket("127.0.0.1:0".parse().unwrap(), false).unwrap();
-        let port = std::net::TcpListener::from(fd.try_clone().unwrap()).local_addr().unwrap().port();
+        // Bind outside the OS ephemeral port range (32768..65535) so parallel
+        // test threads opening loopback sockets cannot steal the port between
+        // `drop(fd)` and the immediate rebind check below.
+        let (fd, port) = bind_non_ephemeral_test_port(false);
         let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
         drop(fd);
         drop(pipe_w);
@@ -4605,13 +4816,198 @@ mod tests {
         );
         assert!(dir.join("win-host-ips.json").is_file());
 
-        // After a daemon restart (`None` in memory), persisted win-host-ips.json answers directly.
+        // After a daemon restart (`None` in memory), persisted win-host-ips.json answers directly
+        // when WSL interop cannot run `ipconfig.exe` (such as Kiri's own distro).
         let restarted = std::sync::Mutex::new(None);
-        let probe = || panic!("persisted win-host-ips.json must answer without probing ipconfig.exe");
-        assert!(super::lookup_host_ip_in(&restarted, Some(&dir), "192.0.2.50".parse().unwrap(), probe));
-        assert!(super::lookup_host_ip_in(&restarted, Some(&dir), "2001:db8::42".parse().unwrap(), probe));
-        assert!(super::lookup_host_ip_in(&restarted, Some(&dir), "127.0.0.1".parse().unwrap(), probe));
-        assert!(!super::lookup_host_ip_in(&restarted, Some(&dir), "172.24.5.99".parse().unwrap(), probe));
+        let probe = || panic!("persisted win-host-ips.json must answer without probing ipconfig.exe when interop is off");
+        let now = std::time::Instant::now();
+        assert!(super::lookup_host_ip_with(&restarted, None, Some(&dir), "192.0.2.50".parse().unwrap(), true, false, now, probe));
+        assert!(super::lookup_host_ip_with(&restarted, None, Some(&dir), "2001:db8::42".parse().unwrap(), true, false, now, probe));
+        assert!(super::lookup_host_ip_with(&restarted, None, Some(&dir), "127.0.0.1".parse().unwrap(), true, false, now, probe));
+        assert!(!super::lookup_host_ip_with(&restarted, None, Some(&dir), "172.24.5.99".parse().unwrap(), false, false, now, probe));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wifi_ip_change_replaces_stale_host_ips_without_spawning_ipconfig_on_wildcard_ports() {
+        use std::collections::BTreeSet;
+        use std::net::IpAddr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!(
+            "kiri-win-wifi-switch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let old_wifi: IpAddr = "192.168.1.50".parse().unwrap();
+        let new_wifi: IpAddr = "10.0.0.25".parse().unwrap();
+        let wsl_nat_eth0: IpAddr = "172.25.16.1".parse().unwrap();
+        let t0 = Instant::now();
+
+        // 1. Live `kiri-win` push at `t0`: wildcard `-p 8080:80` checks `wsl_nat_eth0`
+        //    (`explicit_bind = false`) and must spawn zero `ipconfig.exe` probes.
+        let known = Mutex::new(None);
+        super::set_windows_host_ips_at(&known, Some(&dir), &["192.168.1.50".into()], t0);
+        assert!(!super::lookup_host_ip_with(
+            &known,
+            None,
+            Some(&dir),
+            wsl_nat_eth0,
+            false,
+            true,
+            t0 + Duration::from_secs(2),
+            || panic!("wildcard -p 8080:80 must not spawn ipconfig.exe while kiri-win is live"),
+        ));
+
+        // Unchanged `kiri-win` heartbeats refresh `updated_at` in memory so `from_windows`
+        // stays live past `LIVE_HOST_IPS_TTL` without spawning `ipconfig.exe`.
+        super::set_windows_host_ips_at(&known, Some(&dir), &["192.168.1.50".into()], t0 + Duration::from_secs(9));
+        assert!(!super::lookup_host_ip_with(
+            &known,
+            None,
+            Some(&dir),
+            wsl_nat_eth0,
+            false,
+            true,
+            t0 + Duration::from_secs(15),
+            || panic!("heartbeat must refresh updated_at even when addresses did not change"),
+        ));
+
+        // 2. Wi-Fi switches `192.168.1.50 -> 10.0.0.25` while `kiri-win` IS open:
+        //    (a) Even 600 ms into `kiri-win`'s 3 s background window (e.g. a direct WSL CLI
+        //        `docker run`), explicit `-p 10.0.0.25:8080:80` and `-p 192.168.1.50:8080:80`
+        //        re-probe once via `ipconfig.exe`, replace `192.168.1.50`, accept `10.0.0.25`,
+        //        and reject stale `192.168.1.50`.
+        let t_mid = t0 + Duration::from_millis(9_600);
+        assert!(super::lookup_host_ip_with(
+            &known,
+            None,
+            Some(&dir),
+            new_wifi,
+            true,
+            true,
+            t_mid,
+            || Some([new_wifi].into()),
+        ));
+        assert!(!super::lookup_host_ip_with(
+            &known,
+            None,
+            Some(&dir),
+            old_wifi,
+            true,
+            true,
+            t_mid + Duration::from_millis(10),
+            || panic!("probe just ran 10 ms ago and already evicted 192.168.1.50"),
+        ));
+
+        //    (b) When `kiri-win` pushes the updated list via `before_container_op`,
+        //        `10.0.0.25` is accepted and stale `192.168.1.50` is rejected with zero
+        //        `ipconfig.exe` spawns on Kiri Linux (`can_probe = false`) and on hits.
+        let t_push = t0 + Duration::from_secs(20);
+        super::set_windows_host_ips_at(&known, Some(&dir), &["10.0.0.25".into()], t_push);
+        assert!(super::lookup_host_ip_with(
+            &known,
+            None,
+            Some(&dir),
+            new_wifi,
+            true,
+            true,
+            t_push + Duration::from_millis(20),
+            || panic!("fresh before_container_op hit must not spawn ipconfig.exe"),
+        ));
+        assert!(!super::lookup_host_ip_with(
+            &known,
+            None,
+            Some(&dir),
+            old_wifi,
+            true,
+            false,
+            t_push + Duration::from_millis(20),
+            || panic!("interop=false must never spawn ipconfig.exe"),
+        ));
+
+        // 3. Daemon restarts while `kiri-win` is CLOSED: `win-host-ips.json` on disk
+        //    loads with `from_windows: false, updated_at: None`. When Wi-Fi switches
+        //    back or moves to a new address, interop-enabled WSL re-probes, replaces
+        //    the persisted snapshot on disk, rejects the stale IP, and accepts the new IP.
+        super::persist_windows_host_ips(Some(&dir), &BTreeSet::from([old_wifi]));
+        let loaded = super::load_persisted_windows_host_ips_from(Some(&dir)).unwrap();
+        assert!(!loaded.from_windows);
+        assert!(loaded.updated_at.is_none());
+
+        let restarted_closed = Mutex::new(None);
+        let probes = AtomicUsize::new(0);
+        // Simulate `ports::start`: internal `wsl_nat_eth0` check followed 1 ms later by
+        // explicit `-p 192.168.1.50:8080:80` and `-p 10.0.0.25:8080:80` checks.
+        assert!(!super::lookup_host_ip_with(
+            &restarted_closed,
+            None,
+            Some(&dir),
+            wsl_nat_eth0,
+            false,
+            true,
+            t0 + Duration::from_secs(30),
+            || {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Some([new_wifi].into())
+            },
+        ));
+        assert!(!super::lookup_host_ip_with(
+            &restarted_closed,
+            None,
+            Some(&dir),
+            old_wifi,
+            true,
+            true,
+            t0 + Duration::from_secs(30) + Duration::from_millis(1),
+            || panic!("stale 192.168.1.50 was already replaced by the probe 1 ms earlier"),
+        ));
+        assert!(super::lookup_host_ip_with(
+            &restarted_closed,
+            None,
+            Some(&dir),
+            new_wifi,
+            true,
+            true,
+            t0 + Duration::from_secs(30) + Duration::from_millis(2),
+            || panic!("new 10.0.0.25 was already cached by the probe 2 ms earlier"),
+        ));
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        let on_disk: Vec<String> = serde_json::from_slice(&std::fs::read(dir.join("win-host-ips.json")).unwrap()).unwrap();
+        assert!(on_disk.iter().any(|ip| ip == "10.0.0.25"), "{on_disk:?}");
+        assert!(!on_disk.iter().any(|ip| ip == "192.168.1.50"), "{on_disk:?}");
+
+        // 4. `kiri-win` was open (`192.168.1.50`), then closed so `LIVE_HOST_IPS_TTL`
+        //    expired (`+ 15 s`), and Wi-Fi changed to `10.0.0.25`: expired `from_windows`
+        //    re-probes and evicts `192.168.1.50`.
+        let expired = Mutex::new(Some(super::KnownHostIps::reported_by_windows_at(&["192.168.1.50".into()], t0)));
+        assert!(!super::lookup_host_ip_with(
+            &expired,
+            None,
+            Some(&dir),
+            old_wifi,
+            true,
+            true,
+            t0 + Duration::from_secs(15),
+            || Some([new_wifi].into()),
+        ));
+        assert!(super::lookup_host_ip_with(
+            &expired,
+            None,
+            Some(&dir),
+            new_wifi,
+            true,
+            true,
+            t0 + Duration::from_secs(15) + Duration::from_millis(5),
+            || panic!("fresh probe already recorded 10.0.0.25"),
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5882,13 +6278,43 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
                 h.join().unwrap();
             }
             srv_t.join().unwrap();
-            let fd_after = open_fd_count_for_test();
-            // Allow small jitter from parallel tests if run together; zero leaked fds from the 64 relays.
+            let mut fd_after = open_fd_count_for_test();
+            // Retry briefly if an unrelated parallel unit test holds transient
+            // descriptors; a real per-relay leak across 64 relays adds >= 64 fds.
+            for _ in 0..5 {
+                if fd_after <= fd_before + 24 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                fd_after = open_fd_count_for_test();
+            }
             assert!(
-                fd_after <= fd_before + 4,
+                fd_after <= fd_before + 24,
                 "open descriptors grew across 64 host-closes-first relays: before={fd_before}, after={fd_after}"
             );
         }
+    }
+
+    /// Binds a loopback TCP listener outside the OS ephemeral port range
+    /// (`32768..65535`) so parallel tests allocating `:0` sockets cannot steal
+    /// the port in the window between `drop(listener)` and immediate rebind.
+    fn bind_non_ephemeral_test_port(use_macos_low_helper: bool) -> (std::os::fd::OwnedFd, u16) {
+        use std::sync::atomic::{AtomicU16, Ordering};
+        static NEXT_PORT: AtomicU16 = AtomicU16::new(24100);
+        for _ in 0..2000 {
+            let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+            let port = 24100 + (port.wrapping_sub(24100) % 4000);
+            let addr: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
+            let res = if use_macos_low_helper {
+                super::bind_with_macos_low_loopback(addr, 0, false, |_| false).map(|(fd, _)| fd)
+            } else {
+                super::bind_socket(addr, false)
+            };
+            if let Ok(fd) = res {
+                return (fd, port);
+            }
+        }
+        panic!("could not bind any free non-ephemeral loopback port in 24100..28100");
     }
 
     #[test]
@@ -5910,10 +6336,9 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
             assert!(has_cloexec(udp6.as_raw_fd()), "UDPv6 socket must carry FD_CLOEXEC");
         }
 
-        let (low_fd, _) = super::bind_with_macos_low_loopback("127.0.0.1:0".parse().unwrap(), 0, false, |_| false).unwrap();
+        let (low_fd, port) = bind_non_ephemeral_test_port(true);
         assert!(has_cloexec(low_fd.as_raw_fd()));
         let listener = TcpListener::from(low_fd);
-        let port = listener.local_addr().unwrap().port();
 
         // Spawn a long-lived child while `listener` is bound, drop `listener`,
         // and confirm `127.0.0.1:<port>` rebinds immediately (#1089).

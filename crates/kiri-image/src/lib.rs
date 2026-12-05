@@ -26,7 +26,7 @@ pub mod tags;
 
 pub use cancel::Cancel;
 pub use config::{Insecure, RegistryConfig};
-pub use connect::tls_config;
+pub use connect::{agent_from_config, connector, socks5_connect_with, tls_config};
 pub use mirror::Mirror;
 pub use reference::Reference;
 pub use registry::{

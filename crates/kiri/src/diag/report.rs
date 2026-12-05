@@ -266,10 +266,60 @@ pub struct Facts {
     pub created: SystemTime,
     /// The container list, when the person ticked it in the window.
     pub containers: Option<String>,
+    /// VM memory ceiling, balloon target, current size and reason (macOS).
+    pub vm_memory: Option<String>,
     /// VM uplink / DHCP status and (on macOS) bridge & UDP port 67 summary.
     pub vm_network: Option<String>,
     /// Read-only / `emergency_ro` storage warning when detected (#768).
     pub storage_warning: Option<String>,
+}
+
+/// Formats VM memory and balloon target/size/reason telemetry from `/info` when
+/// the VM is awake on a host with dynamic ballooning.
+pub fn vm_memory_summary(info: Option<&Value>) -> Option<String> {
+    let info = info?;
+    if info["KiriVmAwake"] != true {
+        return None;
+    }
+    let reason = info["KiriMemoryReason"].as_str().filter(|s| !s.is_empty());
+    let balloon = info["KiriMemoryBalloon"].as_u64();
+    if reason.is_none() && balloon.is_none() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if let Some(c) = info["KiriMemoryCeiling"].as_u64().filter(|&n| n > 0) {
+        parts.push(format!("ceiling {} MiB", c >> 20));
+    }
+    if let Some(t) = info["KiriMemoryTarget"].as_u64() {
+        parts.push(format!("target {} MiB", t >> 20));
+    }
+    if let Some(b) = balloon {
+        parts.push(format!("balloon {} MiB", b >> 20));
+    }
+    if let Some(u) = info["KiriMemoryUsed"].as_u64() {
+        parts.push(format!("used {} MiB", u >> 20));
+    }
+    if let Some(a) = info["KiriMemoryAvailable"].as_u64() {
+        parts.push(format!("available {} MiB", a >> 20));
+    }
+    if let Some(c) = info["KiriMemoryCommitted"].as_u64() {
+        parts.push(format!("committed {} MiB", c >> 20));
+    }
+    if let Some(stall) = info["KiriMemoryStall"].as_f64() {
+        parts.push(format!("stall {stall:.2}%"));
+    }
+    if let Some(oom) = info["KiriOomKills"].as_u64() {
+        parts.push(format!("oom {oom}"));
+    }
+    let mut line = parts.join(", ");
+    if let Some(r) = reason {
+        if line.is_empty() {
+            line = format!("reason: {r}");
+        } else {
+            line.push_str(&format!(" (reason: {r})"));
+        }
+    }
+    Some(line)
 }
 
 /// The engine as the report describes it (plus its `/info` payload), asked
@@ -439,6 +489,9 @@ fn assemble_inner(home: &Path, state: &Path, facts: &Facts, redactor: &Redactor,
     let _ = writeln!(s, "App:      {} {} ({}), made by the {}", crate::flavor::APP, env!("CARGO_PKG_VERSION"), crate::flavor::CONTEXT, super::part().name());
     let _ = writeln!(s, "System:   {}", super::system().line());
     let _ = writeln!(s, "Engine:   {}", facts.engine);
+    if let Some(mem) = &facts.vm_memory {
+        let _ = writeln!(s, "Memory:   {mem}");
+    }
     if let Some(ro) = &facts.storage_warning {
         let _ = writeln!(s, "Storage:  {ro}");
     }
@@ -507,6 +560,7 @@ pub fn report_text(containers: bool) -> io::Result<String> {
     let (engine, info) = engine_facts();
     let bridge = crate::daemon::vmnet::current_bridge();
     let udp67 = crate::daemon::vmnet::udp67_holder();
+    let vm_memory = vm_memory_summary(info.as_ref());
     let vm_network = vm_network_summary(info.as_ref(), bridge.as_ref(), udp67.as_deref());
     let storage_warning = info
         .as_ref()
@@ -517,6 +571,7 @@ pub fn report_text(containers: bool) -> io::Result<String> {
         crash_reports: crash_reports_on(),
         created: SystemTime::now(),
         containers: containers.then(container_lines),
+        vm_memory,
         vm_network,
         storage_warning,
     };
@@ -1002,7 +1057,7 @@ mod tests {
         std::fs::write(state.join("crashes/1792700000-ui.sent.txt"), "Kiri crash report\nMessage:  older\n").unwrap();
         std::fs::write(reports.join("kiri-2026-10-28-094107.ips"), format!("{{\"app_name\":\"kiri\",\"crashReporterKey\":\"ABCD-1234\"}}\n{{\"procPath\":\"{h}/Applications/Kiri.app\"}}")).unwrap();
         std::fs::write(reports.join("Safari-2026-10-28-094107.ips"), "not ours").unwrap();
-        let facts = Facts { engine: "not running".into(), crash_reports: false, created: UNIX_EPOCH + Duration::from_secs(1_792_800_000), containers: Some("web  nginx:alpine  Up 2 hours\n".into()), vm_network: None, storage_warning: None };
+        let facts = Facts { engine: "not running".into(), crash_reports: false, created: UNIX_EPOCH + Duration::from_secs(1_792_800_000), containers: Some("web  nginx:alpine  Up 2 hours\n".into()), vm_memory: None, vm_network: None, storage_warning: None };
         let redactor = Redactor::new(Some(h.clone()), Vec::new());
         let text = assemble(&home, &state, &facts, &redactor);
 
@@ -1119,7 +1174,7 @@ mod tests {
         let state = home.join(".kiri");
         std::fs::create_dir_all(state.join("logs")).unwrap();
         std::fs::write(state.join("logs/guest-console.log"), "kiri-init: DHCP did not answer; configured eth0 statically as 192.168.64.2/24 via 192.168.64.1 from host\n").unwrap();
-        let facts = Facts { engine: "running".into(), crash_reports: false, created: UNIX_EPOCH + Duration::from_secs(1_792_800_000), containers: None, vm_network: Some(summary), storage_warning: Some("Kiri's WSL2 disk (ext4.vhdx) was remounted read-only by Linux (emergency_ro)".into()) };
+        let facts = Facts { engine: "running".into(), crash_reports: false, created: UNIX_EPOCH + Duration::from_secs(1_792_800_000), containers: None, vm_memory: None, vm_network: Some(summary), storage_warning: Some("Kiri's WSL2 disk (ext4.vhdx) was remounted read-only by Linux (emergency_ro)".into()) };
         let text = assemble(&home, &state, &facts, &Redactor::new(Some(home.display().to_string()), Vec::new()));
         assert!(text.contains("Storage:  Kiri's WSL2 disk (ext4.vhdx) was remounted read-only by Linux (emergency_ro)"), "{text}");
         assert!(text.contains("VM uplink: static fallback on bridge100") && text.contains("Host UDP port 67: kavd (pid 412)"), "{text}");
@@ -1142,6 +1197,48 @@ mod tests {
             resolve_out_path(Some(PathBuf::from("/tmp/kiri-report.txt")), Some(&wsl)).unwrap(),
             PathBuf::from("/tmp/kiri-report.txt")
         );
+    }
+
+    #[test]
+    fn report_includes_vm_memory_and_balloon_reason_when_awake() {
+        let mib = 1u64 << 20;
+        let awake_info = json!({
+            "KiriVmAwake": true,
+            "KiriMemoryCeiling": 6144 * mib,
+            "KiriMemoryTarget": 4630 * mib,
+            "KiriMemoryBalloon": 1514 * mib,
+            "KiriMemoryUsed": 2500 * mib,
+            "KiriMemoryAvailable": 3050 * mib,
+            "KiriMemoryCommitted": 9800 * mib,
+            "KiriMemoryStall": 0.0,
+            "KiriOomKills": 0,
+            "KiriMemoryReason": "live_usage"
+        });
+        let summary = vm_memory_summary(Some(&awake_info)).expect("awake macOS VM produces memory summary");
+        assert!(summary.contains("ceiling 6144 MiB, target 4630 MiB, balloon 1514 MiB"), "{summary}");
+        assert!(summary.contains("used 2500 MiB, available 3050 MiB, committed 9800 MiB"), "{summary}");
+        assert!(summary.contains("stall 0.00%, oom 0 (reason: live_usage)"), "{summary}");
+
+        // Asleep VMs and non-balloon Linux/WSL hosts omit the balloon line.
+        assert_eq!(vm_memory_summary(Some(&json!({"KiriVmAwake": false, "KiriMemoryReason": "asleep"}))), None);
+        assert_eq!(vm_memory_summary(Some(&json!({"KiriVmAwake": true, "KiriMemoryCeiling": 8192 * mib}))), None);
+
+        let home = temp_home("vm-mem");
+        let state = home.join(".kiri");
+        std::fs::create_dir_all(state.join("logs")).unwrap();
+        let facts = Facts {
+            engine: "running".into(),
+            crash_reports: false,
+            created: UNIX_EPOCH + Duration::from_secs(1_792_800_000),
+            containers: None,
+            vm_memory: Some(summary),
+            vm_network: None,
+            storage_warning: None,
+        };
+        let text = assemble(&home, &state, &facts, &Redactor::new(Some(home.display().to_string()), Vec::new()));
+        assert!(text.contains("Memory:   ceiling 6144 MiB, target 4630 MiB, balloon 1514 MiB"), "{text}");
+        assert!(text.contains("(reason: live_usage)"), "{text}");
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
 

@@ -715,7 +715,7 @@ fn http_agent_for(url: &str) -> ureq::Agent {
     if let Some(p) = crate::daemon::proxy::ureq_for_url(url) {
         cfg = cfg.proxy(p);
     }
-    cfg.build().into()
+    kiri_image::agent_from_config(cfg.build())
 }
 
 fn is_loopback_http(url: &str) -> bool {

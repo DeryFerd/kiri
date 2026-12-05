@@ -123,6 +123,16 @@ impl Arch {
         if self.native() { base.join(p).join("kiri") } else { base.join(self.host_target()).join(p).join("kiri") }
     }
 
+    fn socket_helper_bin(self, root: &Path, profile: Profile) -> PathBuf {
+        let base = target_dir(root);
+        let p = profile.dir();
+        if self.native() {
+            base.join(p).join("kiri-docker-socket")
+        } else {
+            base.join(self.host_target()).join(p).join("kiri-docker-socket")
+        }
+    }
+
     fn native(self) -> bool {
         (self == Arch::X86_64) == cfg!(target_arch = "x86_64")
     }
@@ -480,11 +490,15 @@ fn host(root: &Path, arch: Arch, profile: Profile) -> io::Result<()> {
     }
     run(&mut build)?;
     let bin = arch.host_bin(root, profile);
+    let socket_helper = arch.socket_helper_bin(root, profile);
     if cfg!(target_os = "macos") {
         // Virtualization.framework refuses to start a VM without this entitlement.
         run(Command::new("codesign").args(["--force", "--sign", "-", "--entitlements"])
             .arg(root.join("crates/kiri/kiri.entitlements"))
             .arg(&bin))?;
+        run(Command::new("codesign")
+            .args(["--force", "--sign", "-", "--identifier", "dev.kiri.docker-socket"])
+            .arg(&socket_helper))?;
     }
     println!("{} ({} KiB)", bin.display(), fs::metadata(&bin)?.len() / 1024);
     Ok(())
@@ -1014,13 +1028,15 @@ fn app(root: &Path, arch: Arch, lite: bool, profile: Profile) -> io::Result<Path
     let _ = fs::remove_dir_all(&app);
     let contents = app.join("Contents");
     let (macos, res) = (contents.join("MacOS"), contents.join("Resources"));
-    for d in [&macos, &res.join("guest")] {
+    for d in [&macos, &res.join("guest"), &res.join("bin")] {
         fs::create_dir_all(d)?;
     }
     if !lite {
         fs::create_dir_all(res.join("bin/cli-plugins"))?;
     }
     fs::copy(arch.host_bin(root, profile), macos.join("kiri"))?;
+    fs::copy(arch.socket_helper_bin(root, profile), res.join("bin/kiri-docker-socket"))?;
+    run(Command::new("chmod").arg("755").arg(res.join("bin/kiri-docker-socket")))?;
     // In Resources, not loose in Contents: codesign refuses a file there
     // ("code object is not signed at all ... In subcomponent: Contents/LICENSE").
     fs::copy(root.join("LICENSE"), res.join("LICENSE"))?;
@@ -1178,6 +1194,12 @@ fn app_dev(root: &Path, built: &Path, feature: Option<&str>) -> io::Result<()> {
 
     let identity = signing_identity();
     let entitlements = root.join("crates/kiri/kiri.entitlements");
+    let socket_helper = contents.join("Resources/bin/kiri-docker-socket");
+    if socket_helper.is_file() {
+        run(Command::new("codesign")
+            .args(["--force", "--sign", &identity, "--identifier", "dev.kiri.docker-socket"])
+            .arg(&socket_helper))?;
+    }
     for target in [exe, app.clone()] {
         run(Command::new("codesign").args(["--force", "--sign", &identity, "--entitlements"]).arg(&entitlements).arg(target))?;
     }
@@ -1241,6 +1263,11 @@ fn sign_app(root: &Path, app: &Path, arch: Arch, lite: bool, profile: Profile) -
     }
     if res.join("bin/kiri-forge").is_file() {
         run(sign(&identity, None).arg(res.join("bin/kiri-forge")))?;
+    }
+    if res.join("bin/kiri-docker-socket").is_file() {
+        run(sign(&identity, None)
+            .args(["--identifier", "dev.kiri.docker-socket"])
+            .arg(res.join("bin/kiri-docker-socket")))?;
     }
     run(sign(&identity, Some(&root.join("crates/kiri/kiri.entitlements"))).arg(macos.join("kiri")))?;
     run(sign(&identity, Some(&root.join("crates/kiri/kiri.entitlements"))).arg(app))?;

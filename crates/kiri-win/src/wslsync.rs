@@ -455,6 +455,7 @@ pub fn wsl_engine_enable_script(root: &str) -> String {
     let etc_wsl = sh_quote(&format!("{root}/etc/wsl.conf"));
     let var_run = sh_quote(&format!("{root}/var/run"));
     let run_dir = sh_quote(&format!("{root}/run"));
+    let no_sock = sh_quote(&format!("{root}/etc/kiri/no-docker-sock"));
     let kiri_bin = sh_quote(&format!("{root}/usr/local/bin/kiri"));
     let daemon_home = sh_quote(&format!("{root}/var/lib/kiri-daemon"));
     let host_prefix = sh_quote(root);
@@ -495,6 +496,7 @@ pub fn wsl_engine_enable_script(root: &str) -> String {
              [ -S {cont_sock} ] && setfacl -m \"u:$uname:rw\" {cont_sock} 2>/dev/null || true; \
            fi; \
          fi; \
+         rm -f {no_sock}; \
          vr={var_run}; mkdir -p \"$vr\" || exit 1; \
          busy=0; \
          if [ -S \"$vr/docker.sock\" ] && [ ! -L \"$vr/docker.sock\" ]; then \
@@ -544,14 +546,20 @@ pub fn wsl_engine_disable_script(root: &str) -> String {
     let sock_target = sh_quote(&format!("{root}/run/kiri/docker.sock"));
     let var_run = sh_quote(&format!("{root}/var/run"));
     let run_dir = sh_quote(&format!("{root}/run"));
+    let etc_kiri = sh_quote(&format!("{root}/etc/kiri"));
+    let no_sock = sh_quote(&format!("{root}/etc/kiri/no-docker-sock"));
     let kiri_cli = sh_quote(&format!("{root}/usr/local/lib/kiri/cli"));
     let local_bin = sh_quote(&format!("{root}/usr/local/bin"));
     let local_plugins = sh_quote(&format!("{root}/usr/local/lib/docker/cli-plugins"));
     format!(
         "export PATH=\"$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin\"; \
+         mkdir -p {etc_kiri} && : > {no_sock}; \
          for d in {var_run} {run_dir}; do \
-           if [ -L \"$d/docker.sock\" ] && [ \"$(readlink \"$d/docker.sock\" 2>/dev/null)\" = {sock_target} ]; then \
-             rm -f \"$d/docker.sock\"; \
+           if [ -L \"$d/docker.sock\" ]; then \
+             t=$(readlink \"$d/docker.sock\" 2>/dev/null || true); \
+             if [ \"$t\" = {sock_target} ] || [ \"$t\" = /run/kiri/docker.sock ]; then \
+               rm -f \"$d/docker.sock\"; \
+             fi; \
            fi; \
          done; \
          kc={kiri_cli}; \
@@ -1063,13 +1071,34 @@ mod tests {
         assert!(ctx_json.contains(&format!("unix://{root_str}/run/kiri/docker.sock")), "{ctx_json}");
         assert!(String::from_utf8_lossy(&std::fs::read(&cli_log).unwrap()).contains("install-cli --if-missing --managed --root"));
 
-        // Disabling removes `/var/run/docker.sock`, `/run/docker.sock` and managed CLI links.
+        // Disabling writes `/etc/kiri/no-docker-sock` and removes `/var/run/docker.sock`, `/run/docker.sock` and managed CLI links.
         let disable = wsl_engine_disable_script(&root_str);
         let out = Command::new("sh").args(["-c", &disable]).env("PATH", &path).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(root.join("etc/kiri/no-docker-sock").is_file(), "disable must write /etc/kiri/no-docker-sock");
         assert!(std::fs::symlink_metadata(root.join("var/run/docker.sock")).is_err());
         assert!(std::fs::symlink_metadata(root.join("run/docker.sock")).is_err());
         assert!(std::fs::symlink_metadata(root.join("usr/local/bin/docker")).is_err());
+
+        // Simulating `kiri.service` `ExecStartPost` on restart while `/etc/kiri/no-docker-sock` exists
+        // must NOT re-create `/run/docker.sock`, and re-enabling clears the marker and restores links.
+        let start_post = wsl_unit
+            .lines()
+            .find_map(|l| l.strip_prefix("ExecStartPost=-/bin/sh -c '").and_then(|r| r.strip_suffix('\'')))
+            .expect("ExecStartPost shell snippet")
+            .replace("$$", "$")
+            .replace("/etc/kiri/no-docker-sock", &root.join("etc/kiri/no-docker-sock").to_string_lossy())
+            .replace("/run/docker.sock", &root.join("run/docker.sock").to_string_lossy())
+            .replace("/run/kiri/docker.sock", &root.join("run/kiri/docker.sock").to_string_lossy());
+        assert!(Command::new("sh").args(["-c", &start_post]).output().unwrap().status.success());
+        assert!(
+            std::fs::symlink_metadata(root.join("run/docker.sock")).is_err(),
+            "ExecStartPost must respect /etc/kiri/no-docker-sock across service restarts"
+        );
+        assert!(Command::new("sh").args(["-c", &enable]).env("PATH", &path).output().unwrap().status.success());
+        assert!(!root.join("etc/kiri/no-docker-sock").exists(), "enable must clear /etc/kiri/no-docker-sock");
+        assert_eq!(std::fs::read_link(root.join("run/docker.sock")).unwrap(), root.join("run/kiri/docker.sock"));
+        assert!(Command::new("sh").args(["-c", &disable]).env("PATH", &path).output().unwrap().status.success());
 
         // A live native `dockerd` socket is never overwritten by enable or removed by disable.
         let live_sock = root.join("var/run/docker.sock");

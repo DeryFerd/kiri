@@ -1196,6 +1196,9 @@ fn upper_job(conn: &mut fs::File, spec: &CopySpec<'_>, running: &[(&str, libc::p
 fn import_upper(mut reader: impl Read, base: &Path) -> io::Result<()> {
     let upper = base.join("upper");
     let staging = base.join("upper.import");
+    if let Some(containers_dir) = base.parent() {
+        super::rmtree::drain_trash_for_space(containers_dir, super::rmtree::LOW_SPACE_TRASH_THRESHOLD, false);
+    }
     fs::create_dir_all(base)?;
     match super::rmtree::remove_tree(&staging) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -1532,6 +1535,7 @@ fn layer_unpack(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::
         }
         return reply_error(conn, "dropped: the layer's diff_id is not the image's");
     }
+    super::rmtree::drain_trash_for_space(&paths.layers, super::rmtree::LOW_SPACE_TRASH_THRESHOLD, false);
     let unpacked = super::layers::unpack_streamed(&mut chunks, digest, media_type, &paths.layers);
     // Whatever happened, the rest of the blob is read, so the answer lines
     // up; a host that went away leaves nothing behind.
@@ -1558,6 +1562,9 @@ fn layer_unpack(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::
         Ok(()) => done(conn),
         Err(e) => {
             let _ = super::rmtree::remove_all(&folder);
+            if super::rmtree::is_enospc(&e) {
+                super::rmtree::drain_trash_for_space(&paths.layers, 0, true);
+            }
             reply_error(conn, &kiri_proto::fmt_err_chain(&e))
         }
     }

@@ -158,7 +158,7 @@ impl Guest {
             memory_mib: 0,
             kernel: PathBuf::new(),
             initrd: agent_binary(),
-            cmdline: String::new(),
+            cmdline: crate::daemon::mirror::port().map(|p| format!("kiri.mirror_port={p}")).unwrap_or_default(),
             console: console_output(opts)?,
             agent_port: kiri_proto::HOST_PORT,
             disk: if opts.data_disk { linux_agent_data()? } else { None },

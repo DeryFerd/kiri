@@ -75,7 +75,7 @@ fn fetch(url: &str) -> io::Result<Vec<u8>> {
     if let Some(p) = crate::daemon::proxy::ureq_for_url(url) {
         cfg = cfg.proxy(p);
     }
-    let agent: ureq::Agent = cfg.build().into();
+    let agent = kiri_image::agent_from_config(cfg.build());
     agent.get(url).call().map_err(io::Error::other)?.body_mut().with_config().limit(MAX_IMAGE).read_to_vec().map_err(io::Error::other)
 }
 

@@ -36,6 +36,141 @@ const MEMORY_DEADBAND: u64 = 64 << 20;
 const SHRINK_COOLDOWN: Duration = Duration::from_secs(60);
 const WS_PEAK_DECAY_INTERVAL: Duration = Duration::from_secs(5);
 const WS_PEAK_DECAY_STEP: u64 = 64 << 20;
+const BALLOON_LOG_STEP: u64 = 1 << 30;
+const BALLOON_LOG_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Why the macOS memory balloon target sits at its current value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BalloonReason {
+    Boot,
+    Asleep,
+    Disabled,
+    MemoryKill,
+    PsiStall,
+    DemandGrowth,
+    Ceiling,
+    Cooldown,
+    WsDecay,
+    DeflationLag,
+    Reclaim,
+    LiveUsage,
+    ActiveFloor,
+    IdleFloor,
+    MemoryMin,
+}
+
+impl BalloonReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            BalloonReason::Boot => "boot",
+            BalloonReason::Asleep => "asleep",
+            BalloonReason::Disabled => "disabled",
+            BalloonReason::MemoryKill => "memory_kill",
+            BalloonReason::PsiStall => "psi_stall",
+            BalloonReason::DemandGrowth => "demand_growth",
+            BalloonReason::Ceiling => "ceiling",
+            BalloonReason::Cooldown => "cooldown",
+            BalloonReason::WsDecay => "ws_decay",
+            BalloonReason::DeflationLag => "deflation_lag",
+            BalloonReason::Reclaim => "reclaim",
+            BalloonReason::LiveUsage => "live_usage",
+            BalloonReason::ActiveFloor => "active_floor",
+            BalloonReason::IdleFloor => "idle_floor",
+            BalloonReason::MemoryMin => "memory_min",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryStatus {
+    pub balloon_bytes: Option<u64>,
+    pub committed_bytes: Option<u64>,
+    pub reason: Option<BalloonReason>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BalloonLogSnapshot {
+    reason: BalloonReason,
+    target: u64,
+    at: std::time::Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BalloonStatusTracker {
+    balloon_bytes: Option<u64>,
+    committed_bytes: Option<u64>,
+    reason: Option<BalloonReason>,
+    last_log: Option<BalloonLogSnapshot>,
+}
+
+impl BalloonStatusTracker {
+    fn for_boot(balloon_enabled: bool) -> Self {
+        Self {
+            balloon_bytes: cfg!(target_os = "macos").then_some(0),
+            committed_bytes: None,
+            reason: cfg!(target_os = "macos").then_some(if balloon_enabled { BalloonReason::Boot } else { BalloonReason::Disabled }),
+            last_log: None,
+        }
+    }
+
+    fn asleep() -> Self {
+        Self {
+            balloon_bytes: None,
+            committed_bytes: None,
+            reason: cfg!(target_os = "macos").then_some(BalloonReason::Asleep),
+            last_log: None,
+        }
+    }
+
+    fn snapshot(self) -> MemoryStatus {
+        MemoryStatus {
+            balloon_bytes: self.balloon_bytes,
+            committed_bytes: self.committed_bytes,
+            reason: self.reason,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BalloonLogEvent {
+    reason: BalloonReason,
+    prev_target: u64,
+    target: u64,
+    ceiling: u64,
+    balloon: Option<u64>,
+    used: u64,
+    avail: u64,
+    committed: Option<u64>,
+    active_containers: usize,
+}
+
+fn should_log_balloon(prev: Option<BalloonLogSnapshot>, reason: BalloonReason, target: u64, now: std::time::Instant) -> bool {
+    let Some(prev) = prev else {
+        return reason != BalloonReason::Boot && reason != BalloonReason::Asleep;
+    };
+    if reason != prev.reason || target > prev.target {
+        return true;
+    }
+    target != prev.target
+        && (target.abs_diff(prev.target) >= BALLOON_LOG_STEP
+            || now.saturating_duration_since(prev.at) >= BALLOON_LOG_INTERVAL)
+}
+
+fn emit_balloon_log(ev: BalloonLogEvent) {
+    let committed_mib = ev.committed.map_or_else(|| "n/a".to_owned(), |c| (c >> 20).to_string());
+    crate::diag::info!(
+        "balloon target",
+        reason = ev.reason.as_str(),
+        target_mib = ev.target >> 20,
+        prev_target_mib = ev.prev_target >> 20,
+        ceiling_mib = ev.ceiling >> 20,
+        balloon_mib = ev.balloon.unwrap_or(0) >> 20,
+        used_mib = ev.used >> 20,
+        avail_mib = ev.avail >> 20,
+        committed_mib = committed_mib,
+        containers = ev.active_containers,
+    );
+}
 
 /// Proportional `MemAvailable` headroom `H(C) = (C / 4).clamp(512 MiB, 2 GiB)`.
 fn memory_headroom(ceiling: u64) -> u64 {
@@ -91,6 +226,41 @@ struct MemorySample {
     ws_peak: u64,
 }
 
+struct TargetComputation {
+    next: Option<u64>,
+    uncapped_want: u64,
+    clamped_want: u64,
+    min_target: u64,
+}
+
+fn next_memory_target_detail(sample: MemorySample, policy: BalloonPolicy, target: u64) -> TargetComputation {
+    let _ = sample.committed_as;
+    let ceiling = policy.ceiling;
+    let headroom = policy.headroom();
+    let floor = policy.floor();
+    let u_live = live_memory_need(sample.used, sample.mem_total, sample.mem_available, sample.balloon, ceiling);
+    let need = u_live.max(sample.ws_peak);
+    let uncapped_want = need.saturating_add(headroom);
+    let clamped_want = uncapped_want.clamp(floor, ceiling);
+    let min_target = if sample.mem_total > 0 {
+        match sample.balloon {
+            Some(_) if sample.mem_available < headroom => target.min(ceiling),
+            Some(_) => 0,
+            None => target.min(ceiling).saturating_sub(sample.mem_available.saturating_sub(headroom)),
+        }
+    } else {
+        0
+    };
+    let want = clamped_want.max(min_target);
+    let next = if want < target { want.max(target.saturating_sub(MEMORY_SHRINK_STEP)) } else { want };
+    TargetComputation {
+        next: (next.abs_diff(target) >= MEMORY_DEADBAND).then_some(next),
+        uncapped_want,
+        clamped_want,
+        min_target,
+    }
+}
+
 /// The balloon's next target, in bytes, or None to leave it.
 ///
 /// The guest keeps proportional `MemAvailable` headroom `H(C)` beyond
@@ -109,26 +279,9 @@ struct MemorySample {
 /// `grow_memory()`, before the balloon finishes deflating, or with an older
 /// agent that reports no balloon size), `target` is never shrunk. Shrinks in
 /// 128 MiB steps, so the guest's caches go gradually, and grows at once.
+#[cfg(test)]
 fn next_memory_target(sample: MemorySample, policy: BalloonPolicy, target: u64) -> Option<u64> {
-    let _ = sample.committed_as;
-    let ceiling = policy.ceiling;
-    let headroom = policy.headroom();
-    let floor = policy.floor();
-    let u_live = live_memory_need(sample.used, sample.mem_total, sample.mem_available, sample.balloon, ceiling);
-    let need = u_live.max(sample.ws_peak);
-    let want = need.saturating_add(headroom).clamp(floor, ceiling);
-    let want = if sample.mem_total > 0 {
-        let min_target = match sample.balloon {
-            Some(_) if sample.mem_available < headroom => target.min(ceiling),
-            Some(_) => 0,
-            None => target.min(ceiling).saturating_sub(sample.mem_available.saturating_sub(headroom)),
-        };
-        want.max(min_target)
-    } else {
-        want
-    };
-    let next = if want < target { want.max(target.saturating_sub(MEMORY_SHRINK_STEP)) } else { want };
-    (next.abs_diff(target) >= MEMORY_DEADBAND).then_some(next)
+    next_memory_target_detail(sample, policy, target).next
 }
 
 /// How much memory the guest holds, in bytes, from a `Stats` sample.
@@ -169,6 +322,7 @@ struct BalloonState {
     ws_peak: u64,
     hold_until: Option<std::time::Instant>,
     last_decay: Option<std::time::Instant>,
+    last_reason: Option<BalloonReason>,
 }
 
 impl BalloonState {
@@ -178,8 +332,15 @@ impl BalloonState {
         self.ws_peak = 0;
         self.hold_until = None;
         self.last_decay = None;
+        self.last_reason = None;
     }
 
+    #[cfg(test)]
+    fn reason(&self) -> Option<BalloonReason> {
+        self.last_reason
+    }
+
+    #[cfg(test)]
     fn next_target_at(
         &mut self,
         stats: &kiri_proto::Stats,
@@ -189,6 +350,18 @@ impl BalloonState {
         pressure: bool,
         now: std::time::Instant,
     ) -> Option<u64> {
+        self.next_target_with_reason(stats, used, policy, target, pressure, now).0
+    }
+
+    fn next_target_with_reason(
+        &mut self,
+        stats: &kiri_proto::Stats,
+        used: u64,
+        policy: BalloonPolicy,
+        target: u64,
+        pressure: bool,
+        now: std::time::Instant,
+    ) -> (Option<u64>, BalloonReason) {
         let ceiling = policy.ceiling;
         let headroom = policy.headroom();
         let mem_total = stats.mem_total_kib.saturating_mul(1024);
@@ -288,16 +461,19 @@ impl BalloonState {
             committed_as,
             ws_peak: self.ws_peak,
         };
-        let next = next_memory_target(sample, policy, target);
+        let mut comp = next_memory_target_detail(sample, policy, target);
+        let raw_next = comp.next;
         let next = if legacy_fallback {
-            match (next, &self.pending) {
+            match (raw_next, &self.pending) {
                 (Some(n), Some(PendingFallback::Grow { .. })) if n > target => None,
                 (Some(n), Some(PendingFallback::Shrink { .. })) if n < target => None,
                 (next, _) => next,
             }
         } else {
-            next
+            raw_next
         };
+        let legacy_held = legacy_fallback && raw_next != next;
+        comp.next = next;
 
         if let Some(n) = next {
             if n > target {
@@ -319,8 +495,71 @@ impl BalloonState {
                 };
             }
         }
+        let reason = self.classify_reason(policy, target, pressure, external_grow, legacy_held, capped_live, comp, now);
+        self.last_reason = Some(reason);
         self.last_target = Some(next.unwrap_or(target));
-        next
+        (next, reason)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn classify_reason(
+        &self,
+        policy: BalloonPolicy,
+        target: u64,
+        pressure: bool,
+        external_grow: bool,
+        legacy_held: bool,
+        capped_live: u64,
+        comp: TargetComputation,
+        now: std::time::Instant,
+    ) -> BalloonReason {
+        let ceiling = policy.ceiling;
+        let floor = policy.floor();
+        if pressure {
+            return BalloonReason::PsiStall;
+        }
+        if external_grow {
+            return BalloonReason::DemandGrowth;
+        }
+        if legacy_held || (comp.clamped_want < target && comp.min_target > comp.clamped_want) {
+            return BalloonReason::DeflationLag;
+        }
+        if comp.next.is_some_and(|n| n > target) {
+            return BalloonReason::DemandGrowth;
+        }
+        let live_want = capped_live.saturating_add(policy.headroom()).clamp(floor, ceiling);
+        let settled = comp.next.unwrap_or(target);
+        let ws_holding = self.ws_peak > capped_live
+            && comp.clamped_want >= live_want.saturating_add(MEMORY_DEADBAND)
+            && settled >= live_want.saturating_add(MEMORY_DEADBAND);
+        if comp.next.is_some_and(|n| n < target) {
+            return if ws_holding && comp.clamped_want.saturating_add(MEMORY_SHRINK_STEP) >= target {
+                BalloonReason::WsDecay
+            } else {
+                BalloonReason::Reclaim
+            };
+        }
+        if ws_holding {
+            return if self.hold_until.is_some_and(|h| now < h) {
+                BalloonReason::Cooldown
+            } else {
+                BalloonReason::WsDecay
+            };
+        }
+        if settled >= ceiling && comp.uncapped_want >= ceiling {
+            return BalloonReason::Ceiling;
+        }
+        if comp.uncapped_want <= floor {
+            let base_floor = memory_floor(ceiling, policy.active_containers, 0);
+            return if policy.memory_min.min(ceiling) > base_floor {
+                BalloonReason::MemoryMin
+            } else if policy.active_containers > 0 {
+                BalloonReason::ActiveFloor
+            } else {
+                BalloonReason::IdleFloor
+            };
+        }
+        BalloonReason::LiveUsage
     }
 }
 
@@ -725,6 +964,12 @@ pub struct Spec {
     /// own WSL distro on `Caller::Host`), when created in WSL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wsl_distro: Option<String>,
+    /// SELinux process and mount labels (`ProcessLabel`, `MountLabel` in inspect)
+    /// assigned when the container was created on an SELinux host.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub process_label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mount_label: String,
 }
 
 /// Normalizes an ExposedPorts key (`"53"`, `"53/UDP"`, `"132/sctp"`) to
@@ -782,6 +1027,10 @@ pub struct Limits {
     pub cpu_period: u32,
     pub cpu_weight: u32,
     pub pids_max: u32,
+    /// With a zero guest limit, inspect returns 0 after an explicit reset
+    /// and null for a container created without a limit (including old records).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pids_limit_cleared: bool,
     #[serde(default)]
     pub shm_size: u64,
     /// `--cpu-shares` as asked for, which `inspect` reports back; the
@@ -792,13 +1041,19 @@ pub struct Limits {
     /// swap in bytes, -1 for no swap limit, 0 for none given.
     #[serde(default)]
     pub memory_swap: i64,
+    /// `--cpus` in nanoseconds (`HostConfig.NanoCpus`), 0 when CPU limits
+    /// were not set via `NanoCpus` or after `--cpu-quota=-1` clears it.
+    #[serde(default)]
+    pub nano_cpus: i64,
 }
 
 impl Limits {
+    pub fn pids_limit(&self) -> Option<u32> {
+        (self.pids_max != 0 || self.pids_limit_cleared).then_some(self.pids_max)
+    }
+
     pub fn nano_cpus(&self) -> i64 {
-        let nanos = i128::from(self.cpu_quota.max(0)) * 1_000_000_000;
-        let cpus = nanos.checked_div(i128::from(self.cpu_period)).unwrap_or(0);
-        i64::try_from(cpus).unwrap_or(i64::MAX)
+        self.nano_cpus
     }
 
     /// `HostConfig.MemorySwap` as Docker reports it: twice the memory limit
@@ -822,11 +1077,16 @@ impl Limits {
     }
 
     pub fn wire(&self) -> kiri_proto::Limits {
+        let (cpu_quota, cpu_period) = if self.nano_cpus > 0 {
+            ((self.nano_cpus / 10_000) as u64, 100_000)
+        } else {
+            // The guest represents unlimited CPU time as zero.
+            (self.cpu_quota.max(0) as u64, self.cpu_period)
+        };
         kiri_proto::Limits {
             memory_max: self.memory_max,
-            // The guest represents unlimited CPU time as zero.
-            cpu_quota: self.cpu_quota.max(0) as u64,
-            cpu_period: self.cpu_period,
+            cpu_quota,
+            cpu_period,
             cpu_weight: self.cpu_weight,
             pids_max: self.pids_max,
             shm_size: self.shm_size,
@@ -912,8 +1172,8 @@ impl Spec {
     }
 
     /// The guest's `opts` lines for its start: [`Self::guest_opts`], and the
-    /// AppArmor profile on a Linux host that confines containers (an error
-    /// when the profile it needs is not loaded).
+    /// AppArmor profile or SELinux labels on a Linux host that confines
+    /// containers (an error when the AppArmor profile it needs is not loaded).
     pub fn start_opts(&self, net_host: bool) -> Result<Vec<String>, Error> {
         let mut lines = self.guest_opts(net_host)?;
         let host = super::apparmor::host();
@@ -923,13 +1183,24 @@ impl Spec {
                 lines.push(super::apparmor::guest_line(&p));
             }
         }
+        if !self.process_label.is_empty() {
+            lines.push(super::selinux::guest_process_line(&self.process_label));
+        }
+        if !self.mount_label.is_empty() {
+            lines.push(super::selinux::guest_mount_line(&self.mount_label));
+            if let Some(shared) = super::selinux::shared_from_mount(&self.mount_label)
+                .or_else(|| super::selinux::shared_file_label().map(str::to_owned))
+            {
+                lines.push(super::selinux::guest_shared_line(&shared));
+            }
+        }
         Ok(lines)
     }
 
     /// The guest's `opts` lines for an exec: the container's ulimits and
-    /// groups, and its AppArmor profile. Never unconfined by mistake: a
-    /// profile that cannot be worked out is asked for as the default, which
-    /// the guest then refuses if it is not loaded.
+    /// groups, and its AppArmor profile and SELinux process label. Never
+    /// unconfined by mistake: an AppArmor profile that cannot be worked out is
+    /// asked for as the default, which the guest then refuses if not loaded.
     pub fn exec_opts(&self) -> Vec<String> {
         let mut lines = self.guest_opts(false).unwrap_or_default();
         let host = super::apparmor::host();
@@ -939,6 +1210,9 @@ impl Spec {
                 Ok(Some(p)) => lines.push(super::apparmor::guest_line(&p)),
                 Err(_) => lines.push(super::apparmor::guest_line(super::apparmor::DEFAULT_PROFILE)),
             }
+        }
+        if !self.process_label.is_empty() {
+            lines.push(super::selinux::guest_process_line(&self.process_label));
         }
         lines
     }
@@ -2130,6 +2404,7 @@ pub struct Engine {
     /// loop refreshes its shrink cooldown even when `target == ceiling`.
     pressure_events: std::sync::atomic::AtomicU64,
     memory_target: Mutex<u64>,
+    memory_status: Mutex<BalloonStatusTracker>,
     /// What the guest last used, in bytes (0 while asleep): the balloon's
     /// measure, without the pages the balloon itself holds.
     memory_used: std::sync::atomic::AtomicU64,
@@ -2343,6 +2618,7 @@ impl Engine {
             memory_min: std::sync::atomic::AtomicU64::new(memory_min_bytes(ceiling)),
             pressure_events: std::sync::atomic::AtomicU64::new(0),
             memory_target: Mutex::new(ceiling),
+            memory_status: Mutex::new(BalloonStatusTracker::asleep()),
             memory_used: std::sync::atomic::AtomicU64::new(0),
             mem_available_kib: std::sync::atomic::AtomicU64::new(0),
             memory_stall: std::sync::atomic::AtomicU64::new(0),
@@ -2450,6 +2726,13 @@ impl Engine {
             out.push(w.to_owned());
         }
         out
+    }
+
+    /// Publishes the build image mirror's port to a running Linux host agent.
+    pub fn write_mirror_port(&self, port: u16) {
+        if let Some(vm) = self.awake() {
+            vm.write_mirror_port(port);
+        }
     }
 
     /// The running VM's uplink status for `/info` and `kiri diag report`.
@@ -2662,6 +2945,7 @@ impl Engine {
             vm.retain_layers(&layers)?;
         }
         *self.memory_target.lock().unwrap_or_else(|e| e.into_inner()) = ceiling;
+        *self.memory_status.lock().unwrap_or_else(|e| e.into_inner()) = BalloonStatusTracker::for_boot(balloon);
         self.sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
         self.lock().vm_booted_at = Some(std::time::Instant::now());
         #[cfg(target_os = "macos")]
@@ -3082,6 +3366,7 @@ impl Engine {
         self.memory_used.store(0, std::sync::atomic::Ordering::Relaxed);
         self.mem_available_kib.store(0, std::sync::atomic::Ordering::Relaxed);
         self.memory_stall.store(0, std::sync::atomic::Ordering::Relaxed);
+        *self.memory_status.lock().unwrap_or_else(|e| e.into_inner()) = BalloonStatusTracker::asleep();
         vm.shutdown();
         // Let the guest flush its disk and power off before the VM is dropped.
         if let Err(e) = vm.retire() {
@@ -3575,6 +3860,7 @@ impl Engine {
                     }
                     st.health.insert(c.id.clone(), HealthRun { health, epoch: 0, monitoring: false });
                 }
+                super::selinux::reserve_container_labels(&c.spec.process_label, &c.spec.mount_label);
                 if comes_back(&c) {
                     // Pending until it starts, also while held: a stop in the meantime cancels it.
                     c.restart_pending = true;
@@ -3867,6 +4153,7 @@ impl Engine {
                     let mut removed_layers = Vec::new();
                     if remove {
                         if let Some(c) = st.containers.remove(id) {
+                            super::selinux::release_container_labels(&c.spec.process_label, &c.spec.mount_label);
                             anon = c.spec.anon_volumes;
                             removed_log = Some(c.log);
                             removed_layers = c.layers;
@@ -4016,6 +4303,10 @@ impl Engine {
                 self.k8s_fwd.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 self.k8s_routes.lock().unwrap_or_else(|e| e.into_inner()).take();
                 *self.uplink.lock().unwrap_or_else(|e| e.into_inner()) = serde_json::Value::Null;
+                self.memory_used.store(0, std::sync::atomic::Ordering::Relaxed);
+                self.mem_available_kib.store(0, std::sync::atomic::Ordering::Relaxed);
+                self.memory_stall.store(0, std::sync::atomic::Ordering::Relaxed);
+                *self.memory_status.lock().unwrap_or_else(|e| e.into_inner()) = BalloonStatusTracker::asleep();
                 super::ports::set_shared_nat_active(None);
                 self.changed.notify_all();
                 match end {
@@ -4050,8 +4341,30 @@ impl Engine {
         self.memory_min.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    fn update_balloon_log(&self, mut ev: BalloonLogEvent, now: std::time::Instant) -> Option<BalloonLogEvent> {
+        let mut status = self.memory_status.lock().unwrap_or_else(|e| e.into_inner());
+        if ev.balloon.is_some() {
+            status.balloon_bytes = ev.balloon;
+        } else {
+            ev.balloon = Some(status.balloon_bytes.unwrap_or_else(|| ev.ceiling.saturating_sub(ev.target)));
+        }
+        if ev.committed.is_some() {
+            status.committed_bytes = ev.committed;
+        } else {
+            ev.committed = status.committed_bytes;
+        }
+        status.reason = Some(ev.reason);
+        if should_log_balloon(status.last_log, ev.reason, ev.target, now) {
+            status.last_log = Some(BalloonLogSnapshot { reason: ev.reason, target: ev.target, at: now });
+            Some(ev)
+        } else {
+            None
+        }
+    }
+
     /// Updates memory telemetry from a guest `Stats` sample and, when
     /// `apply_balloon` is true, computes and applies the next balloon target.
+    #[allow(clippy::too_many_arguments)]
     fn record_balloon_stats(
         &self,
         balloon_state: &mut BalloonState,
@@ -4062,21 +4375,72 @@ impl Engine {
         now: std::time::Instant,
         set_target: impl FnOnce(u64),
     ) {
-        let mut target = self.memory_target.lock().unwrap_or_else(|e| e.into_inner());
         let ceiling = self.ceiling();
-        let used = estimate_used(stats, ceiling, *target, if cfg!(target_os = "macos") { 0 } else { self_rss() });
-        self.memory_used.store(used, std::sync::atomic::Ordering::Relaxed);
-        self.mem_available_kib.store(stats.mem_available_kib, std::sync::atomic::Ordering::Relaxed);
-        self.memory_stall.store(stats.mem_stall, std::sync::atomic::Ordering::Relaxed);
-        self.oom_kills.store(stats.oom_kills, std::sync::atomic::Ordering::Relaxed);
-        if !apply_balloon {
-            balloon_state.reset();
-            return;
-        }
-        let policy = BalloonPolicy { ceiling, active_containers, memory_min: self.memory_min() };
-        if let Some(next) = balloon_state.next_target_at(stats, used, policy, *target, pressure, now) {
-            *target = next;
-            set_target(next);
+        let avail = stats.mem_available_kib.saturating_mul(1024);
+        let live_balloon = stats.mem_balloon_kib.map(|k| k.saturating_mul(1024));
+        let committed = stats.mem_committed_kib.map(|k| k.saturating_mul(1024));
+        let (used, log_event) = {
+            let mut target = self.memory_target.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_target = *target;
+            let used = estimate_used(stats, ceiling, prev_target, if cfg!(target_os = "macos") { 0 } else { self_rss() });
+            self.memory_used.store(used, std::sync::atomic::Ordering::Relaxed);
+            self.mem_available_kib.store(stats.mem_available_kib, std::sync::atomic::Ordering::Relaxed);
+            self.memory_stall.store(stats.mem_stall, std::sync::atomic::Ordering::Relaxed);
+            self.oom_kills.store(stats.oom_kills, std::sync::atomic::Ordering::Relaxed);
+            if !apply_balloon {
+                balloon_state.reset();
+                let log_event = if cfg!(target_os = "macos") {
+                    self.update_balloon_log(
+                        BalloonLogEvent {
+                            reason: BalloonReason::Disabled,
+                            prev_target,
+                            target: prev_target,
+                            ceiling,
+                            balloon: Some(live_balloon.unwrap_or(0)),
+                            used,
+                            avail,
+                            committed,
+                            active_containers,
+                        },
+                        now,
+                    )
+                } else {
+                    let mut status = self.memory_status.lock().unwrap_or_else(|e| e.into_inner());
+                    status.balloon_bytes = None;
+                    status.committed_bytes = committed;
+                    status.reason = None;
+                    None
+                };
+                (used, log_event)
+            } else {
+                let policy = BalloonPolicy { ceiling, active_containers, memory_min: self.memory_min() };
+                let (next, reason) = balloon_state.next_target_with_reason(stats, used, policy, prev_target, pressure, now);
+                if let Some(next) = next {
+                    *target = next;
+                    set_target(next);
+                }
+                let final_target = *target;
+                let balloon_bytes = live_balloon.unwrap_or_else(|| ceiling.saturating_sub(final_target));
+                let log_event = self.update_balloon_log(
+                    BalloonLogEvent {
+                        reason,
+                        prev_target,
+                        target: final_target,
+                        ceiling,
+                        balloon: Some(balloon_bytes),
+                        used,
+                        avail,
+                        committed,
+                        active_containers,
+                    },
+                    now,
+                );
+                (used, log_event)
+            }
+        };
+        let _ = used;
+        if let Some(ev) = log_event {
+            emit_balloon_log(ev);
         }
     }
 
@@ -4120,15 +4484,40 @@ impl Engine {
         if !cfg!(target_os = "macos") || !self.balloon_enabled() {
             return;
         }
-        // Take `link` before `memory_target`, matching `start_balloon`.
+        // Take `link` and `active_containers` before `memory_target`, matching `start_balloon`.
         let vm = self.awake();
-        let mut target = self.memory_target.lock().unwrap_or_else(|e| e.into_inner());
-        let next = target.saturating_add(MEMORY_GROW).min(self.ceiling());
-        if next != *target {
-            *target = next;
-            if let Some(vm) = vm {
-                vm.set_memory_target(next);
+        let active_containers = self.active_containers();
+        let ceiling = self.ceiling();
+        let used = self.memory_used();
+        let avail = self.mem_available_kib.load(std::sync::atomic::Ordering::Relaxed).saturating_mul(1024);
+        let now = std::time::Instant::now();
+        let log_event = {
+            let mut target = self.memory_target.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = *target;
+            let next = prev.saturating_add(MEMORY_GROW).min(ceiling);
+            if next != prev {
+                *target = next;
+                if let Some(vm) = vm {
+                    vm.set_memory_target(next);
+                }
             }
+            self.update_balloon_log(
+                BalloonLogEvent {
+                    reason: BalloonReason::PsiStall,
+                    prev_target: prev,
+                    target: next,
+                    ceiling,
+                    balloon: None,
+                    used,
+                    avail,
+                    committed: None,
+                    active_containers,
+                },
+                now,
+            )
+        };
+        if let Some(ev) = log_event {
+            emit_balloon_log(ev);
         }
     }
 
@@ -4153,6 +4542,14 @@ impl Engine {
             if let Some(vm) = vm {
                 vm.set_memory_target(ceiling);
             }
+            let mut status = self.memory_status.lock().unwrap_or_else(|e| e.into_inner());
+            status.balloon_bytes = Some(0);
+            status.reason = Some(BalloonReason::MemoryKill);
+            status.last_log = Some(BalloonLogSnapshot {
+                reason: BalloonReason::MemoryKill,
+                target: ceiling,
+                at: std::time::Instant::now(),
+            });
             old
         };
         crate::diag::info!("balloon relieved for a memory kill", target_mib_old = old >> 20, target_mib = ceiling >> 20);
@@ -4231,6 +4628,16 @@ impl Engine {
     /// What Kiri's Linux holds now, in bytes; 0 while asleep.
     pub fn memory_used(&self) -> u64 {
         self.memory_used.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The guest's last `MemAvailable` in bytes; 0 while asleep.
+    pub fn memory_available_bytes(&self) -> u64 {
+        self.mem_available_kib.load(std::sync::atomic::Ordering::Relaxed).saturating_mul(1024)
+    }
+
+    /// Last recorded balloon size, guest `Committed_AS`, and balloon target reason.
+    pub fn memory_status(&self) -> MemoryStatus {
+        self.memory_status.lock().unwrap_or_else(|e| e.into_inner()).snapshot()
     }
 
     /// The share of the last 10 s the guest spent stalled on memory, in
@@ -4495,7 +4902,7 @@ impl Engine {
 
     /// Records a container and makes sure its layers are in the guest, so
     /// `start` has nothing left to do but run it.
-    pub fn create(&self, name: Option<String>, spec: Spec, image: &Image) -> Result<String, Error> {
+    pub fn create(&self, name: Option<String>, mut spec: Spec, image: &Image) -> Result<String, Error> {
         let _pin = self.pin_layers(image.layers.iter().map(|l| l.digest.as_str()));
         let _blob_pins = self.store.hold_image(image);
         if !image.layers.is_empty() {
@@ -4526,6 +4933,29 @@ impl Engine {
                 }
             },
         };
+        if spec.process_label.is_empty() && spec.mount_label.is_empty() {
+            let ipc_mode = spec.host_opts["IpcMode"].as_str().unwrap_or("");
+            let unconfined_by_mode = spec.privileged || ipc_mode == "host" || spec.pid_mode == "host";
+            let label_opts = super::selinux::parse_label_opts(&spec.security_opt).map_err(Error::BadRequest)?;
+            if let Some(donor_id) = ipc_mode.strip_prefix("container:")
+                && !label_opts.disabled
+                && !label_opts.has_process_override()
+                && label_opts.filetype.is_none()
+                && !unconfined_by_mode
+                && let Some(donor) = st.containers.get(donor_id)
+                && (!donor.spec.process_label.is_empty() || !donor.spec.mount_label.is_empty())
+            {
+                spec.process_label = donor.spec.process_label.clone();
+                spec.mount_label = donor.spec.mount_label.clone();
+                super::selinux::reserve_container_labels(&spec.process_label, &spec.mount_label);
+            } else {
+                let (proc_lbl, mnt_lbl) = super::selinux::labels_for(&spec.security_opt, unconfined_by_mode).map_err(Error::BadRequest)?;
+                spec.process_label = proc_lbl.unwrap_or_default();
+                spec.mount_label = mnt_lbl.unwrap_or_default();
+            }
+        } else {
+            super::selinux::reserve_container_labels(&spec.process_label, &spec.mount_label);
+        }
         st.containers.insert(
             id.clone(),
             Container {
@@ -4728,7 +5158,7 @@ impl Engine {
         // A bind source that is a link is followed again at every start, as
         // Docker does: re-pointing it between runs (a `current` release
         // link) mounts the new target; stale pre-fix mounts are refused here.
-        spec.mounts = match super::api::revalidate_and_refresh_mounts(self, &spec.mounts, &spec.mount_info) {
+        spec.mounts = match super::api::revalidate_and_refresh_mounts(self, &spec.mounts, &spec.mount_info, !spec.mount_label.is_empty()) {
             Ok(m) => m,
             Err(e) => {
                 self.fail_start(&id, &spec, &e);
@@ -5043,6 +5473,9 @@ impl Engine {
         if let Err(e) = started {
             let e = self.map_guest_rofs_io(e, false);
             crate::diag::warn!("container did not start", id = &id[..12], image = spec.image, error = e);
+            let msg = kiri_proto::fmt_err_chain(&e);
+            let oci_refused = msg.starts_with("unable to start container process: ");
+            let user_refused = msg.starts_with("unable to find user ") || msg.starts_with("unable to find group ");
             match gate.0.cancelled_by() {
                 // Docker refuses a start that a removal got to first before
                 // the start touches the container: its exit code stays 0,
@@ -5051,9 +5484,28 @@ impl Engine {
                 // A stuck start that a stop or kill ended: its first process
                 // was killed, as the stop or kill would have killed it.
                 Some(Cancel::Stopped) => self.fail_start_code(&id, &spec, 128 + libc::SIGKILL),
-                None => self.fail_start(&id, &spec, &e),
+                None => {
+                    self.fail_start(&id, &spec, &e);
+                    if (oci_refused || user_refused) && exits == 0 && !spec.auto_remove {
+                        let mut st = self.lock();
+                        if let Some(c) = st.containers.get_mut(&id).filter(|c| c.status == Status::Exited && c.exits == 1) {
+                            c.status = Status::Created;
+                            c.exits = 0;
+                            c.started = None;
+                            c.finished = None;
+                        }
+                        drop(st);
+                        self.save();
+                    }
+                }
             }
-            return Err(cancelled_start_error(gate.0.cancelled_by(), &id).unwrap_or(Error::Io(e)));
+            if let Some(cancelled_err) = cancelled_start_error(gate.0.cancelled_by(), &id) {
+                return Err(cancelled_err);
+            }
+            if oci_refused {
+                return Err(Error::BadRequest(msg));
+            }
+            return Err(Error::Io(e));
         }
         if attach_extra_nets {
             for (i, extra) in spec.extra_networks.iter().enumerate() {
@@ -5466,6 +5918,7 @@ impl Engine {
         drop(st);
         self.changed.notify_all();
         if let Some(c) = removed {
+            super::selinux::release_container_labels(&c.spec.process_label, &c.spec.mount_label);
             if let Some(vm) = self.awake() {
                 let _ = vm.remove(id);
             }
@@ -5768,14 +6221,16 @@ impl Engine {
             }
         };
         let opts: Vec<String> = lease.iter().map(|(n, _)| format!("{}={n}", kiri_proto::net_opts::NETWORK)).collect();
-        let net = kiri_proto::Net { bridge: &bridge, ip, prefix, gateway, extra_hosts: &[], dns_names: &[], opts: &opts };
+        let hosts = super::buildports::step_extra_hosts(crate::hostrelay::wsl_host_active());
+        let net = kiri_proto::Net { bridge: &bridge, ip, prefix, gateway, extra_hosts: &hosts, dns_names: &[], opts: &opts };
+        let env = super::buildports::step_env_with_proxy(step.env, super::proxy::container_env());
         let layers: Vec<String> = step.layers.iter().map(|(d, _)| d.clone()).collect();
         let (tx, rx) = mpsc::channel();
         self.lock().steps.insert(step.id.to_owned(), tx);
         // A step fills no volume, so its start is never held back
         // (`Engine::cancel_start` is for containers): nothing sets this.
         let no_cancel = std::sync::atomic::AtomicBool::new(false);
-        let started = vm.run(step.id, &layers, step.argv, step.env, step.cwd, step.user, step.hostname, flags, net, step.mounts, &kiri_proto::Limits::default(), 0, step.opts, &[], &no_cancel);
+        let started = vm.run(step.id, &layers, step.argv, &env, step.cwd, step.user, step.hostname, flags, net, step.mounts, &kiri_proto::Limits::default(), 0, step.opts, &[], &no_cancel);
         let result = match started {
             Err(e) => {
                 self.lock().steps.remove(step.id);
@@ -6031,25 +6486,45 @@ impl Engine {
         }
     }
 
-    /// Running containers' domains, for the router's "not found" page.
-    pub fn domains(&self) -> Vec<String> {
+    /// Running containers for the router's index page: where each answers,
+    /// and its Compose project. Earliest `(created, id)` wins a
+    /// domain two containers claim, as `route` resolves it.
+    pub fn index(&self) -> Vec<super::domains::IndexEntry> {
         let suffix = if super::dns::installed() { "kiri.local" } else { "kiri.localhost" };
         let mut v = self.each(|c| {
             if c.status != Status::Running || (c.spec.network_mode != "host" && c.ip.is_none()) {
                 return None;
             }
+            let label = |k: &str| c.spec.labels.get(k).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+            let (project, service) = (label("com.docker.compose.project"), label("com.docker.compose.service"));
+            let compose = valid_domain_name(&project) && valid_domain_name(&service);
             let chosen = c
                 .spec
                 .labels
                 .get(DOMAIN_LABEL)
                 .and_then(|v| v.as_str())
                 .and_then(|raw| raw.split(',').map(own_name).find(|d| !d.is_empty()));
-            let base = chosen.or_else(|| valid_domain_name(&c.name).then(|| c.name.to_ascii_lowercase()))?;
-            Some(format!("{base}.{suffix}"))
+            let base = if compose && chosen.is_none() {
+                format!("{}.{}", service.to_ascii_lowercase(), project.to_ascii_lowercase())
+            } else {
+                chosen.or_else(|| valid_domain_name(&c.name).then(|| c.name.to_ascii_lowercase()))?
+            };
+            Some((
+                c.created,
+                c.id.clone(),
+                super::domains::IndexEntry {
+                    domain: format!("{base}.{suffix}"),
+                    name: c.name.clone(),
+                    project: compose.then_some(project),
+                    service: compose.then_some(service),
+                },
+            ))
         });
-        v.sort();
-        v.dedup();
-        v
+        v.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<_> = v.into_iter().filter(|(_, _, e)| seen.insert(e.domain.clone())).map(|(_, _, e)| e).collect();
+        out.sort_by(|a, b| a.domain.cmp(&b.domain));
+        out
     }
 
     /// Containers attached to a network.
@@ -6561,23 +7036,31 @@ impl Engine {
         // cut while a new volume fills could end the fill half way.
         let id = self.resolve_after_start(key)?;
         let running = {
-            let mut st = self.lock();
-            let c = st.containers.get_mut(&id).ok_or_else(|| gone(&id))?;
+            let st = self.lock();
+            let c = st.containers.get(&id).ok_or_else(|| gone(&id))?;
             if c.spec.auto_remove && restart.as_ref().is_some_and(|r| r.name != "no") {
                 return Err(Error::Conflict(format!(
                     "Cannot update container {id}: Restart policy cannot be updated because AutoRemove is enabled for the container"
                 )));
             }
+            c.status == Status::Running
+        };
+        if running {
+            if let Err(e) = self.vm()?.update(&id, limits.wire()) {
+                if self.is_running(&id) || !e.to_string().contains("is not running") {
+                    return Err(e.into());
+                }
+            }
+        }
+        {
+            let mut st = self.lock();
+            let c = st.containers.get_mut(&id).ok_or_else(|| gone(&id))?;
             c.spec.limits = limits;
             if let Some(r) = restart {
                 c.spec.restart = r;
             }
-            c.status == Status::Running
-        };
-        self.save();
-        if running {
-            self.vm()?.update(&id, limits.wire())?;
         }
+        self.save();
         self.emit_container("update", &id, &[]);
         Ok(())
     }
@@ -7055,6 +7538,7 @@ impl Engine {
         // removed itself and noted its code (137 when this kill ended it);
         // noting it again, with no record to read, told its waiters 0.
         if let Some(c) = &removed {
+            super::selinux::release_container_labels(&c.spec.process_label, &c.spec.mount_label);
             note_removed(&mut st, &id, c.exit_code);
         }
         st.execs.retain(|_, e| e.container_id != id);
@@ -7290,6 +7774,10 @@ impl Engine {
     /// `docker exec` step two: start it. Output arrives on the receiver
     /// until the process exits.
     pub fn exec_start(&self, exec_id: &str) -> Result<(bool, Receiver<(Stream, Vec<u8>)>), Error> {
+        self.exec_start_timeout(exec_id, Duration::from_secs(2))
+    }
+
+    fn exec_start_timeout(&self, exec_id: &str, pause_wait: Duration) -> Result<(bool, Receiver<(Stream, Vec<u8>)>), Error> {
         let (tx, rx) = mpsc::channel();
         let exec_security;
         let (container_id, config, env) = {
@@ -7367,6 +7855,7 @@ impl Engine {
         // for `unpause` (or stop) rather than cloning into a frozen cgroup (#948)
         // or failing the TCP upgrade with 409 (#311).
         {
+            let deadline = std::time::Instant::now() + pause_wait;
             let mut st = self.lock();
             loop {
                 match st.containers.get(&container_id) {
@@ -7383,7 +7872,19 @@ impl Engine {
                         return Err(Error::NotFound(format!("No such exec instance: {exec_id}")));
                     }
                     Some(c) if c.paused && !is_builder(c) => {
-                        st = self.changed.wait(st).unwrap_or_else(|e| e.into_inner());
+                        let left = deadline.saturating_duration_since(std::time::Instant::now());
+                        if left.is_zero() {
+                            if let Some(x) = st.execs.get_mut(exec_id) {
+                                x.running = false;
+                                x.attached.clear();
+                            }
+                            let short = &container_id[..container_id.len().min(12)];
+                            let err = Error::Conflict(format!("Container {short} is paused, unpause the container before exec"));
+                            drop(st);
+                            self.changed.notify_all();
+                            return Err(err);
+                        }
+                        st = self.changed.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
                     }
                     _ => break,
                 }
@@ -7398,10 +7899,11 @@ impl Engine {
             }
         }
         if let Err(e) = started {
+            let code = start_exit_code(&format!("{e:?}"));
             let mut st = self.lock();
             if let Some(x) = st.execs.get_mut(exec_id) {
                 x.running = false;
-                x.exit_code = Some(126);
+                x.exit_code = Some(code);
                 x.attached.clear();
             }
             drop(st);
@@ -7736,7 +8238,10 @@ fn unknown_exec_user(user: &str, read: impl Fn(&str) -> Option<String>) -> Optio
 /// it in Docker's words alone.
 fn exec_start_error(e: io::Error) -> Error {
     let why = e.to_string();
-    if why.starts_with("unable to find user ") || why.starts_with("unable to find group ") {
+    if why.starts_with("unable to find user ")
+        || why.starts_with("unable to find group ")
+        || why.starts_with("unable to start container process: ")
+    {
         Error::BadRequest(why)
     } else {
         Error::Io(e)
@@ -8012,9 +8517,11 @@ mod memory_target_tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        balloon_enabled_for, boot_without_vm, swap_mib_for, MAX_SWAP_MIB, estimate_used, memory_floor, memory_headroom, memory_min_bytes_for, next_memory_target, BalloonPolicy,
-        BalloonState, MemorySample, MEMORY_DEADBAND, MEMORY_FLOOR_ACTIVE_MIN, MEMORY_FLOOR_IDLE, MEMORY_GROW, MEMORY_HEADROOM_MAX,
-        MEMORY_HEADROOM_MIN, MEMORY_SHRINK_STEP, SHRINK_COOLDOWN, WS_PEAK_DECAY_INTERVAL, WS_PEAK_DECAY_STEP,
+        balloon_enabled_for, boot_without_vm, swap_mib_for, MAX_SWAP_MIB, estimate_used, memory_floor, memory_headroom,
+        memory_min_bytes_for, next_memory_target, should_log_balloon, BalloonLogSnapshot, BalloonPolicy, BalloonReason,
+        BalloonState, MemorySample, BALLOON_LOG_INTERVAL, BALLOON_LOG_STEP, MEMORY_DEADBAND, MEMORY_FLOOR_ACTIVE_MIN,
+        MEMORY_FLOOR_IDLE, MEMORY_GROW, MEMORY_HEADROOM_MAX, MEMORY_HEADROOM_MIN, MEMORY_SHRINK_STEP, SHRINK_COOLDOWN,
+        WS_PEAK_DECAY_INTERVAL, WS_PEAK_DECAY_STEP,
     };
 
     const MIB: u64 = 1 << 20;
@@ -8780,6 +9287,242 @@ mod memory_target_tests {
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Regression for #1210: on a 6 GiB VM (`memory_mib = 6144`, `swap_mib = 3072`)
+    /// with 15 idle containers, high virtual `Committed_AS`, ~2.1 GiB `AnonPages`,
+    /// ~2.0 GiB `Cached`, ~3.0 GiB `MemAvailable` and 0.00 PSI, the balloon must
+    /// deflate the host target below the ceiling (both straight from boot and
+    /// after a startup pressure spike decays) while preserving H(6 GiB) = 1.5 GiB
+    /// of `MemAvailable` headroom.
+    #[test]
+    fn fifteen_idle_containers_6gib_with_high_committed_as_and_zero_psi_shrinks_balloon() {
+        let ceiling = 6144 * MIB;
+        let mem_total = 6_148_012 * 1024;
+        let reserved = ceiling - mem_total;
+        let headroom = memory_headroom(ceiling);
+        assert_eq!(headroom, 1536 * MIB);
+
+        let policy = BalloonPolicy { ceiling, active_containers: 15, memory_min: 0 };
+        let anon_used = 2_193_964 * 1024; // ~2142 MiB AnonPages from #1210
+        // MemAvailable = 3,123,424 KiB with 0 balloon -> non-available portion of MemTotal.
+        let unavailable = mem_total - 3_123_424 * 1024;
+        let high_committed = Some(10 * GIB);
+
+        // 1. Steady 15 idle containers starting at ceiling: shrinks down to U_live + H(6 GiB).
+        let mut state = BalloonState::default();
+        let mut target = ceiling;
+        let t0 = Instant::now();
+        for sec in 0..60u64 {
+            let balloon = ceiling - target;
+            let avail = mem_total.saturating_sub(balloon).saturating_sub(unavailable);
+            let st = stats_sample(mem_total, avail, anon_used, Some(balloon), high_committed);
+            let est_used = estimate_used(&st, ceiling, target, 0);
+            let (next, _reason) = state.next_target_with_reason(&st, est_used, policy, target, false, t0 + Duration::from_secs(sec));
+            if let Some(n) = next {
+                assert!(n < target, "idle 15-container target must shrink monotonically at t={sec}s");
+                target = n;
+            }
+        }
+        let expected = unavailable + reserved + headroom;
+        assert!(
+            target.abs_diff(expected) < MEMORY_DEADBAND,
+            "target settled at {} MiB, expected ~{} MiB",
+            target / MIB,
+            expected / MIB,
+        );
+        assert!(ceiling - target >= 1400 * MIB, "expected >= 1.4 GiB ballooned, got {} MiB", (ceiling - target) / MIB);
+        let settled_balloon = ceiling - target;
+        let settled_avail = mem_total.saturating_sub(settled_balloon).saturating_sub(unavailable);
+        assert!(settled_avail >= headroom, "MemAvailable fell below H(6 GiB): {} MiB", settled_avail / MIB);
+
+        // Next idle poll reports LiveUsage reason with zero movement, and a small
+        // deadband wobble in usage during reclaim must not flap to WsDecay/Cooldown.
+        let st_settled = stats_sample(mem_total, settled_avail, anon_used, Some(settled_balloon), high_committed);
+        let (next, reason) = state.next_target_with_reason(&st_settled, anon_used, policy, target, false, t0 + Duration::from_secs(61));
+        assert_eq!(next, None);
+        assert_eq!(reason, BalloonReason::LiveUsage);
+
+        let wobble_used = anon_used.saturating_sub(12 * MIB);
+        let st_wobble = stats_sample(mem_total, settled_avail + 12 * MIB, wobble_used, Some(settled_balloon), high_committed);
+        let (wobble_next, wobble_reason) = state.next_target_with_reason(&st_wobble, wobble_used, policy, target, false, t0 + Duration::from_secs(62));
+        assert_eq!(wobble_next, None);
+        assert_eq!(wobble_reason, BalloonReason::LiveUsage);
+
+        // 2. Startup spike + Event::Pressure pinning at ceiling, then idle for 30 minutes
+        //    with 0.00 PSI: holds 60 s cooldown, decays gently via WsDecay, and settles
+        //    near expected rather than staying pinned at 6144 MiB.
+        let mut spike_state = BalloonState::default();
+        let mut spike_target = ceiling;
+        let st_boot_pressure = stats_sample(mem_total, mem_total - unavailable, anon_used, Some(0), high_committed);
+        let (n0, r0) = spike_state.next_target_with_reason(&st_boot_pressure, anon_used, policy, spike_target, true, t0);
+        assert_eq!(n0, None);
+        assert_eq!(r0, BalloonReason::PsiStall);
+
+        let mut saw_ws_decay = false;
+        for sec in 1..1800u64 {
+            let balloon = ceiling - spike_target;
+            let avail = mem_total.saturating_sub(balloon).saturating_sub(unavailable);
+            let st = stats_sample(mem_total, avail, anon_used, Some(balloon), high_committed);
+            let (next, reason) = spike_state.next_target_with_reason(&st, anon_used, policy, spike_target, false, t0 + Duration::from_secs(sec));
+            if sec < 60 {
+                assert_eq!(next, None, "must hold ceiling during 60 s cooldown at t={sec}s");
+                assert_eq!(reason, BalloonReason::Cooldown);
+            }
+            if reason == BalloonReason::WsDecay {
+                saw_ws_decay = true;
+            }
+            if let Some(n) = next {
+                assert!(n < spike_target, "post-cooldown deflation must never thrash upward at t={sec}s");
+                spike_target = n;
+            }
+        }
+        assert!(saw_ws_decay, "expected WsDecay phase after cooldown");
+        assert!(
+            spike_target.abs_diff(expected) < MEMORY_DEADBAND,
+            "post-spike 30m idle target settled at {} MiB, expected ~{} MiB",
+            spike_target / MIB,
+            expected / MIB,
+        );
+        assert_eq!(spike_state.reason(), Some(BalloonReason::LiveUsage));
+    }
+
+    /// Regression for #988, #1083, and #1210 OOM-protection invariants:
+    /// PSI stalls grow immediately and refresh cooldown; active demand growth
+    /// and deflation lag never shrink into OOM; `memory_min_mib`, active floor,
+    /// and idle floor are enforced and labelled accurately.
+    #[test]
+    fn balloon_oom_protection_invariants_hold_across_pressure_growth_and_floors() {
+        let ceiling = 6144 * MIB;
+        let mem_total = 6_148_012 * 1024;
+        let reserved = ceiling - mem_total;
+        let headroom = memory_headroom(ceiling);
+        let policy = BalloonPolicy { ceiling, active_containers: 15, memory_min: 0 };
+        let t0 = Instant::now();
+
+        // 1. Pressure spike from settled target grows immediately and holds cooldown.
+        let mut state = BalloonState::default();
+        let shrunk_target = 3500 * MIB;
+        let grown = shrunk_target + MEMORY_GROW;
+        let low_avail = 128 * MIB;
+        let st_press = stats_sample(mem_total, low_avail, 2000 * MIB, Some(ceiling - shrunk_target), Some(8 * GIB));
+        let (next, reason) = state.next_target_with_reason(&st_press, 2000 * MIB, policy, grown, true, t0);
+        assert!(next.is_some_and(|n| n > grown), "high demand after grow must continue growing to ceiling");
+        assert_eq!(reason, BalloonReason::PsiStall);
+
+        // While balloon is still deflating (MemAvailable < headroom), target never shrinks.
+        let calm_used = 1500 * MIB;
+        let lag_balloon = ceiling - 2500 * MIB;
+        let st_lag = stats_sample(mem_total, 256 * MIB, calm_used, Some(lag_balloon), Some(8 * GIB));
+        let mut lag_state = BalloonState::default();
+        let (lag_next, lag_reason) = lag_state.next_target_with_reason(&st_lag, calm_used, policy, 4500 * MIB, false, t0);
+        assert_eq!(lag_next, None, "must never shrink while MemAvailable < headroom");
+        assert_eq!(lag_reason, BalloonReason::DeflationLag);
+
+        // 2. Active demand pushing U_live + H(C) >= ceiling pins at ceiling with Ceiling reason.
+        let heavy_used = 4800 * MIB;
+        let heavy_unavail = heavy_used + 200 * MIB;
+        let st_heavy = stats_sample(mem_total, mem_total - heavy_unavail, heavy_used, Some(0), Some(12 * GIB));
+        let mut ceil_state = BalloonState::default();
+        let (ceil_next, ceil_reason) = ceil_state.next_target_with_reason(&st_heavy, heavy_used, policy, ceiling, false, t0);
+        assert_eq!(ceil_next, None);
+        assert_eq!(ceil_reason, BalloonReason::Ceiling);
+
+        // Growing from shrunk target due to live demand uses DemandGrowth.
+        let st_grow = stats_sample(mem_total, mem_total.saturating_sub(ceiling - 3 * GIB).saturating_sub(heavy_unavail), heavy_used, Some(ceiling - 3 * GIB), Some(12 * GIB));
+        let mut grow_state = BalloonState::default();
+        let (grow_next, grow_reason) = grow_state.next_target_with_reason(&st_grow, heavy_used, policy, 3 * GIB, false, t0);
+        assert_eq!(grow_next, Some(ceiling));
+        assert_eq!(grow_reason, BalloonReason::DemandGrowth);
+
+        // 3. Active floor (on >= 12 GiB VMs where C/4 > 2 GiB headroom), 0-container
+        //    release below active floor, and configured memory_min_mib report accurate reasons.
+        let small_used = 128 * MIB;
+        let small_unavail = 200 * MIB;
+        let ceiling_12g = 12 * GIB;
+        let total_12g = ceiling_12g - 208 * MIB;
+        let active_policy_12g = BalloonPolicy { ceiling: ceiling_12g, active_containers: 15, memory_min: 0 };
+        let active_floor_12g = memory_floor(ceiling_12g, 15, 0);
+        assert_eq!(active_floor_12g, 3 * GIB);
+        let st_active_floor = stats_sample(total_12g, total_12g - (ceiling_12g - active_floor_12g) - small_unavail, small_used, Some(ceiling_12g - active_floor_12g), None);
+        let mut af_state = BalloonState::default();
+        assert_eq!(
+            af_state.next_target_with_reason(&st_active_floor, small_used, active_policy_12g, active_floor_12g, false, t0),
+            (None, BalloonReason::ActiveFloor),
+        );
+
+        let idle_policy_12g = BalloonPolicy { ceiling: ceiling_12g, active_containers: 0, memory_min: 0 };
+        let mut if_state = BalloonState::default();
+        let (idle_next, idle_reason) = if_state.next_target_with_reason(&st_active_floor, small_used, idle_policy_12g, active_floor_12g, false, t0);
+        assert_eq!(idle_next, Some(active_floor_12g - MEMORY_SHRINK_STEP));
+        assert_eq!(idle_reason, BalloonReason::Reclaim);
+
+        let min_4g = 4096 * MIB;
+        let min_policy = BalloonPolicy { ceiling, active_containers: 15, memory_min: min_4g };
+        let st_min = stats_sample(mem_total, mem_total - (ceiling - min_4g) - small_unavail, small_used, Some(ceiling - min_4g), None);
+        let mut min_state = BalloonState::default();
+        assert_eq!(
+            min_state.next_target_with_reason(&st_min, small_used, min_policy, min_4g, false, t0),
+            (None, BalloonReason::MemoryMin),
+        );
+        let _ = (reserved, headroom);
+    }
+
+    /// Regression for #1210: balloon telemetry updates (`balloon_bytes`,
+    /// `committed_bytes`, `reason`) and change-driven/rate-limited logging do
+    /// not spam logs across steady idle intervals.
+    #[test]
+    fn balloon_diagnostic_logging_tracks_reasons_without_spam() {
+        let t0 = Instant::now();
+        // Boot never logs; initial transition logs once.
+        assert!(!should_log_balloon(None, BalloonReason::Boot, 6 * GIB, t0));
+        assert!(should_log_balloon(None, BalloonReason::Reclaim, 6 * GIB - MEMORY_SHRINK_STEP, t0));
+
+        // Same reason and target never re-logs over 30+ minutes of idle ticks.
+        let settled = Some(BalloonLogSnapshot { reason: BalloonReason::LiveUsage, target: 4608 * MIB, at: t0 });
+        for mins in 1..=60u64 {
+            assert!(!should_log_balloon(settled, BalloonReason::LiveUsage, 4608 * MIB, t0 + Duration::from_secs(mins * 60)));
+        }
+
+        // Reason transition logs immediately.
+        assert!(should_log_balloon(settled, BalloonReason::PsiStall, 4608 * MIB, t0 + Duration::from_secs(1)));
+
+        // Repeated at-ceiling PsiStall ticks with unchanged target do not spam.
+        let at_stall = Some(BalloonLogSnapshot { reason: BalloonReason::PsiStall, target: 6 * GIB, at: t0 });
+        assert!(!should_log_balloon(at_stall, BalloonReason::PsiStall, 6 * GIB, t0 + Duration::from_secs(5)));
+
+        // Target growth logs immediately even with same reason.
+        let growing = Some(BalloonLogSnapshot { reason: BalloonReason::DemandGrowth, target: 4 * GIB, at: t0 });
+        assert!(should_log_balloon(growing, BalloonReason::DemandGrowth, 5 * GIB, t0 + Duration::from_secs(1)));
+
+        // Stepping down under the same reason rate-limits logs to >= 1 GiB step or >= 30 s.
+        let reclaiming = Some(BalloonLogSnapshot { reason: BalloonReason::Reclaim, target: 6 * GIB, at: t0 });
+        assert!(!should_log_balloon(reclaiming, BalloonReason::Reclaim, 6 * GIB - MEMORY_SHRINK_STEP, t0 + Duration::from_secs(1)));
+        assert!(should_log_balloon(reclaiming, BalloonReason::Reclaim, 6 * GIB - BALLOON_LOG_STEP, t0 + Duration::from_secs(8)));
+        assert!(should_log_balloon(reclaiming, BalloonReason::Reclaim, 6 * GIB - MEMORY_SHRINK_STEP, t0 + BALLOON_LOG_INTERVAL));
+
+        // Engine integration: record_balloon_stats populates memory_status() and memory_available_bytes().
+        let dir = std::env::temp_dir().join(format!("kiri-balloon-telemetry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = boot_without_vm(&dir);
+        let ceiling = 6144 * MIB;
+        let mem_total = 6_148_012 * 1024;
+        engine.ceiling.store(ceiling, std::sync::atomic::Ordering::Relaxed);
+        *engine.memory_target.lock().unwrap_or_else(|e| e.into_inner()) = ceiling;
+
+        let mut state = BalloonState::default();
+        let st = stats_sample(mem_total, 3_123_424 * 1024, 2_193_964 * 1024, Some(0), Some(10 * GIB));
+        let mut applied = Vec::new();
+        engine.record_balloon_stats(&mut state, &st, 15, false, true, t0, |n| applied.push(n));
+        assert_eq!(applied, vec![ceiling - MEMORY_SHRINK_STEP]);
+        let status = engine.memory_status();
+        assert_eq!(status.reason, Some(BalloonReason::Reclaim));
+        assert_eq!(status.balloon_bytes, Some(0));
+        assert_eq!(status.committed_bytes, Some(10 * GIB));
+        assert_eq!(engine.memory_available_bytes(), 3_123_424 * 1024);
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -8813,7 +9556,7 @@ fn copy_mounts_and_flags(engine: &Engine, spec: &Spec, op: u8, flags: u32) -> Re
     if !matches!(op, kiri_proto::copy_op::IN | kiri_proto::copy_op::OUT | kiri_proto::copy_op::STAT) {
         return Ok((Vec::new(), flags));
     }
-    let mounts = super::api::revalidate_and_refresh_mounts(engine, &spec.mounts, &spec.mount_info)?;
+    let mounts = super::api::revalidate_and_refresh_mounts(engine, &spec.mounts, &spec.mount_info, !spec.mount_label.is_empty())?;
     let flags = if op == kiri_proto::copy_op::IN && spec.readonly_rootfs {
         flags | kiri_proto::copy_flags::READONLY_ROOTFS
     } else {
@@ -9785,6 +10528,7 @@ mod start_exit_tests {
         let err = |m: &str| super::exec_start_error(std::io::Error::other(m.to_owned()));
         assert!(matches!(err("unable to find user nosuchuser: no matching entries in passwd file"), super::Error::BadRequest(m) if m == "unable to find user nosuchuser: no matching entries in passwd file"));
         assert!(matches!(err("unable to find group g: no matching entries in group file"), super::Error::BadRequest(_)));
+        assert!(matches!(err("unable to start container process: exec: \"nope\": executable file not found in $PATH"), super::Error::BadRequest(_)));
         assert!(matches!(err("exec in c1: container c1 is not running"), super::Error::Io(_)));
     }
 
@@ -10578,6 +11322,55 @@ mod start_wait_tests {
             drop(engine);
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn failed_guest_update_preserves_container_limits_and_persisted_state() {
+        let (engine, id, dir) = engine("update-guest-fail");
+        let orig_limits = Limits {
+            cpu_quota: 30_000,
+            cpu_period: 60_000,
+            ..Default::default()
+        };
+        let orig_restart = RestartPolicy { name: "no".into(), max_retries: 0 };
+        {
+            let mut st = engine.lock();
+            let c = st.containers.get_mut(&id).unwrap();
+            c.status = Status::Exited;
+            c.spec.limits = orig_limits;
+            c.spec.restart = orig_restart.clone();
+        }
+        engine.save();
+        let saved_bytes = std::fs::read(dir.join("containers.json")).unwrap();
+        engine.set_status(&id, Status::Running);
+        let (_, events) = engine.subscribe();
+
+        let new_limits = Limits {
+            nano_cpus: 1_000_000_000,
+            ..Default::default()
+        };
+        let new_restart = RestartPolicy { name: "always".into(), max_retries: 0 };
+
+        // `engine` is running without a VM (`stopped == true`), so `vm()?.update(...)` fails.
+        let err = engine.update(&id, new_limits, Some(new_restart.clone())).unwrap_err();
+        assert!(matches!(err, Error::Io(_)), "expected Io error from failed guest update, got {err:?}");
+        assert_eq!(engine.with(&id, |c| (c.spec.limits, c.spec.restart.clone())).unwrap(), (orig_limits, orig_restart.clone()));
+        assert!(events.try_iter().all(|e| e["Action"] != "update"), "failed update must not emit an update event");
+
+        // `containers.json` on disk is byte-for-byte untouched and reloads with the original limits.
+        assert_eq!(std::fs::read(dir.join("containers.json")).unwrap(), saved_bytes);
+        let reloaded = boot_without_vm(&dir);
+        assert_eq!(reloaded.with(&id, |c| (c.spec.limits, c.spec.restart.clone())).unwrap(), (orig_limits, orig_restart));
+        drop(reloaded);
+
+        // Once stopped, `update` needs no guest call and persists cleanly.
+        engine.set_status(&id, Status::Exited);
+        engine.update(&id, new_limits, Some(new_restart.clone())).unwrap();
+        let reloaded = boot_without_vm(&dir);
+        assert_eq!(reloaded.with(&id, |c| (c.spec.limits, c.spec.restart.clone())).unwrap(), (new_limits, new_restart));
+        drop(reloaded);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// `docker rm -f` of a running `--rm` container: its exit, reported while
@@ -12316,9 +13109,11 @@ mod volume_remove_tests {
                 cpu_period: 100_000,
                 cpu_weight: 200,
                 pids_max: 256,
+                pids_limit_cleared: false,
                 shm_size: 128 << 20,
                 cpu_shares: 2048,
                 memory_swap: 1024 << 20,
+                nano_cpus: 0,
             },
             caps: 0x3fff,
             cap_add: vec!["NET_ADMIN".into()],
@@ -12373,6 +13168,8 @@ mod volume_remove_tests {
             volumes_from: vec!["seed-data:ro".into()],
             pid_mode: "host".into(),
             wsl_distro: Some("Ubuntu".into()),
+            process_label: "system_u:system_r:container_t:s0:c1,c2".into(),
+            mount_label: "system_u:object_r:container_file_t:s0:c1,c2".into(),
         };
 
         let log_dir = dir.join("containers").join("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
@@ -12680,6 +13477,64 @@ mod exit_forwards_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Regression test for #1131 / #1122 follow-ups: if a container paused
+    /// during `wait_for_start` stays paused past `pause_wait`, `exec_start`
+    /// times out with HTTP 409 `Error::Conflict` and resets `x.running = false`
+    /// instead of leaking a blocked `kiri-api` thread forever.
+    #[test]
+    fn exec_pause_wait_times_out_cleanly_when_container_stays_paused() {
+        let (engine, id, dir) = engine_running("exec-pause-timeout");
+        let guard = engine.lock().containers.get(&id).unwrap().start_gate.clone().shut();
+        let exec_id = engine
+            .exec_create(
+                &id,
+                ExecConfig {
+                    console_size: None,
+                    argv: vec!["true".into()],
+                    env: Vec::new(),
+                    cwd: "/".into(),
+                    user: String::new(),
+                    tty: false,
+                    stdin: false,
+                    privileged: false,
+                    internal: false,
+                },
+            )
+            .unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let eng_bg = engine.clone();
+        let exec_bg = exec_id.clone();
+        let worker = std::thread::spawn(move || {
+            let res = eng_bg.exec_start_timeout(&exec_bg, Duration::from_millis(50)).map(|_| ());
+            let _ = tx.send(res);
+        });
+
+        let wait_running = std::time::Instant::now();
+        while !engine.with_exec(&exec_id, |e| e.running).unwrap_or(false) {
+            assert!(wait_running.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Freeze container and open `start_gate`, leaving `c.paused = true` permanently.
+        engine.lock().containers.get_mut(&id).unwrap().paused = true;
+        drop(guard);
+
+        match rx.recv_timeout(Duration::from_secs(2)).expect("exec_start must time out instead of blocking forever") {
+            Err(Error::Conflict(msg)) => assert!(msg.contains("is paused, unpause the container before exec"), "{msg}"),
+            other => panic!("expected Conflict after pause timeout, got {other:?}"),
+        }
+        worker.join().unwrap();
+        assert_eq!(
+            engine.with_exec(&exec_id, |e| (e.running, e.exit_code)).unwrap(),
+            (false, None),
+            "timed-out paused exec must reset running=false without burning exit_code"
+        );
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Regression test for #1104: unstarted exec instances are listed in
     /// `exec_ids` while the container runs and are dropped when the container
     /// stops so they cannot run after a subsequent start, finished execs stay
@@ -12972,8 +13827,8 @@ mod exit_forwards_tests {
         }
         assert_eq!(engine.route("custom.kiri.localhost").unwrap().id, spoof_id);
 
-        // `domains()` deduplicates, excludes unroutable `blackhole`, and rejects invalid domain syntax.
-        let listed = engine.domains();
+        // `index()` deduplicates, excludes unroutable `blackhole`, and rejects invalid domain syntax.
+        let listed: Vec<String> = engine.index().into_iter().map(|e| e.domain).collect();
         assert_eq!(listed.iter().filter(|d| d.starts_with("custom.")).count(), 1, "{listed:?}");
         assert!(!listed.iter().any(|d| d.starts_with("blackhole.") || d.contains('/')), "{listed:?}");
 

@@ -16,11 +16,12 @@ use std::sync::{Arc, Weak, mpsc};
 use std::time::{Duration, Instant};
 use std::{fmt, thread};
 
+use ureq::unversioned::resolver::ResolvedSocketAddrs;
 use ureq::unversioned::transport::{
     Buffers, ConnectProxyConnector, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout, RustlsConnector, ShutdownHandle,
-    Transport,
+    Transport, TransportAdapter,
 };
-use ureq::{Error, Timeout};
+use ureq::{Error, ProxyProtocol, Timeout};
 
 /// How long to wait for an attempt before starting the next, RFC 8305's
 /// recommended Connection Attempt Delay.
@@ -37,16 +38,25 @@ const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 /// waiting forever with the builder's lock held.
 pub(crate) const STALL: Duration = Duration::from_secs(60);
 
-/// ureq's default chain with the TCP step swapped for Happy Eyeballs: an
-/// HTTP CONNECT proxy if one is set (its own connection to the proxy goes
-/// through this chain too), then TCP, then TLS for https.
-pub(crate) fn connector() -> impl Connector<(), Out = impl Transport> {
+/// ureq's default chain with the TCP step swapped for Happy Eyeballs and pure
+/// safe-Rust SOCKS5 (`socks5://` and `socks5h://`): an HTTP CONNECT proxy or
+/// SOCKS5 proxy if one is set, then TCP, then TLS for https.
+pub fn connector() -> impl Connector<(), Out = impl Transport> {
     connector_with(STALL)
+}
+
+/// Builds a [`ureq::Agent`] from `config` using [`connector`] (HTTP CONNECT,
+/// SOCKS5/SOCKS5h, Happy Eyeballs TCP, and Rustls).
+pub fn agent_from_config(config: ureq::config::Config) -> ureq::Agent {
+    ureq::Agent::with_parts(config, connector(), ureq::unversioned::resolver::DefaultResolver::default())
 }
 
 /// [`connector`], with reads and writes giving up after `stall` of silence.
 pub(crate) fn connector_with(stall: Duration) -> impl Connector<(), Out = impl Transport> {
-    ().chain(ConnectProxyConnector::default()).chain(HappyConnector { stall }).chain(RustlsConnector::default())
+    ().chain(ConnectProxyConnector::default())
+        .chain(Socks5Connector { stall })
+        .chain(HappyConnector { stall })
+        .chain(RustlsConnector::default())
 }
 
 /// The TLS settings every verified ureq agent is built on: the merged roots
@@ -167,6 +177,265 @@ fn connect_one(addr: SocketAddr, limit: Duration, no_delay: bool) -> io::Result<
     Ok(stream)
 }
 
+fn dial_happy(details: &ConnectionDetails, addrs: &[SocketAddr], timeout: NextTimeout, stall: Duration) -> Result<TcpTransport, Error> {
+    let config = details.config;
+    let no_delay = config.no_delay();
+    let budget = remaining(timeout)?;
+    let stream = race(addrs, ATTEMPT_DELAY, budget, Arc::new(move |addr, limit| connect_one(addr, limit, no_delay)))
+        .map_err(|e| if e.kind() == io::ErrorKind::TimedOut { Error::Timeout(timeout.reason) } else { Error::Io(e) })?;
+    let transport = TcpTransport {
+        stream: Arc::new(stream),
+        buffers: LazyBuffers::new(config.input_buffer_size(), config.output_buffer_size()),
+        timeout_read: None,
+        timeout_write: None,
+        stall,
+    };
+    (details.register_shutdown)(Arc::downgrade(&transport.stream) as Weak<dyn ShutdownHandle>)?;
+    Ok(transport)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SocksTarget<'a> {
+    V4(std::net::Ipv4Addr, u16),
+    V6(std::net::Ipv6Addr, u16),
+    Domain(&'a str, u16),
+}
+
+fn socks_target<'a>(uri: &'a ureq::http::Uri) -> Result<SocksTarget<'a>, Error> {
+    let authority = uri
+        .authority()
+        .ok_or_else(|| Error::Io(io::Error::new(io::ErrorKind::InvalidInput, "missing target authority")))?;
+    let default_port = match uri.scheme_str().map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("https") => 443,
+        Some("http") => 80,
+        _ => return Err(Error::Io(io::Error::new(io::ErrorKind::InvalidInput, "unsupported target scheme"))),
+    };
+    let port = uri.port_u16().unwrap_or(default_port);
+    let host = authority.host().trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        return Err(Error::Io(io::Error::new(io::ErrorKind::InvalidInput, "empty target host")));
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => Ok(SocksTarget::V4(v4, port)),
+        Ok(std::net::IpAddr::V6(v6)) => Ok(SocksTarget::V6(v6, port)),
+        Err(_) => {
+            if host.len() > u8::MAX as usize {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "SOCKS5 domain name exceeds 255 bytes",
+                )));
+            }
+            Ok(SocksTarget::Domain(host, port))
+        }
+    }
+}
+
+fn remaining_timeout(details: &ConnectionDetails) -> Result<NextTimeout, Error> {
+    use ureq::unversioned::transport::time;
+    let mut t = details.timeout;
+    if !t.after.is_not_happening() {
+        if let (time::Instant::Exact(start), time::Instant::Exact(now)) = (details.now, (details.current_time)()) {
+            let elapsed = now.saturating_duration_since(start);
+            t.after = (*t.after).saturating_sub(elapsed).into();
+        }
+        if t.after.is_zero() {
+            return Err(Error::Timeout(t.reason));
+        }
+    }
+    Ok(t)
+}
+
+/// Pure safe-Rust RFC 1928 SOCKS5 `CONNECT` handshake with optional RFC 1929
+/// username/password authentication. Hostnames use `ATYP = 0x03` so DNS
+/// resolution happens on the proxy side rather than locally.
+fn socks5_handshake<S: Read + Write>(
+    io: &mut S,
+    username: Option<&str>,
+    password: Option<&str>,
+    target: SocksTarget<'_>,
+) -> io::Result<()> {
+    let has_creds = username.is_some() || password.is_some();
+    if has_creds {
+        let u = username.unwrap_or("");
+        let p = password.unwrap_or("");
+        if u.len() > u8::MAX as usize || p.len() > u8::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SOCKS5 username or password exceeds 255 bytes",
+            ));
+        }
+        io.write_all(&[0x05, 0x02, 0x00, 0x02])?;
+    } else {
+        io.write_all(&[0x05, 0x01, 0x00])?;
+    }
+    io.flush()?;
+
+    let mut method_reply = [0u8; 2];
+    io.read_exact(&mut method_reply)?;
+    if method_reply[0] != 0x05 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid SOCKS5 greeting version"));
+    }
+    match (method_reply[1], has_creds) {
+        (0x00, _) => {}
+        (0x02, true) => {
+            let u = username.unwrap_or("").as_bytes();
+            let p = password.unwrap_or("").as_bytes();
+            let mut auth = Vec::with_capacity(3 + u.len() + p.len());
+            auth.push(0x01);
+            auth.push(u.len() as u8);
+            auth.extend_from_slice(u);
+            auth.push(p.len() as u8);
+            auth.extend_from_slice(p);
+            io.write_all(&auth)?;
+            io.flush()?;
+
+            let mut auth_reply = [0u8; 2];
+            io.read_exact(&mut auth_reply)?;
+            if auth_reply[0] != 0x01 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid SOCKS5 auth version"));
+            }
+            if auth_reply[1] != 0x00 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "SOCKS5 proxy authentication failed",
+                ));
+            }
+        }
+        (0x02, false) | (0xff, false) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "SOCKS5 proxy authentication required",
+            ));
+        }
+        (0xff, true) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "SOCKS5 proxy rejected offered authentication methods",
+            ));
+        }
+        (m, _) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("SOCKS5 proxy selected unsupported auth method 0x{m:02x}"),
+            ));
+        }
+    }
+
+    let mut req = Vec::with_capacity(64);
+    req.extend_from_slice(&[0x05, 0x01, 0x00]);
+    let port = match target {
+        SocksTarget::V4(v4, port) => {
+            req.push(0x01);
+            req.extend_from_slice(&v4.octets());
+            port
+        }
+        SocksTarget::Domain(host, port) => {
+            req.push(0x03);
+            req.push(host.len() as u8);
+            req.extend_from_slice(host.as_bytes());
+            port
+        }
+        SocksTarget::V6(v6, port) => {
+            req.push(0x04);
+            req.extend_from_slice(&v6.octets());
+            port
+        }
+    };
+    req.extend_from_slice(&port.to_be_bytes());
+    io.write_all(&req)?;
+    io.flush()?;
+
+    let mut head = [0u8; 4];
+    io.read_exact(&mut head)?;
+    if head[0] != 0x05 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid SOCKS5 reply version"));
+    }
+    if head[1] != 0x00 {
+        let reason = match head[1] {
+            0x01 => "general SOCKS server failure",
+            0x02 => "connection not allowed by ruleset",
+            0x03 => "network unreachable",
+            0x04 => "host unreachable",
+            0x05 => "target host rejected connection",
+            0x06 => "TTL expired",
+            0x07 => "command not supported",
+            0x08 => "address type not supported",
+            code => return Err(io::Error::other(format!("SOCKS5 connect failed (code 0x{code:02x})"))),
+        };
+        return Err(io::Error::other(format!("SOCKS5 connect failed: {reason}")));
+    }
+    let addr_len = match head[3] {
+        0x01 => 4usize,
+        0x04 => 16usize,
+        0x03 => {
+            let mut len = [0u8; 1];
+            io.read_exact(&mut len)?;
+            len[0] as usize
+        }
+        atyp => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported SOCKS5 bound address type 0x{atyp:02x}"),
+            ));
+        }
+    };
+    let mut discard = [0u8; u8::MAX as usize + 2];
+    io.read_exact(&mut discard[..addr_len + 2])?;
+    Ok(())
+}
+
+/// Connects through a configured `socks5://` or `socks5h://` proxy using
+/// `dial` to establish the underlying TCP transport to the SOCKS5 server.
+/// Honours `NO_PROXY` (`proxy.is_no_proxy(details.uri)`), returning `Ok(None)`
+/// so the next TCP connector in the chain dials the target directly.
+pub fn socks5_connect_with<In: Transport, Out: Transport>(
+    details: &ConnectionDetails,
+    chained: Option<In>,
+    dial: impl FnOnce(&ResolvedSocketAddrs, NextTimeout) -> Result<Out, Error>,
+) -> Result<Option<Either<In, Out>>, Error> {
+    if chained.is_some() {
+        return Ok(chained.map(Either::A));
+    }
+    let Some(proxy) = details.config.proxy() else {
+        return Ok(None);
+    };
+    match proxy.protocol() {
+        ProxyProtocol::Socks5 | ProxyProtocol::Socks5h => {}
+        ProxyProtocol::Socks4 | ProxyProtocol::Socks4A => {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SOCKS4 proxies are not supported; use socks5:// or socks5h://",
+            )));
+        }
+        _ => return Ok(None),
+    }
+    if proxy.is_no_proxy(details.uri) {
+        return Ok(None);
+    }
+    let target = socks_target(details.uri)?;
+    let proxy_addrs = details.resolver.resolve(proxy.uri(), details.config, remaining_timeout(details)?)?;
+    let transport = dial(&proxy_addrs, remaining_timeout(details)?)?;
+    let mut adapter = TransportAdapter::new(transport, details.current_time.clone());
+    adapter.set_timeout(remaining_timeout(details)?);
+    socks5_handshake(&mut adapter, proxy.username(), proxy.password(), target)?;
+    Ok(Some(Either::B(adapter.into_inner())))
+}
+
+/// The SOCKS5 step of [`connector`].
+#[derive(Debug)]
+struct Socks5Connector {
+    stall: Duration,
+}
+
+impl<In: Transport> Connector<In> for Socks5Connector {
+    type Out = Either<In, TcpTransport>;
+
+    fn connect(&self, details: &ConnectionDetails, chained: Option<In>) -> Result<Option<Self::Out>, Error> {
+        let stall = self.stall;
+        socks5_connect_with(details, chained, |addrs, timeout| dial_happy(details, addrs, timeout, stall))
+    }
+}
+
 /// The TCP step of [`connector`].
 #[derive(Debug)]
 struct HappyConnector {
@@ -181,20 +450,7 @@ impl<In: Transport> Connector<In> for HappyConnector {
         if chained.is_some() {
             return Ok(chained.map(Either::A));
         }
-        let config = details.config;
-        let no_delay = config.no_delay();
-        let budget = details.timeout.not_zero().map(|t| *t);
-        let stream = race(&details.addrs, ATTEMPT_DELAY, budget, Arc::new(move |addr, limit| connect_one(addr, limit, no_delay)))
-            .map_err(|e| if e.kind() == io::ErrorKind::TimedOut { Error::Timeout(Timeout::Connect) } else { Error::Io(e) })?;
-        let transport = TcpTransport {
-            stream: Arc::new(stream),
-            buffers: LazyBuffers::new(config.input_buffer_size(), config.output_buffer_size()),
-            timeout_read: None,
-            timeout_write: None,
-            stall: self.stall,
-        };
-        (details.register_shutdown)(Arc::downgrade(&transport.stream) as Weak<dyn ShutdownHandle>)?;
-        Ok(Some(Either::B(transport)))
+        Ok(Some(Either::B(dial_happy(details, &details.addrs, details.timeout, self.stall)?)))
     }
 }
 

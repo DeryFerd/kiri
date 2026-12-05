@@ -446,7 +446,15 @@ mod tests {
             .unwrap();
         child.stdin.take().unwrap().write_all(PROFILE_TEXT.as_bytes()).unwrap();
         let out = child.wait_with_output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        assert!(out.stderr.is_empty(), "no warnings: {}", String::from_utf8_lossy(&out.stderr));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        let warnings: Vec<&str> = stderr
+            .lines()
+            .filter(|l| {
+                !l.trim().is_empty()
+                    && *l != "Cache read/write disabled: interface file missing. (Kernel needs AppArmor 2.4 compatibility patch.)"
+            })
+            .collect();
+        assert!(warnings.is_empty(), "no warnings: {stderr}");
     }
 }

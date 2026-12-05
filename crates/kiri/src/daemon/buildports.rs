@@ -26,6 +26,42 @@ use crate::forge_rpc::{Cancel, Digest, Error, Ulimit, b64, error_to_json, recv_f
 
 use super::engine::{Engine, StepNetwork, StepSpec};
 
+/// Built-in `/etc/hosts` lines for a Forge `RUN` step so `host.docker.internal`,
+/// `host.kiri.internal`, and `gateway.docker.internal` resolve just like
+/// `Engine::start` (mapped by `kiri-init` on Linux bridge and `--network host`).
+pub(super) fn step_extra_hosts(wsl_host_active: bool) -> [String; 2] {
+    let host_ip = if wsl_host_active {
+        crate::hostrelay::WSL_HOST_ADDR_STR
+    } else {
+        super::ports::HOST_ADDR
+    };
+    [
+        format!("{host_ip}\thost.docker.internal host.kiri.internal"),
+        format!("{host_ip}\tgateway.docker.internal"),
+    ]
+}
+
+/// Merges Settings -> Network -> "Pass to containers" proxy variables into a
+/// build step's environment without overriding or shadowing any proxy variable
+/// (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, or lowercase counterpart) already
+/// present from image `ENV`, Dockerfile `ENV`, or `--build-arg`.
+pub(super) fn step_env_with_proxy(step_env: &[String], proxy_env: Vec<String>) -> Vec<String> {
+    if proxy_env.is_empty() {
+        return step_env.to_vec();
+    }
+    let mut env = step_env.to_vec();
+    for p in proxy_env {
+        let key = p.split('=').next().unwrap_or_default();
+        if !step_env
+            .iter()
+            .any(|e| e.split('=').next().is_some_and(|k| k.eq_ignore_ascii_case(key)))
+        {
+            env.push(p);
+        }
+    }
+    env
+}
+
 /// The media type of every layer made here: an uncompressed tar.
 const TAR: &str = "application/vnd.oci.image.layer.v1.tar";
 
@@ -1294,7 +1330,7 @@ impl Ports {
             .map_err(|e| match e {
                 kiri_image::registry::Error::NotFound(m) => Error::NotFound(m),
                 kiri_image::registry::Error::Cancelled => Error::Io(io::Error::other(crate::forge_rpc::CANCELED)),
-                e => Error::Io(io::Error::other(e.to_string())),
+                e => Error::Io(io::Error::other(super::api::format_registry_transport_error(&e, &r.registry, true))),
             })?;
         self.engine.emit_image("pull", &image.config_digest, &image.name);
         match self.resolve_local(reference, &image.name, &[&image.platform])? {
@@ -2597,14 +2633,21 @@ mod tests {
             assert_eq!(read_f(&ports, &l), b"second");
         }
         let path = kept(&second).remove(0);
+        let old_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
         let mut bytes = std::fs::read(&path).unwrap();
         let at = bytes.windows(6).position(|w| w == b"second").unwrap();
         bytes[at..at + 6].copy_from_slice(b"SECOND");
-        std::fs::write(&path, &bytes).unwrap();
+        // Advance mtime explicitly so coarse-tick filesystems (like Linux ext4)
+        // always observe a changed stat tuple after an in-place same-size write.
+        let mut tampered = File::create(&path).unwrap();
+        tampered.write_all(&bytes).unwrap();
+        tampered.set_modified(old_mtime + Duration::from_secs(60)).unwrap();
+        drop(tampered);
         {
             let ports = Ports::new(engine.clone());
             let l = ports.find_layer(&second).unwrap().unwrap();
             assert_eq!(read_f(&ports, &l), b"second");
+            assert_eq!(ports.unpacked.load(Ordering::Relaxed), 1, "tampered kept layer must re-unpack");
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2749,5 +2792,66 @@ mod tests {
         assert!(remaining.is_empty(), "build/ephemeral must be empty after drop: {remaining:?}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn step_hosts_and_proxy_env_preserve_explicit_overrides() {
+        assert_eq!(
+            step_extra_hosts(false),
+            [
+                "198.19.248.254\thost.docker.internal host.kiri.internal".to_owned(),
+                "198.19.248.254\tgateway.docker.internal".to_owned(),
+            ]
+        );
+        assert_eq!(
+            step_extra_hosts(true),
+            [
+                "192.168.65.254\thost.docker.internal host.kiri.internal".to_owned(),
+                "192.168.65.254\tgateway.docker.internal".to_owned(),
+            ]
+        );
+
+        let proxy_env = super::super::proxy::container_env_for(&super::super::proxy::Effective {
+            http: Some("http://127.0.0.1:8888".into()),
+            https: Some("http://localhost:8889".into()),
+            no_proxy: vec!["corp.internal".into()],
+            pac: false,
+        });
+        assert_eq!(proxy_env.len(), 6);
+        assert!(proxy_env.contains(&"HTTP_PROXY=http://host.docker.internal:8888".to_owned()));
+        assert!(proxy_env.contains(&"HTTPS_PROXY=http://host.docker.internal:8889".to_owned()));
+
+        // Empty proxy env ("Pass to containers" disabled) leaves step env untouched.
+        let base = vec!["PATH=/usr/bin:/bin".to_owned()];
+        assert_eq!(step_env_with_proxy(&base, Vec::new()), base);
+
+        // No proxy vars in step env: all 6 container proxy vars are injected.
+        let merged = step_env_with_proxy(&base, proxy_env.clone());
+        assert_eq!(merged.len(), 7);
+        assert!(merged.contains(&"http_proxy=http://host.docker.internal:8888".to_owned()));
+        assert!(merged.contains(&"https_proxy=http://host.docker.internal:8889".to_owned()));
+
+        // Explicit uppercase HTTP_PROXY (Dockerfile ENV or --build-arg) blocks both
+        // HTTP_PROXY and lowercase http_proxy so curl/wget/Go do not prefer http_proxy.
+        let with_upper_http = vec![
+            "PATH=/usr/bin:/bin".to_owned(),
+            "HTTP_PROXY=http://dockerfile:3128".to_owned(),
+        ];
+        let merged_http = step_env_with_proxy(&with_upper_http, proxy_env.clone());
+        assert!(merged_http.contains(&"HTTP_PROXY=http://dockerfile:3128".to_owned()));
+        assert!(!merged_http.iter().any(|e| e.starts_with("http_proxy=")), "{merged_http:?}");
+        assert!(merged_http.contains(&"HTTPS_PROXY=http://host.docker.internal:8889".to_owned()));
+        assert!(merged_http.contains(&"NO_PROXY=corp.internal,localhost,127.0.0.1,.kiri.local,.kiri.localhost,host.docker.internal".to_owned()));
+
+        // Explicit lowercase https_proxy and no_proxy block their uppercase counterparts too.
+        let with_lower = vec![
+            "https_proxy=http://arg:8443".to_owned(),
+            "no_proxy=.internal".to_owned(),
+        ];
+        let merged_lower = step_env_with_proxy(&with_lower, proxy_env);
+        assert!(merged_lower.contains(&"https_proxy=http://arg:8443".to_owned()));
+        assert!(!merged_lower.iter().any(|e| e.starts_with("HTTPS_PROXY=")), "{merged_lower:?}");
+        assert!(!merged_lower.iter().any(|e| e.starts_with("NO_PROXY=")), "{merged_lower:?}");
+        assert!(merged_lower.contains(&"HTTP_PROXY=http://host.docker.internal:8888".to_owned()));
     }
 }

@@ -121,7 +121,7 @@ fn agent_for(url: &str) -> ureq::Agent {
     }
     #[cfg(not(unix))]
     let _ = url;
-    cfg.build().into()
+    kiri_image::agent_from_config(cfg.build())
 }
 
 fn feed_url(env_override: Option<&str>) -> &str {
@@ -612,19 +612,38 @@ fn spawn_daemon() -> io::Result<()> {
 pub fn stop_engine() -> io::Result<()> {
     let Some(pid) = engine_pid() else { return Ok(()) };
     crate::diag::info!("stopping the engine", pid = pid);
-    for (sig, wait) in [(libc::SIGTERM, 30_000u64), (libc::SIGKILL, 5_000)] {
+    stop_process(pid, [(libc::SIGTERM, std::time::Duration::from_secs(30)), (libc::SIGKILL, std::time::Duration::from_secs(5))])
+}
+
+/// Sends each signal in turn and waits up to its time for `pid` to be gone.
+#[cfg(target_os = "macos")]
+fn stop_process(pid: libc::pid_t, steps: [(libc::c_int, std::time::Duration); 2]) -> io::Result<()> {
+    for (sig, wait) in steps {
         // SAFETY: kill on a pid we just read from the socket's peer.
         unsafe { libc::kill(pid, sig) };
         let began = std::time::Instant::now();
-        while began.elapsed() < std::time::Duration::from_millis(wait) {
-            // SAFETY: signal 0 only asks whether the process is there.
-            if unsafe { libc::kill(pid, 0) } != 0 {
+        while began.elapsed() < wait {
+            if process_gone(pid) {
                 return Ok(());
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
     Err(io::Error::other(format!("the engine (process {pid}) did not stop")))
+}
+
+/// Whether `pid` has exited. An engine the window started itself
+/// (spawn_daemon) is the window's child: once it exits it stays a zombie,
+/// which `kill(pid, 0)` still finds, until it is reaped here.
+#[cfg(target_os = "macos")]
+fn process_gone(pid: libc::pid_t) -> bool {
+    // SAFETY: WNOHANG never blocks; for a process that is not our child it
+    // fails with ECHILD and reaps nothing.
+    if unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } == pid {
+        return true;
+    }
+    // SAFETY: signal 0 only asks whether the process is there.
+    unsafe { libc::kill(pid, 0) != 0 }
 }
 
 /// The process answering on the engine's socket (macOS's LOCAL_PEERPID):
@@ -1444,5 +1463,26 @@ mod tests {
         let mut apply_out = Vec::new();
         let err = run_with_all_hooks(&[], false, true, "0.3.0", &mut apply_out, rel, None).unwrap_err();
         assert_eq!(err.to_string(), HOMEBREW_UPDATE_MESSAGE);
+    }
+
+    /// #1201: an engine the window started itself is its child, never waited
+    /// for. Once SIGTERM ends it, it is a zombie that `kill(pid, 0)` still
+    /// finds, so Quit waited out SIGTERM's 30 s and SIGKILL's 5 s and then
+    /// said the engine did not stop.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_engine_the_window_started_counts_as_stopped_once_it_exits() {
+        use std::time::{Duration, Instant};
+        let child = std::process::Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        // As spawn_daemon does: the handle is dropped, nothing waits.
+        drop(child);
+        let began = Instant::now();
+        let stopped = super::stop_process(pid, [(libc::SIGTERM, Duration::from_secs(5)), (libc::SIGKILL, Duration::from_secs(1))]);
+        let took = began.elapsed();
+        assert!(stopped.is_ok(), "{stopped:?}");
+        assert!(took < Duration::from_secs(2), "stopping took {took:?}");
+        // SAFETY: signal 0 only asks whether the process is there.
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the exited engine was left a zombie");
     }
 }

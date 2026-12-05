@@ -77,6 +77,12 @@ while running; do
   i=$((i + 1))
 done
 rm -f "$sock"
+# WSL ships x86 KVM as modules; without udev nothing loads the CPU driver.
+if [ ! -c /dev/kvm ]; then
+  if grep -qw vmx /proc/cpuinfo; then modprobe -q kvm_intel 9>&- 2>/dev/null || true
+  elif grep -qw svm /proc/cpuinfo; then modprobe -q kvm_amd 9>&- 2>/dev/null || true
+  fi
+fi
 # The daemon does not keep the lock (fd 9).
 nohup /usr/local/bin/kiri daemon >>/var/log/kiri.log 2>&1 9>&- &
 pid=$!

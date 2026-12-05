@@ -25,6 +25,8 @@ struct Root {
     /// Unpacked layer hex digests mounted as lowerdirs for this root, kept
     /// safe from live `RetainLayers` until the mount goes away.
     layers: Vec<String>,
+    /// SELinux `context=` mount label active on this overlay mount.
+    mount_label: Option<String>,
 }
 
 /// What letting go of a root leaves to do.
@@ -38,12 +40,16 @@ enum Left {
 struct Table(HashMap<PathBuf, Root>);
 
 impl Table {
-    /// True when this is the first user, who must mount it.
-    fn take(&mut self, base: &Path, layers: &[&str]) -> bool {
+    /// True when this user must mount (or remount with a newly requested SELinux `mount_label`).
+    fn take(&mut self, base: &Path, layers: &[&str], mount_label: Option<&str>) -> bool {
         let r = self.0.entry(base.to_owned()).or_default();
         r.users += 1;
         if r.users == 1 {
             r.layers = layers.iter().filter_map(|d| super::layers::hex(d).ok().map(str::to_owned)).collect();
+            r.mount_label = mount_label.map(str::to_owned);
+            true
+        } else if mount_label.is_some() && r.mount_label.as_deref() != mount_label {
+            r.mount_label = mount_label.map(str::to_owned);
             true
         } else {
             false
@@ -110,16 +116,30 @@ thread_local! {
 /// When `writable` is true (containers without `--read-only`), refuses a
 /// read-only / `emergency_ro` upper filesystem or read-only overlay fallback.
 pub fn acquire(paths: &Paths, id: &str, layers: &[&str], writable: bool) -> io::Result<PathBuf> {
-    acquire_opts(paths, id, layers, writable, false)
+    acquire_opts_labeled(paths, id, layers, writable, false, None)
 }
 
 /// As [`acquire`], with `volatile` set for ephemeral single-shot build `RUN`
 /// steps whose upper layer is synced once at build commit rather than on every
 /// in-step `fsync`.
+#[allow(dead_code)]
 pub fn acquire_opts(paths: &Paths, id: &str, layers: &[&str], writable: bool, volatile: bool) -> io::Result<PathBuf> {
+    acquire_opts_labeled(paths, id, layers, writable, volatile, None)
+}
+
+/// As [`acquire_opts`], mounting the overlay with SELinux `context="<mount_label>"`
+/// when `mount_label` is `Some`.
+pub fn acquire_opts_labeled(
+    paths: &Paths,
+    id: &str,
+    layers: &[&str],
+    writable: bool,
+    volatile: bool,
+    mount_label: Option<&str>,
+) -> io::Result<PathBuf> {
     container::valid_id(id)?;
     let base = paths.containers.join(id);
-    if !TABLE.with_borrow_mut(|t| t.take(&base, layers)) {
+    if !TABLE.with_borrow_mut(|t| t.take(&base, layers, mount_label)) {
         let rootfs = base.join("rootfs");
         if writable
             && let Err(e) = container::ensure_writable_rootfs(&base, &rootfs)
@@ -129,7 +149,8 @@ pub fn acquire_opts(paths: &Paths, id: &str, layers: &[&str], writable: bool, vo
         }
         return Ok(rootfs);
     }
-    container::mount_rootfs_opts(paths, id, layers, writable, volatile).inspect_err(|_| TABLE.with_borrow_mut(|t| t.forget(&base)))
+    container::mount_rootfs_opts_labeled(paths, id, layers, writable, volatile, mount_label)
+        .inspect_err(|_| TABLE.with_borrow_mut(|t| t.forget(&base)))
 }
 
 /// Layer hex digests currently held by any active overlay mount.
@@ -201,20 +222,20 @@ mod tests {
     #[test]
     fn the_first_user_mounts_and_the_last_unmounts() {
         let (mut t, a) = (Table::default(), Path::new("/c/a"));
-        assert!(t.take(a, &[]), "the container starts: it mounts");
-        assert!(!t.take(a, &[]), "a copy meanwhile uses the same mount");
+        assert!(t.take(a, &[], None), "the container starts: it mounts");
+        assert!(!t.take(a, &[], None), "a copy meanwhile uses the same mount");
         assert_eq!(t.give(a), Some(Left::InUse), "the copy ends: still running");
         assert_eq!(t.give(a), Some(Left::Unmount { remove: false }), "the container exits");
         assert_eq!(t.give(a), None, "nothing left to let go");
-        assert!(t.take(a, &[]), "a later start mounts again");
+        assert!(t.take(a, &[], None), "a later start mounts again");
     }
 
     #[test]
     fn a_root_removed_in_use_goes_with_its_last_user() {
         let (mut t, a) = (Table::default(), Path::new("/c/a"));
         assert!(t.doom(a), "not in use: removed now");
-        t.take(a, &[]);
-        t.take(a, &[]);
+        t.take(a, &[], None);
+        t.take(a, &[], None);
         assert!(!t.doom(a));
         assert_eq!(t.give(a), Some(Left::InUse));
         assert_eq!(t.give(a), Some(Left::Unmount { remove: true }));
@@ -224,10 +245,10 @@ mod tests {
     fn a_copy_into_a_running_container_keeps_its_root_past_a_restart() {
         let (mut t, a) = (Table::default(), Path::new("/c/a"));
         assert!(!t.hold(a), "nothing mounted: nothing to hold");
-        t.take(a, &[]);
+        t.take(a, &[], None);
         assert!(t.hold(a));
         assert_eq!(t.give(a), Some(Left::InUse), "the container exits: the copy still writes");
-        assert!(!t.take(a, &[]), "the restart shares it instead of mounting again");
+        assert!(!t.take(a, &[], None), "the restart shares it instead of mounting again");
         assert_eq!(t.give(a), Some(Left::InUse));
         assert_eq!(t.give(a), Some(Left::Unmount { remove: false }));
     }
@@ -235,9 +256,9 @@ mod tests {
     #[test]
     fn a_failed_mount_is_not_counted() {
         let (mut t, a) = (Table::default(), Path::new("/c/a"));
-        assert!(t.take(a, &[]));
+        assert!(t.take(a, &[], None));
         t.forget(a);
-        assert!(t.take(a, &[]), "the next user mounts");
+        assert!(t.take(a, &[], None), "the next user mounts");
     }
 
     #[test]
@@ -248,16 +269,21 @@ mod tests {
         let d1 = format!("sha256:{h1}");
         let d2 = format!("sha256:{h2}");
         assert!(t.in_use_layers().is_empty());
-        assert!(t.take(a, &[d1.as_str(), d2.as_str()]));
+        assert!(t.take(a, &[d1.as_str(), d2.as_str()], Some("system_u:object_r:container_file_t:s0:c1,c2")));
         assert_eq!(t.in_use_layers(), vec![h1.clone(), h2.clone()]);
-        // A second user (e.g. docker cp) keeps the same layers mounted.
-        assert!(!t.take(a, &[]));
+        // A second user with `None` (e.g. docker cp) shares the labeled mount.
+        assert!(!t.take(a, &[], None));
         assert_eq!(t.give(a), Some(Left::InUse));
         assert_eq!(t.in_use_layers(), vec![h1, h2]);
         assert_eq!(t.give(a), Some(Left::Unmount { remove: false }));
         assert!(t.in_use_layers().is_empty());
+        // If mounted unlabeled first (docker cp on stopped container) and then acquired with Some(lbl), remounts.
+        assert!(t.take(a, &[d1.as_str()], None));
+        assert!(t.take(a, &[d1.as_str()], Some("system_u:object_r:container_file_t:s0:c1,c2")));
+        assert_eq!(t.give(a), Some(Left::InUse));
+        assert_eq!(t.give(a), Some(Left::Unmount { remove: false }));
         // A failed mount drops its layers too.
-        assert!(t.take(a, &[d1.as_str()]));
+        assert!(t.take(a, &[d1.as_str()], None));
         t.forget(a);
         assert!(t.in_use_layers().is_empty());
     }

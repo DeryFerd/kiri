@@ -246,7 +246,10 @@ fn ensure_image(engine: &Engine, say: &mut dyn FnMut(&str)) -> Result<kiri_image
     let reference = Reference::parse(PINNED).map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
     let pulled = Client::new()
         .pull(&engine.store, &reference, &Platform::host_linux(), &|_| {})
-        .map_err(|e| Error::Io(io::Error::other(format!("pulling {IMAGE}: {e}"))))?;
+        .map_err(|e| {
+            let detail = super::api::format_registry_transport_error(&e, &reference.registry, true);
+            Error::Io(io::Error::other(format!("pulling {IMAGE}: {detail}")))
+        })?;
     if !is_pinned(&engine.store, &pulled) {
         let _ = engine.store.remove_image(&pulled.name);
         return Err(Error::Io(io::Error::other(format!("pulled {PINNED} did not match pinned BuildKit config"))));
@@ -373,22 +376,24 @@ fn start_with(
 /// What the builder's registry tables come from: daemon.json's settings,
 /// the registries mirrored from Kiri's store, those reached without verified
 /// TLS, and whether the builder runs on the host network.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Registries {
     config: std::sync::Arc<kiri_image::RegistryConfig>,
     mirrored: Vec<String>,
     unverified: Vec<String>,
     host_net: bool,
+    endpoint: Option<String>,
 }
 
 impl Registries {
-    fn now(names: &[String], host_net: bool) -> Registries {
+    fn now(engine: &Engine, names: &[String], host_net: bool) -> Registries {
         let config = super::daemon_json::current();
         let mut mirrored = names.to_vec();
         mirrored.sort();
         mirrored.dedup();
         let unverified = super::mirror::unverified(&config, names);
-        Registries { config, mirrored, unverified, host_net }
+        let endpoint = super::mirror::upload_endpoint(engine, host_net);
+        Registries { config, mirrored, unverified, host_net, endpoint }
     }
 }
 
@@ -413,7 +418,7 @@ fn is_stale(written: Option<&Registries>, current: &Registries) -> bool {
 fn write_config(engine: &Engine, id: &str) -> Result<(), Error> {
     let names = super::mirror::registry_names(engine);
     let host_net = builder_host_net(engine, id);
-    let current = Registries::now(&names, host_net);
+    let current = Registries::now(engine, &names, host_net);
     let toml = config_toml(cache_limit(), &super::mirror::config_for(engine, &current.config, &names, host_net));
     let archive = tar(&[("buildkit/", None), ("buildkit/buildkitd.toml", Some(toml.as_bytes()))]);
     let written = copy_in(engine, id, "/etc", &mut io::Cursor::new(archive));
@@ -517,7 +522,7 @@ const STOP_THEN_WRITE: [Step; 3] = [Step::Resume, Step::Stop, Step::Write];
 /// edited by hand, or a new registry pulled into the store since it was written.
 fn stale_now(engine: &Engine) -> bool {
     let host_net = find(engine).is_some_and(|(id, _)| builder_host_net(engine, &id));
-    is_stale(WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).as_deref(), &Registries::now(&super::mirror::registry_names(engine), host_net))
+    is_stale(WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).as_deref(), &Registries::now(engine, &super::mirror::registry_names(engine), host_net))
 }
 
 /// Whether a builder is restarted with today's config now: only one that is
@@ -1524,7 +1529,7 @@ fn prune_argv(req: &Request, f: &super::filters::Filters) -> Result<Vec<String>,
         }
     }
     for key in ["inuse", "shared", "private"] {
-        if f.bool(key) == Some(true) || f.values(key).is_some_and(|v| v.iter().any(String::is_empty)) {
+        if f.bool(key) == Ok(Some(true)) || f.values(key).is_some_and(|v| v.iter().any(String::is_empty)) {
             a.extend(["--filter".into(), key.to_owned()]);
         }
     }
@@ -1589,6 +1594,7 @@ mod tests {
             mirrored: vec!["docker.io".into()],
             unverified: unverified.iter().map(|s| s.to_string()).collect(),
             host_net: false,
+            endpoint: None,
         };
         let none = r(kiri_image::RegistryConfig::default(), &[]);
         let some = r(kiri_image::RegistryConfig { insecure: vec![kiri_image::Insecure::parse("registry.lan:5000").unwrap()], ..Default::default() }, &[]);
@@ -1609,7 +1615,7 @@ mod tests {
             let unverified = super::super::mirror::unverified(&c, &mirrored);
             mirrored.sort();
             mirrored.dedup();
-            Registries { config: c.clone(), mirrored, unverified, host_net }
+            Registries { config: c.clone(), mirrored, unverified, host_net, endpoint: Some("172.17.0.1:47391".into()) }
         };
         let before = make(&["docker.io", "ghcr.io"], false);
         let after = make(&["docker.io", "ghcr.io", "10.1.2.3:5000"], false);
@@ -1618,8 +1624,9 @@ mod tests {
         // Pulling another image from an already-mirrored registry changes nothing.
         let same = make(&["ghcr.io", "docker.io"], false);
         assert!(!is_stale(Some(&before), &same));
-        // Switching the builder to `--driver-opt network=host` marks its mirror config stale.
+        // Switching the builder to `--driver-opt network=host` or moving the bridge gateway marks its mirror config stale.
         assert!(is_stale(Some(&before), &make(&["docker.io", "ghcr.io"], true)));
+        assert!(is_stale(Some(&before), &Registries { endpoint: Some("172.18.0.1:47391".into()), ..before.clone() }));
     }
 
     #[test]

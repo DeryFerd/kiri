@@ -84,17 +84,78 @@ $sysDirs = @($extraDirs) + @(
   $(if ($env:ProgramData) { Join-Path $env:ProgramData "Docker\cli-plugins" }),
   $(if ($env:ProgramFiles) { Join-Path $env:ProgramFiles "Docker\cli-plugins" })
 ) | Where-Object { $_ }
-$userPlugins = Join-Path (Split-Path $dockerConfig) "cli-plugins"
-foreach ($name in @("docker-compose.exe", "docker-buildx.exe")) {
-  $elsewhere = $sysDirs | ForEach-Object { Join-Path $_ $name } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
-  if (-not $elsewhere) {
-    $dst = Join-Path $userPlugins $name
-    if (-not (Test-Path -LiteralPath $dst)) {
-      New-Item -ItemType Directory -Force $userPlugins | Out-Null
-      $src = Join-Path $plugins $name
-      try { New-Item -ItemType HardLink -Path $dst -Target $src -ErrorAction Stop | Out-Null }
-      catch { Copy-Item $src $dst -Force }
+$dockerDir = Split-Path $dockerConfig
+$userPlugins = Join-Path $dockerDir "cli-plugins"
+$stampsFile = Join-Path $dockerDir ".kiri-cli-plugins.json"
+$epochTicks = 621355968000000000L
+function Get-KiriPluginStamp([string]$Path) {
+  if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+  $fi = Get-Item -LiteralPath $Path -Force
+  $unixTicks = $fi.LastWriteTimeUtc.Ticks - $epochTicks
+  if ($unixTicks -lt 0) { return $null }
+  [ordered]@{
+    size = [int64]$fi.Length
+    mtime_sec = [int64]($unixTicks / 10000000L)
+    mtime_nsec = [int64](($unixTicks % 10000000L) * 100L)
+  }
+}
+function Test-KiriPluginOurs([string]$Dst, [string]$Src, $SavedStamp) {
+  if (-not (Test-Path -LiteralPath $Dst -PathType Leaf)) { return $false }
+  $cur = Get-KiriPluginStamp $Dst
+  if ($null -ne $SavedStamp -and $null -ne $cur -and
+      [int64]$SavedStamp.size -eq $cur.size -and
+      [int64]$SavedStamp.mtime_sec -eq $cur.mtime_sec -and
+      [int64]$SavedStamp.mtime_nsec -eq $cur.mtime_nsec) { return $true }
+  if (-not (Test-Path -LiteralPath $Src -PathType Leaf)) { return $false }
+  if ((Get-Item -LiteralPath $Dst -Force).Length -ne (Get-Item -LiteralPath $Src -Force).Length) { return $false }
+  (Get-FileHash -LiteralPath $Dst -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $Src -Algorithm SHA256).Hash
+}
+$stamps = [ordered]@{}
+if (Test-Path -LiteralPath $stampsFile -PathType Leaf) {
+  try {
+    $rawStamps = Get-Content -LiteralPath $stampsFile -Raw | ConvertFrom-Json
+    foreach ($p in $rawStamps.PSObject.Properties) {
+      if ($null -ne $p.Value.size -and $null -ne $p.Value.mtime_sec -and $null -ne $p.Value.mtime_nsec) {
+        $stamps[$p.Name] = [ordered]@{
+          size = [int64]$p.Value.size
+          mtime_sec = [int64]$p.Value.mtime_sec
+          mtime_nsec = [int64]$p.Value.mtime_nsec
+        }
+      }
     }
+  } catch {}
+}
+$removedOurs = $false
+foreach ($name in @("docker-compose.exe", "docker-buildx.exe")) {
+  $src = Join-Path $plugins $name
+  $dst = Join-Path $userPlugins $name
+  $dstExists = Test-Path -LiteralPath $dst -PathType Leaf
+  $dstOurs = $dstExists -and (Test-KiriPluginOurs $dst $src $stamps[$name])
+  if ($dstExists -and -not $dstOurs) {
+    $stamps.Remove($name)
+    continue
+  }
+  $elsewhere = $sysDirs | ForEach-Object { Join-Path $_ $name } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+  if ($elsewhere) {
+    if ($dstOurs) { Remove-Item -LiteralPath $dst -Force -ErrorAction SilentlyContinue; $removedOurs = $true }
+    $stamps.Remove($name)
+    continue
+  }
+  if (-not $dstExists -or ((Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash)) {
+    New-Item -ItemType Directory -Force $userPlugins | Out-Null
+    try { New-Item -ItemType HardLink -Path $dst -Target $src -ErrorAction Stop | Out-Null }
+    catch { Copy-Item -LiteralPath $src -Destination $dst -Force }
+  }
+  $s = Get-KiriPluginStamp $dst
+  if ($null -ne $s) { $stamps[$name] = $s }
+}
+if ($stamps.Count -gt 0) {
+  New-Item -ItemType Directory -Force $dockerDir | Out-Null
+  [IO.File]::WriteAllText($stampsFile, ($stamps | ConvertTo-Json -Depth 8), (New-Object Text.UTF8Encoding $false))
+} else {
+  Remove-Item -LiteralPath $stampsFile -Force -ErrorAction SilentlyContinue
+  if ($removedOurs -and (Test-Path -LiteralPath $userPlugins -PathType Container) -and @(Get-ChildItem -LiteralPath $userPlugins -Force).Count -eq 0) {
+    Remove-Item -LiteralPath $userPlugins -Force -ErrorAction SilentlyContinue
   }
 }
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"

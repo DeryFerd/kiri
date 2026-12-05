@@ -19,6 +19,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=KIRI_UPDATE_PUBLIC_KEY");
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
     println!("cargo:rerun-if-changed=../../contrib/windows/kiri.ps1");
+    println!("cargo:rerun-if-changed=../../contrib/windows/kiri-admin.ps1");
     println!("cargo:rerun-if-changed=../../brand/icon/windows/kiri.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;

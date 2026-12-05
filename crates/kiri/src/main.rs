@@ -448,8 +448,8 @@ fn main() -> ExitCode {
         #[cfg(windows)]
         return exit_cli(builderswitch::run_forge_windows_as(forge_args, Some(prog)), Some("forge"));
     }
-    let args: Vec<String> = raw_args.into_iter().skip(1).collect();
-    let parsed = Command::parse(&args);
+    let args = raw_args.get(1..).unwrap_or(&[]);
+    let parsed = Command::parse(args);
     match parsed {
         Some(Command::Help) => {
             println!("{}", usage());
@@ -658,6 +658,35 @@ fn main() -> ExitCode {
 #[cfg(all(target_os = "linux", not(feature = "window")))]
 const WINDOW: &str = "/usr/lib/kiri/kiri-window";
 
+/// Parses `LD_TRACE_LOADED_OBJECTS=1` stdout for dynamic libraries reported as
+/// `=> not found`, trimming whitespace and deduplicating in first-seen order.
+#[cfg(any(all(target_os = "linux", not(feature = "window")), test))]
+fn missing_shared_libs(trace: &str) -> Vec<String> {
+    let mut missing = Vec::new();
+    for line in trace.lines() {
+        let Some((name, rhs)) = line.trim().split_once("=>") else {
+            continue;
+        };
+        if rhs.trim() == "not found" {
+            let name = name.trim();
+            if !name.is_empty() && !missing.iter().any(|m| m == name) {
+                missing.push(name.to_owned());
+            }
+        }
+    }
+    missing
+}
+
+#[cfg(any(all(target_os = "linux", not(feature = "window")), test))]
+fn missing_window_libs_message(missing: &[String]) -> String {
+    format!(
+        "Kiri's window needs GTK 3 and WebKitGTK 4.1 (missing: {}). \
+         Install libgtk-3-0 and libwebkit2gtk-4.1-0 (Debian/Ubuntu) or \
+         gtk3 and webkit2gtk4.1 (Fedora, or EPEL on RHEL/Rocky), or use Kiri from the terminal",
+        missing.join(", ")
+    )
+}
+
 /// `kiri ui` on Linux: runs the package's window, or says why there is none.
 #[cfg(all(target_os = "linux", not(feature = "window")))]
 fn window(args: &[String]) -> std::io::Result<()> {
@@ -667,6 +696,17 @@ fn window(args: &[String]) -> std::io::Result<()> {
             "this Kiri has no window. It comes with the kiri package for x86-64 (Debian, Ubuntu, Fedora); \
              kiri-lite and the ARM packages are the engine and CLI only",
         ));
+    }
+    if let Ok(out) = std::process::Command::new(WINDOW)
+        .env("LD_TRACE_LOADED_OBJECTS", "1")
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        let missing = missing_shared_libs(&String::from_utf8_lossy(&out.stdout));
+        if !missing.is_empty() {
+            return Err(std::io::Error::other(missing_window_libs_message(&missing)));
+        }
     }
     let mut cmd = std::process::Command::new(WINDOW);
     cmd.args(args);
@@ -1047,5 +1087,60 @@ mod tests {
             assert_eq!(super::forge_multicall_name(Some(no)), None, "{no}");
         }
         assert_eq!(super::forge_multicall_name(None), None);
+    }
+
+    #[test]
+    fn missing_window_libs_parses_ld_trace_and_formats_guidance() {
+        let resolved = "\
+\tlinux-vdso.so.1 (0x00007ffc35bf2000)\n\
+\tlibgtk-3.so.0 => /lib/x86_64-linux-gnu/libgtk-3.so.0 (0x00007f0b12000000)\n\
+\tlibwebkit2gtk-4.1.so.0 => /lib/x86_64-linux-gnu/libwebkit2gtk-4.1.so.0 (0x00007f0b0e000000)\n\
+\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0b0dc00000)\n\
+\t/lib64/ld-linux-x86-64.so.2 (0x00007f0b12800000)\n";
+        assert!(super::missing_shared_libs(resolved).is_empty());
+
+        let single = "\
+\tlinux-vdso.so.1 (0x00007ffc35bf2000)\n\
+\tlibgtk-3.so.0 => /lib64/libgtk-3.so.0 (0x00007f0b12000000)\n\
+\tlibwebkit2gtk-4.1.so.0 => not found\n\
+\tlibc.so.6 => /lib64/libc.so.6 (0x00007f0b0dc00000)\n";
+        assert_eq!(
+            super::missing_shared_libs(single),
+            vec!["libwebkit2gtk-4.1.so.0".to_owned()]
+        );
+        assert_eq!(
+            super::missing_window_libs_message(&["libwebkit2gtk-4.1.so.0".to_owned()]),
+            "Kiri's window needs GTK 3 and WebKitGTK 4.1 (missing: libwebkit2gtk-4.1.so.0). \
+             Install libgtk-3-0 and libwebkit2gtk-4.1-0 (Debian/Ubuntu) or \
+             gtk3 and webkit2gtk4.1 (Fedora, or EPEL on RHEL/Rocky), or use Kiri from the terminal"
+        );
+
+        let multiple_and_dupes = "\
+\tlinux-vdso.so.1 (0x00007ffc35bf2000)\r\n\
+  libgtk-3.so.0 => not found  \r\n\
+\tlibwebkit2gtk-4.1.so.0 => not found\n\
+\tlibgtk-3.so.0 => not found\n\
+\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0b0dc00000)\n";
+        let missing = super::missing_shared_libs(multiple_and_dupes);
+        assert_eq!(
+            missing,
+            vec!["libgtk-3.so.0".to_owned(), "libwebkit2gtk-4.1.so.0".to_owned()]
+        );
+        assert_eq!(
+            super::missing_window_libs_message(&missing),
+            "Kiri's window needs GTK 3 and WebKitGTK 4.1 (missing: libgtk-3.so.0, libwebkit2gtk-4.1.so.0). \
+             Install libgtk-3-0 and libwebkit2gtk-4.1-0 (Debian/Ubuntu) or \
+             gtk3 and webkit2gtk4.1 (Fedora, or EPEL on RHEL/Rocky), or use Kiri from the terminal"
+        );
+
+        for junk in [
+            "",
+            "   \n\t\n",
+            "statically linked\n",
+            "\tlinux-vdso.so.1 (0x00007ffc35bf2000)\n\t/lib64/ld-linux-x86-64.so.2 (0x00007f0b12800000)\n",
+            "\t => not found\n\tlibfoo.so.1 => /opt/not found/libfoo.so.1 (0x1234)\n",
+        ] {
+            assert!(super::missing_shared_libs(junk).is_empty(), "unexpected match for {junk:?}");
+        }
     }
 }

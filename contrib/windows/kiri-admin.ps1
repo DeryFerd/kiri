@@ -5,6 +5,7 @@
 #   powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File kiri-admin.ps1 -Wsl -Msi <wsl .msi> -Sha256 <hex>
 #   powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File kiri-admin.ps1 -Components
 #   powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File kiri-admin.ps1 -Dns -Suffix kiri.local [-Off]
+#   powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File kiri-admin.ps1 -CompactVhdx -Vhdx <ext4.vhdx> [-ErrorFile <utf8.txt>]
 # A script file with parameters, not script text in kiri-win.exe handed to
 # PowerShell encoded: an elevated, hidden PowerShell fed an encoded script
 # is what malware droppers do, and Defender's heuristics quarantined a
@@ -17,12 +18,16 @@ param(
   [switch]$Dns,
   [ValidatePattern('^[A-Za-z0-9.-]+$')]
   [string]$Suffix = "kiri.local",
-  [switch]$Off
+  [switch]$Off,
+  [switch]$CompactVhdx,
+  [string]$Vhdx,
+  [string]$ErrorFile,
+  [switch]$NoOptimizeVhd
 )
 $ErrorActionPreference = "Stop"
 # One mode per run: two switches given at once is a caller's mistake, not a
 # choice between them.
-if (@(@($Wsl.IsPresent, $Components.IsPresent, $Dns.IsPresent) -eq $true).Count -ne 1) { throw "kiri-admin.ps1 needs exactly one of -Wsl, -Components or -Dns" }
+if (@(@($Wsl.IsPresent, $Components.IsPresent, $Dns.IsPresent, $CompactVhdx.IsPresent) -eq $true).Count -ne 1) { throw "kiri-admin.ps1 needs exactly one of -Wsl, -Components, -Dns or -CompactVhdx" }
 # Both WSL optional components in one dism.exe call: they share the Windows
 # Foundation parent package, so it is one servicing transaction. /all brings
 # their parent features, /norestart leaves the restart to setup, and exit
@@ -82,4 +87,94 @@ if ($Dns) {
   exit 0
 }
 
-throw "kiri-admin.ps1 needs -Wsl, -Components or -Dns"
+# -CompactVhdx: shrinks an offline WSL 2 ext4.vhdx in one elevated run,
+# trying Hyper-V's Optimize-VHD first when installed and falling back to
+# diskpart compact vdisk on Windows Home or PCs without Hyper-V cmdlets.
+# Any failure reason is written as UTF-8 to -ErrorFile before exiting 1.
+if ($CompactVhdx) {
+  $writeErr = {
+    param([string]$Msg)
+    if ($ErrorFile) {
+      $errDir = Split-Path -Parent $ErrorFile
+      if ($errDir -and (Test-Path -LiteralPath $errDir -PathType Container)) {
+        $dirItem = Get-Item -LiteralPath $errDir -Force
+        $fileOk = -not (Test-Path -LiteralPath $ErrorFile) -or -not ((Get-Item -LiteralPath $ErrorFile -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
+        if (-not ($dirItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $fileOk) {
+          [IO.File]::WriteAllText($ErrorFile, $Msg.Trim(), (New-Object Text.UTF8Encoding $false))
+        }
+      }
+    }
+  }
+  if (-not $Vhdx -or $Vhdx -notmatch '\.vhdx$' -or $Vhdx.IndexOfAny([char[]]@('"', "`r", "`n")) -ge 0) {
+    & $writeErr "invalid VHDX path: $Vhdx"
+    exit 1
+  }
+  if (-not (Test-Path -LiteralPath $Vhdx -PathType Leaf)) {
+    & $writeErr "VHDX file does not exist: $Vhdx"
+    exit 1
+  }
+  if ((Get-Item -LiteralPath $Vhdx -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    & $writeErr "refusing to compact reparse point: $Vhdx"
+    exit 1
+  }
+  $optErr = ""
+  if (-not $NoOptimizeVhd -and (Get-Command Optimize-VHD -ErrorAction SilentlyContinue)) {
+    try {
+      Optimize-VHD -Path ([WildcardPattern]::Escape($Vhdx)) -Mode Full -ErrorAction Stop
+      exit 0
+    } catch {
+      $optErr = $_.Exception.Message
+    }
+  }
+  $tempRoot = if (Test-Path -LiteralPath "$env:windir\Temp" -PathType Container) { "$env:windir\Temp" } else { [IO.Path]::GetTempPath() }
+  $dpScript = Join-Path $tempRoot ('kiri-compact-' + [guid]::NewGuid().ToString('N') + '.txt')
+  $dpDetach = Join-Path $tempRoot ('kiri-detach-' + [guid]::NewGuid().ToString('N') + '.txt')
+  $oemCp = [int](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CodePage' -ErrorAction SilentlyContinue).OEMCP
+  $dpEnc = if ($oemCp -gt 0) { [Text.Encoding]::GetEncoding($oemCp) } else { [Text.Encoding]::UTF8 }
+  $runDiskpart = {
+    param([string]$ScriptFile)
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = "$env:SystemRoot\System32\diskpart.exe"
+    $psi.Arguments = "/s `"$ScriptFile`""
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = $dpEnc
+    $psi.StandardErrorEncoding = $dpEnc
+    $proc = [Diagnostics.Process]::Start($psi)
+    $proc.StandardInput.Close()
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    $proc.WaitForExit()
+    return @($proc.ExitCode, ($outTask.GetAwaiter().GetResult() + "`n" + $errTask.GetAwaiter().GetResult()))
+  }
+  try {
+    $dpBody = "select vdisk file=`"$Vhdx`"`r`nattach vdisk readonly`r`ncompact vdisk`r`ndetach vdisk`r`n"
+    [IO.File]::WriteAllText($dpScript, $dpBody, $dpEnc)
+    $dpRes = & $runDiskpart $dpScript
+    $dpCode = [int]$dpRes[0]
+    $dpOut = [string]$dpRes[1]
+  } catch {
+    Remove-Item -LiteralPath $dpScript -Force -ErrorAction SilentlyContinue
+    & $writeErr $_.Exception.Message
+    exit 1
+  }
+  Remove-Item -LiteralPath $dpScript -Force -ErrorAction SilentlyContinue
+  if ($dpCode -ne 0) {
+    try {
+      [IO.File]::WriteAllText($dpDetach, "select vdisk file=`"$Vhdx`"`r`ndetach vdisk`r`n", $dpEnc)
+      & $runDiskpart $dpDetach | Out-Null
+    } catch {}
+    Remove-Item -LiteralPath $dpDetach -Force -ErrorAction SilentlyContinue
+    $raw = $dpOut.Trim()
+    if (-not $raw -and $optErr) { $raw = $optErr }
+    if (-not $raw) { $raw = "diskpart compact failed ($dpCode)" }
+    & $writeErr $raw
+    exit 1
+  }
+  exit 0
+}
+
+throw "kiri-admin.ps1 needs -Wsl, -Components, -Dns or -CompactVhdx"

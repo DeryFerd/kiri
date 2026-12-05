@@ -82,9 +82,23 @@ impl Filters {
         self.ids.is_empty() || self.ids.iter().any(|p| p.matches(id))
     }
 
-    /// `true`/`1` or `false`/`0` for a boolean filter, if given.
-    pub fn bool(&self, key: &str) -> Option<bool> {
-        self.values(key).and_then(|v| v.first()).map(|s| matches!(s.as_str(), "true" | "1"))
+    /// A boolean filter, if given, as Docker's `GetBoolOrDefault` reads it:
+    /// `true`/`1` or `false`/`0`; both at once, or anything else, is
+    /// refused (`invalid filter 'dangling=[yes]'`).
+    pub fn bool(&self, key: &str) -> Result<Option<bool>, String> {
+        let Some(v) = self.values(key) else { return Ok(None) };
+        let (mut yes, mut no) = (false, false);
+        for s in v {
+            match s.as_str() {
+                "1" | "true" => yes = true,
+                "0" | "false" => no = true,
+                _ => return Err(format!("invalid filter '{key}=[{}]'", v.join(" "))),
+            }
+        }
+        if yes == no {
+            return Err(format!("invalid filter '{key}=[{}]'", v.join(" ")));
+        }
+        Ok(Some(yes))
     }
 }
 
@@ -190,6 +204,20 @@ mod tests {
         let f = Filters::parse(Some(r#"{"name":["^kind$"]}"#)).unwrap();
         assert!(f.name("kind") && !f.name("kind-old"));
         assert!(f.any("status", |_| false));
+    }
+
+    #[test]
+    fn bool_filters_read_like_docker() {
+        let b = |raw: &str| Filters::parse(Some(raw)).unwrap().bool("dangling");
+        assert_eq!(b("{}"), Ok(None));
+        assert_eq!(b(r#"{"dangling":["true"]}"#), Ok(Some(true)));
+        assert_eq!(b(r#"{"dangling":{"1":true}}"#), Ok(Some(true)));
+        assert_eq!(b(r#"{"dangling":["false"]}"#), Ok(Some(false)));
+        assert_eq!(b(r#"{"dangling":["0","false"]}"#), Ok(Some(false)));
+        assert_eq!(b(r#"{"dangling":["yes"]}"#), Err("invalid filter 'dangling=[yes]'".into()));
+        assert_eq!(b(r#"{"dangling":["TRUE"]}"#), Err("invalid filter 'dangling=[TRUE]'".into()));
+        assert_eq!(b(r#"{"dangling":["true","yes"]}"#), Err("invalid filter 'dangling=[true yes]'".into()));
+        assert_eq!(b(r#"{"dangling":["true","false"]}"#), Err("invalid filter 'dangling=[true false]'".into()));
     }
 
     #[test]

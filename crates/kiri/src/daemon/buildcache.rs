@@ -119,7 +119,7 @@ impl Selection {
     /// Read from a `/build/prune` whose filters builder.rs has checked.
     pub fn of(req: &Request, f: &Filters) -> Result<Selection, Error> {
         let one = |k: &str| f.values(k).and_then(|v| v.first()).cloned();
-        let flag = |k: &str| f.bool(k) == Some(true) || f.values(k).is_some_and(|v| v.iter().any(String::is_empty));
+        let flag = |k: &str| f.bool(k) == Ok(Some(true)) || f.values(k).is_some_and(|v| v.iter().any(String::is_empty));
         let mut cut = None;
         for key in ["until", "unused-for"] {
             if let Some(c) = super::ops::prune_until(f, key)? {

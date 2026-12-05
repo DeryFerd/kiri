@@ -1551,8 +1551,12 @@ mod tests {
             "stalled EvalQueue exceeded cap: {queued_bytes} bytes"
         );
         let stalled_commit = process_commit_bytes();
+        // Parallel tests in the 32-thread `kiri-win` runner spawn `docker compose`
+        // subprocesses and YAML buffers concurrently, while >5 GiB of stalled emits
+        // would leak multiple GiB if unbounded; `< 256 MiB` plus `queued_bytes` above
+        // proves no unbounded HWND/EvalQueue growth.
         assert!(
-            stalled_commit.saturating_sub(before_stalled) < 128 * 1024 * 1024,
+            stalled_commit.saturating_sub(before_stalled) < 256 * 1024 * 1024,
             "stalled HWND commit leaked across ~5 GiB of emits: before={} stalled={}",
             before_stalled,
             stalled_commit

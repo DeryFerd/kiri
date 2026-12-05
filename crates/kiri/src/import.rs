@@ -1664,6 +1664,10 @@ fn create_body_for(info: &Value, mode: &str, networks: Value, windows: bool) -> 
             host[k] = Value::Null;
         }
     }
+    if hc["UTSMode"].as_str() == Some("host") {
+        body["Hostname"] = Value::Null;
+        body["Domainname"] = Value::Null;
+    }
     for v in [&mut host, &mut body] {
         if let Some(o) = v.as_object_mut() {
             o.retain(|_, v| !v.is_null());
@@ -2374,6 +2378,12 @@ mod tests {
         assert_eq!(own["StopTimeout"], 5);
         assert!(own["HostConfig"].as_object().unwrap().values().all(|v| !v.is_null()));
         assert!(own.as_object().unwrap().values().all(|v: &Value| !v.is_null()));
+        let mut uts_src = info("bridge");
+        uts_src["HostConfig"]["UTSMode"] = json!("host");
+        let uts_host = super::create_body(&uts_src, "bridge", json!({"bridge": {"Aliases": []}}));
+        assert_eq!(uts_host["HostConfig"]["UTSMode"], "host");
+        assert!(uts_host["Hostname"].is_null(), "synthetic Hostname must be omitted for UTSMode=host");
+        assert!(uts_host["Domainname"].is_null(), "Domainname must be omitted for UTSMode=host");
     }
 
     // #376: a container's anonymous volumes keep their names (their files

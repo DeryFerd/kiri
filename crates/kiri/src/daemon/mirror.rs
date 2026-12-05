@@ -34,11 +34,35 @@ const MAX_MIRROR_WORKERS: usize = 128;
 #[derive(Clone, Copy)]
 struct MirrorListen {
     port: u16,
-    has_bridge: bool,
 }
 
 static LISTENING: OnceLock<Option<MirrorListen>> = OnceLock::new();
+static CURRENT_ENGINE: Mutex<Weak<Engine>> = Mutex::new(Weak::new());
 static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(target_os = "linux")]
+static BRIDGE_LISTENERS: Mutex<Vec<[u8; 4]>> = Mutex::new(Vec::new());
+
+#[cfg(target_os = "linux")]
+fn ensure_bridge_gateway(gateway: [u8; 4], port: u16) -> bool {
+    let mut bound = BRIDGE_LISTENERS.lock().unwrap_or_else(|e| e.into_inner());
+    if bound.contains(&gateway) {
+        return true;
+    }
+    match bind_freely(gateway, port) {
+        Ok(l) => {
+            if std::thread::Builder::new().name("kiri-build-mirror".into()).spawn(move || serve(l)).is_ok() {
+                bound.push(gateway);
+                return true;
+            }
+            false
+        }
+        Err(e) => {
+            crate::diag::warn!("image mirror not on the bridge; builds pull from registries", error = e);
+            false
+        }
+    }
+}
 
 struct WorkerGuard;
 
@@ -82,37 +106,35 @@ pub fn port() -> Option<u16> {
     LISTENING.get().copied().flatten().map(|l| l.port)
 }
 
+/// Reserves the loopback listener and returns its port so the Linux host
+/// agent receives `mirror-port` before `Engine::boot` starts any container.
+pub fn init_listener() -> Option<u16> {
+    LISTENING
+        .get_or_init(|| {
+            let wanted = if crate::flavor::dev() { DEV_PORT } else { PORT };
+            let listener = TcpListener::bind(("127.0.0.1", wanted)).or_else(|_| TcpListener::bind(("127.0.0.1", 0))).ok()?;
+            let port = listener.local_addr().ok()?.port();
+            std::thread::Builder::new().name("kiri-build-mirror".into()).spawn(move || serve(listener)).ok()?;
+            crate::diag::info!("image mirror for builds", port = port);
+            Some(MirrorListen { port })
+        })
+        .map(|l| l.port)
+}
+
 /// Starts the server (at the daemon's start: a listening socket costs
 /// nothing while no build asks).
 pub fn start(engine: &Arc<Engine>) {
-    LISTENING.get_or_init(|| {
-        let wanted = if crate::flavor::dev() { DEV_PORT } else { PORT };
-        let listener = TcpListener::bind(("127.0.0.1", wanted)).or_else(|_| TcpListener::bind(("127.0.0.1", 0))).ok()?;
-        let port = listener.local_addr().ok()?.port();
-        let me = Arc::downgrade(engine);
-        #[cfg(target_os = "linux")]
-        let mut has_bridge = false;
-        #[cfg(not(target_os = "linux"))]
-        let has_bridge = true;
+    *CURRENT_ENGINE.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(engine);
+    if let Some(port) = init_listener() {
+        engine.write_mirror_port(port);
         // On a Linux host the builder reaches the mirror at the default
         // bridge's gateway (mirror_host): containers have no way to the
         // host's loopback there, so it listens on that address too.
         #[cfg(target_os = "linux")]
         if let Some(gateway) = bridge_gateway(&engine.lock_net()) {
-            match bind_freely(gateway, port) {
-                Ok(l) => {
-                    let me = me.clone();
-                    if std::thread::Builder::new().name("kiri-build-mirror".into()).spawn(move || serve(l, me)).is_ok() {
-                        has_bridge = true;
-                    }
-                }
-                Err(e) => crate::diag::warn!("image mirror not on the bridge; builds pull from registries", error = e),
-            }
+            ensure_bridge_gateway(gateway, port);
         }
-        std::thread::Builder::new().name("kiri-build-mirror".into()).spawn(move || serve(listener, me)).ok()?;
-        crate::diag::info!("image mirror for builds", port = port);
-        Some(MirrorListen { port, has_bridge })
-    });
+    }
 }
 
 /// buildkitd.toml lines: this mirror for every registry Kiri has images
@@ -309,8 +331,13 @@ fn format_tables(tables: &[(String, Table)]) -> String {
 /// to start.
 pub fn upload_endpoint(engine: &Engine, host_net: bool) -> Option<String> {
     let listen = LISTENING.get().copied().flatten()?;
-    if cfg!(target_os = "linux") && !host_net && !listen.has_bridge {
-        return None;
+    #[cfg(target_os = "linux")]
+    if !host_net {
+        let gateway = bridge_gateway(&engine.lock_net())?;
+        if !ensure_bridge_gateway(gateway, listen.port) {
+            return None;
+        }
+        return Some(format!("{}:{}", super::network::ip_str(gateway), listen.port));
     }
     let addr = if cfg!(target_os = "linux") && host_net { "127.0.0.1".to_owned() } else { mirror_host(&engine.lock_net()) };
     Some(format!("{addr}:{}", listen.port))
@@ -555,10 +582,12 @@ fn find_load_slot(nonce: &str) -> Option<Arc<LoadSlot>> {
     LOADS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(nonce).cloned()
 }
 
-fn serve(listener: TcpListener, engine: Weak<Engine>) {
+fn serve(listener: TcpListener) {
     for conn in listener.incoming() {
         let Ok(conn) = conn else { continue };
-        let Some(engine) = engine.upgrade() else { return };
+        let Some(engine) = CURRENT_ENGINE.lock().unwrap_or_else(|e| e.into_inner()).upgrade() else {
+            continue;
+        };
         if ACTIVE_WORKERS
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_MIRROR_WORKERS).then_some(n + 1))
             .is_err()
@@ -1700,5 +1729,49 @@ mod tests {
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upload_endpoint_follows_settled_bridge_gateway_and_serves_current_engine() {
+        let p = init_listener().expect("loopback mirror listener");
+        assert_eq!(port(), Some(p));
+
+        for step in 0..2 {
+            let dir = std::env::temp_dir().join(format!("kiri-mirror-rebind-{}-{step}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let store = kiri_image::Store::open(&dir).unwrap();
+            let engine = Engine::boot(store).unwrap();
+            start(&engine);
+
+            let mut conn = TcpStream::connect(("127.0.0.1", p)).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            conn.write_all(b"GET /v2/ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+            let mut resp = String::new();
+            conn.read_to_string(&mut resp).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "step {step}: {resp}");
+
+            let host_ep = upload_endpoint(&engine, true).expect("host-net upload endpoint");
+            if cfg!(target_os = "linux") {
+                assert_eq!(host_ep, format!("127.0.0.1:{p}"));
+            } else {
+                assert_eq!(host_ep, format!("{}:{p}", super::super::ports::HOST_ADDR));
+            }
+
+            #[cfg(target_os = "linux")]
+            {
+                let initial_gw = bridge_gateway(&engine.lock_net()).expect("initial bridge gateway");
+                let ep1 = upload_endpoint(&engine, false).expect("initial bridge endpoint");
+                assert_eq!(ep1, format!("{}:{p}", super::super::network::ip_str(initial_gw)));
+                let settled_gw = if initial_gw == [172, 29, 0, 1] { [172, 30, 0, 1] } else { [172, 29, 0, 1] };
+                if let Some(net) = engine.lock_net().find_mut("bridge") {
+                    net.gateway = settled_gw;
+                }
+                let ep2 = upload_endpoint(&engine, false).expect("settled bridge endpoint");
+                assert_eq!(ep2, format!("{}:{p}", super::super::network::ip_str(settled_gw)));
+            }
+
+            drop(engine);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

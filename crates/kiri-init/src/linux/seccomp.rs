@@ -128,7 +128,9 @@ mod i386 {
     pub const SWAPON: u32 = 87;
     pub const REBOOT: u32 = 88;
     pub const IOPERM: u32 = 101;
+    pub const SOCKETCALL: u32 = 102;
     pub const SYSLOG: u32 = 103;
+    pub const SYS_SOCKET: u32 = 1;
     pub const IOPL: u32 = 110;
     pub const VHANGUP: u32 = 111;
     pub const SWAPOFF: u32 = 115;
@@ -355,6 +357,22 @@ fn deny_vsock(p: &mut Vec<Insn>, socket_nr: u32) {
     p.push(stmt(LD_W_ABS, OFF_NR));
 }
 
+/// On i386, `socketcall(SYS_SOCKET, args)` (`nr == 102`, `arg0 == 1`) hides
+/// the socket domain inside userspace memory `args[0]` that classic BPF cannot
+/// inspect, which would let raw `int 0x80` open an `AF_VSOCK` socket past
+/// [`deny_vsock`]. Returning `ENOSYS` blocks that bypass while leaving
+/// `SYS_BIND`, `SYS_CONNECT`, `SYS_SENDTO`, `SYS_RECVFROM`, `SYS_SOCKETPAIR`,
+/// etc. allowed; glibc (>= 2.23) and musl i386 call direct `__NR_socket` (359)
+/// first, where [`deny_vsock`] inspects `arg0` directly. Leaves `nr` loaded.
+#[cfg(target_arch = "x86_64")]
+fn deny_socketcall_socket(p: &mut Vec<Insn>) {
+    p.push(jump(JEQ_K, i386::SOCKETCALL, 0, 4));
+    p.push(stmt(LD_W_ABS, OFF_ARG0));
+    p.push(jump(JEQ_K, i386::SYS_SOCKET, 0, 1));
+    p.push(stmt(RET_K, RET_ERRNO | libc::ENOSYS as u32));
+    p.push(stmt(LD_W_ABS, OFF_NR));
+}
+
 fn deny_clone_namespaces(p: &mut Vec<Insn>, clone3_nr: u32, clone_nr: u32) {
     // clone3 hides its flags in memory a filter cannot read: ENOSYS
     // makes libc fall back to clone, whose flags it can.
@@ -384,6 +402,7 @@ fn boundary() -> Vec<Insn> {
             deny(&mut compat, nr);
         }
         deny_vsock(&mut compat, i386::SOCKET);
+        deny_socketcall_socket(&mut compat);
         dispatch(native, compat)
     }
 }
@@ -419,6 +438,7 @@ fn program(caps: u64) -> Vec<Insn> {
         }
         deny_personality(&mut compat, i386::PERSONALITY);
         deny_vsock(&mut compat, i386::SOCKET);
+        deny_socketcall_socket(&mut compat);
         if !has(CAP_SYS_ADMIN) {
             deny_clone_namespaces(&mut compat, i386::CLONE3, i386::CLONE);
         }
@@ -547,7 +567,10 @@ mod tests {
         for nr in [libc::SYS_mount, libc::SYS_unshare, libc::SYS_keyctl, libc::SYS_clone3] {
             assert_eq!(answer(&p, nr as u32, 0), RET_ALLOW, "{nr} filtered");
         }
-        assert!(!p.windows(2).any(|w| w[1].k == RET_ERRNO | libc::ENOSYS as u32), "clone3 left alone");
+        assert!(
+            !p.windows(2).any(|w| w[0].code == JEQ_K && w[0].k == libc::SYS_clone3 as u32 && w[1].k == RET_ERRNO | libc::ENOSYS as u32),
+            "clone3 left alone",
+        );
         check_jumps(&p);
     }
 
@@ -707,6 +730,10 @@ mod tests {
         for p in [&plain, &program(u64::MAX), &privileged] {
             assert_eq!(answer_arch(p, AUDIT_ARCH_I386, i386::SOCKET, libc::AF_VSOCK as u32), eafnosupport);
             assert_eq!(answer_arch(p, AUDIT_ARCH_I386, i386::SOCKET, libc::AF_INET as u32), RET_ALLOW);
+            assert_eq!(answer_arch(p, AUDIT_ARCH_I386, i386::SOCKETCALL, i386::SYS_SOCKET), enosys);
+            for subcall in [2u32, 3, 5, 8, 11, 12] {
+                assert_eq!(answer_arch(p, AUDIT_ARCH_I386, i386::SOCKETCALL, subcall), RET_ALLOW);
+            }
         }
         for nr in [i386::MOUNT, i386::UMOUNT, i386::UMOUNT2, i386::UNSHARE, i386::KEYCTL, i386::CLONE3] {
             assert_eq!(answer_arch(&privileged, AUDIT_ARCH_I386, nr, 0), RET_ALLOW);
@@ -782,6 +809,37 @@ mod tests {
             0x74, 12, // je +12
         ]);
         fail_with(&mut code, 3);
+
+        // 3b. socketcall(SYS_SOCKET=1, &[AF_VSOCK=40, SOCK_STREAM=1, 0]) -> -ENOSYS (-38 = 0xffffffda)
+        code.extend_from_slice(&[
+            0xc7, 0x06, 40, 0, 0, 0, // mov dword ptr [esi], 40 (AF_VSOCK)
+            0xc7, 0x46, 0x04, 1, 0, 0, 0, // mov dword ptr [esi+4], 1 (SOCK_STREAM)
+            0xc7, 0x46, 0x08, 0, 0, 0, 0, // mov dword ptr [esi+8], 0
+            0xb8, 102, 0, 0, 0, // mov eax, 102 (__NR_socketcall)
+            0xbb, 1, 0, 0, 0, // mov ebx, 1 (SYS_SOCKET)
+            0x89, 0xf1, // mov ecx, esi
+            0xcd, 0x80, // int 0x80
+            0x83, 0xf8, 0xda, // cmp eax, -38 (-ENOSYS)
+            0x74, 12, // je +12
+        ]);
+        fail_with(&mut code, 4);
+
+        // 3c. direct socket(AF_INET=2, SOCK_STREAM=1, 0) >= 0, then close(fd)
+        code.extend_from_slice(&[
+            0xb8, 0x67, 0x01, 0, 0, // mov eax, 359 (__NR_socket)
+            0xbb, 2, 0, 0, 0, // mov ebx, 2 (AF_INET)
+            0xb9, 1, 0, 0, 0, // mov ecx, 1 (SOCK_STREAM)
+            0x31, 0xd2, // xor edx, edx
+            0xcd, 0x80, // int 0x80
+            0x85, 0xc0, // test eax, eax
+            0x7d, 12, // jge +12
+        ]);
+        fail_with(&mut code, 5);
+        code.extend_from_slice(&[
+            0x89, 0xc3, // mov ebx, eax
+            0xb8, 6, 0, 0, 0, // mov eax, 6 (__NR_close)
+            0xcd, 0x80, // int 0x80
+        ]);
 
         if expect_default_denies {
             for (idx, (nr, arg0)) in [

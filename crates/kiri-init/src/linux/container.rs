@@ -424,13 +424,15 @@ struct Prepared {
     exec_ready: Option<OwnedFd>,
     /// An exec's (not a build step's): the child's end of a pipe that
     /// closes at its execve (or when its descriptors are closed before
-    /// it). A user or group that names no entry is said there (see
-    /// `sys::child_refuse`), and the agent fails the exec's start with it,
-    /// as Docker refuses the exec, instead of reporting a run that wrote
-    /// the reason and exited 127. Its other failures (a command not found)
-    /// are the program's, on its stderr, as Docker writes them to the
-    /// exec's stream.
+    /// it). A user or group that names no entry, or a command that cannot
+    /// be found or executed, is said there (see `sys::child_refuse`), so
+    /// a detached exec fails with HTTP 400 and an attached exec reports the
+    /// refusal cleanly with Docker's exit code.
     exec_status: Option<OwnedFd>,
+    /// Executable path already verified for the target user in `container_child`
+    /// before `root_ready`, reused by `finish_child` so `execve` runs the exact
+    /// same path.
+    resolved_exe: Option<CString>,
 }
 
 /// The parts of [`super::hostopts::HostOpts`] the child applies itself.
@@ -442,6 +444,9 @@ struct HostApplied {
     masked: Option<Vec<CString>>,
     readonly: Option<Vec<CString>>,
     apparmor: Option<String>,
+    selinux: Option<String>,
+    selinux_mount: Option<String>,
+    selinux_shared: Option<String>,
 }
 
 /// Docker's default capability set as a mask.
@@ -650,10 +655,18 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
     if spec.argv.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no command to run"));
     }
+    let mut host = super::hostopts::parse(spec.opts)?;
     let layers: Vec<&str> = spec.layers.iter().collect();
     let writable_rootfs = spec.flags & run_flags::READONLY_ROOTFS == 0;
     let volatile_rootfs = writable_rootfs && (spec.flags & run_flags::STEP != 0);
-    let rootfs = super::roots::acquire_opts(paths, spec.id, &layers, writable_rootfs, volatile_rootfs)?;
+    let rootfs = super::roots::acquire_opts_labeled(
+        paths,
+        spec.id,
+        &layers,
+        writable_rootfs,
+        volatile_rootfs,
+        host.selinux_mount.as_deref(),
+    )?;
     let base = paths.containers.join(spec.id);
 
     let cgroup = paths.cgroup.join(spec.id);
@@ -675,7 +688,6 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         super::cgroup::apply_limits(&cgroup, &spec.limits).map_err(cleanup)?;
     }
     let cgroup_fd = fs::File::open(&cgroup).map_err(cleanup)?;
-    let mut host = super::hostopts::parse(spec.opts).map_err(cleanup)?;
     if spec.flags & run_flags::NET_HOST != 0 && host.sysctls.iter().any(|s| s.ns == super::hostopts::Ns::Net) {
         return Err(cleanup(io::Error::new(io::ErrorKind::InvalidInput, "net.* sysctls are not allowed in the host network namespace")));
     }
@@ -737,12 +749,27 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         prepared.domainname = None;
     }
     prepared.timer_slack_ns = host.timer_slack_ns;
-    prepared.host = HostApplied { rlimits: host.rlimits.clone(), groups: host.groups.clone(), nodes, masked, readonly, apparmor: host.apparmor.clone() };
+    prepared.host = HostApplied {
+        rlimits: host.rlimits.clone(),
+        groups: host.groups.clone(),
+        nodes,
+        masked,
+        readonly,
+        apparmor: host.apparmor.clone(),
+        selinux: host.selinux.clone(),
+        selinux_mount: host.selinux_mount.clone(),
+        selinux_shared: host.selinux_shared.clone(),
+    };
     // Small, short-lived files: kept in memory (/run is tmpfs), not on the data disk.
     let etc_dir = PathBuf::from("/run/kiri").join(spec.id);
     let embedded_dns = embedded_dns(spec, net.upstream_dns, net.dns.relay);
     let nameserver = embedded_dns.then(|| embedded_address(spec)).or_else(|| host_network_resolver(spec, net.bridges, net.dns));
     prepared.etc_files = write_etc_files(spec, &etc_dir, net.upstream_dns, nameserver).map_err(cleanup)?;
+    if let Some(shared) = host.selinux_shared.as_deref().or(host.selinux_mount.as_deref()) {
+        for (src, _) in &prepared.etc_files {
+            super::selinux::set_file_label(src, shared).map_err(cleanup)?;
+        }
+    }
     (prepared.mounts, prepared.net_volumes) = if spec.flags & run_flags::STEP != 0 {
         let lines = super::stepmounts::prepare(spec.mounts.iter().map(str::to_owned), &base, &paths.layers).map_err(cleanup)?;
         parse_mount_lines_opts(lines.iter().map(String::as_str), true)
@@ -769,7 +796,9 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
             let shm_dir = etc_dir.join("shm");
             fs::create_dir_all(&shm_dir).map_err(cleanup)?;
             let shm_c = sys::cstr(&shm_dir).map_err(cleanup)?;
-            let shm_opt = CString::new(format!("mode=1777,size={}k", prepared.shm_size.div_ceil(1024))).expect("no NUL");
+            let shm_base = format!("mode=1777,size={}k", prepared.shm_size.div_ceil(1024));
+            let shm_lbl = host.selinux_shared.as_deref().or(host.selinux_mount.as_deref());
+            let shm_opt = CString::new(super::selinux::append_context(&shm_base, shm_lbl)).expect("no NUL");
             sys::mount(c"shm", &shm_c, c"tmpfs", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC, Some(&shm_opt)).map_err(cleanup)?;
             if !user_shm {
                 prepared.shm = ShmMount::Bind(shm_c);
@@ -1234,10 +1263,22 @@ static VOLATILE_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// this, which keeps it to one mount per container.
 #[allow(dead_code)]
 pub(super) fn mount_rootfs(paths: &Paths, id: &str, image_layers: &[&str], writable: bool) -> io::Result<PathBuf> {
-    mount_rootfs_opts(paths, id, image_layers, writable, false)
+    mount_rootfs_opts_labeled(paths, id, image_layers, writable, false, None)
 }
 
+#[allow(dead_code)]
 pub(super) fn mount_rootfs_opts(paths: &Paths, id: &str, image_layers: &[&str], writable: bool, volatile: bool) -> io::Result<PathBuf> {
+    mount_rootfs_opts_labeled(paths, id, image_layers, writable, volatile, None)
+}
+
+pub(super) fn mount_rootfs_opts_labeled(
+    paths: &Paths,
+    id: &str,
+    image_layers: &[&str],
+    writable: bool,
+    volatile: bool,
+    mount_label: Option<&str>,
+) -> io::Result<PathBuf> {
     valid_id(id)?;
     let base = paths.containers.join(id);
     let fresh_base = !base.exists();
@@ -1297,20 +1338,38 @@ pub(super) fn mount_rootfs_opts(paths: &Paths, id: &str, image_layers: &[&str], 
     } else {
         plain_upper(&base, writable).map_err(|e| map_rofs_error(&base, writable, e))?
     };
-    let rest = format!(",upperdir={},workdir={},{}", upper.display(), work.display(), overlay_features(plain));
+    let base_rest = format!(",upperdir={},workdir={},{}", upper.display(), work.display(), overlay_features(plain));
+    let rest = super::selinux::append_context(&base_rest, mount_label);
+    let reset_work = || -> io::Result<()> {
+        let _ = super::rmtree::remove_all(&work);
+        fs::create_dir_all(&work).map_err(|e| map_rofs_error(&base, writable, e))
+    };
+    let mount_plain = |opts_rest: &str| -> io::Result<()> {
+        match sys::mount_overlay(&rootfs, &lower, opts_rest, 0) {
+            Ok(()) => Ok(()),
+            Err(e)
+                if mount_label.is_some()
+                    && e.raw_os_error() == Some(libc::EINVAL)
+                    && !super::selinux::is_enforcing() =>
+            {
+                reset_work()?;
+                sys::mount_overlay(&rootfs, &lower, &base_rest, 0).map_err(|e2| map_rofs_error(&base, writable, e2))
+            }
+            Err(e) => Err(map_rofs_error(&base, writable, e)),
+        }
+    };
     let use_volatile = volatile && writable && fresh_base && VOLATILE_SUPPORTED.load(std::sync::atomic::Ordering::Relaxed);
     if use_volatile {
         let vrest = format!("{rest},volatile");
         if let Err(e) = sys::mount_overlay(&rootfs, &lower, &vrest, 0) {
-            if e.raw_os_error() == Some(libc::EINVAL) {
+            if e.raw_os_error() == Some(libc::EINVAL) && mount_label.is_none() {
                 VOLATILE_SUPPORTED.store(false, std::sync::atomic::Ordering::Relaxed);
             }
-            let _ = super::rmtree::remove_all(&work);
-            fs::create_dir_all(&work).map_err(|e2| map_rofs_error(&base, writable, e2))?;
-            sys::mount_overlay(&rootfs, &lower, &rest, 0).map_err(|e2| map_rofs_error(&base, writable, e2))?;
+            reset_work()?;
+            mount_plain(&rest)?;
         }
     } else {
-        sys::mount_overlay(&rootfs, &lower, &rest, 0).map_err(|e| map_rofs_error(&base, writable, e))?;
+        mount_plain(&rest)?;
     }
     if writable {
         let ro_err = if fresh_base {
@@ -1352,10 +1411,16 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, profile
     let cgroup_fd = fs::File::open(paths.cgroup.join(spec.container_id))?;
 
     let mut prepared = prepare(spec.argv, spec.env, spec.cwd, spec.user, None, spec.flags, spec.caps)?;
-    // The container's ulimits, groups and AppArmor profile apply to its
-    // execs too, as with runc.
+    // The container's ulimits, groups, AppArmor profile, and SELinux process
+    // label apply to its execs too, as with runc.
     let host = super::hostopts::parse(spec.opts)?;
-    prepared.host = HostApplied { rlimits: host.rlimits, groups: host.groups, apparmor: host.apparmor, ..Default::default() };
+    prepared.host = HostApplied {
+        rlimits: host.rlimits,
+        groups: host.groups,
+        apparmor: host.apparmor,
+        selinux: host.selinux,
+        ..Default::default()
+    };
     // An exec runs under its container's profile, not the default.
     prepared.profile = profile.to_vec();
     // Closed at the child's execve, or said on before it fails (see
@@ -1843,6 +1908,7 @@ fn prepare(argv: StrList<'_>, env: StrList<'_>, cwd: &str, user: &str, hostname:
         cgroup_ready: None,
         exec_ready: None,
         exec_status: None,
+        resolved_exe: None,
     })
 }
 
@@ -1891,7 +1957,8 @@ fn write_etc_files(spec: &RunSpec<'_>, base: &std::path::Path, upstream: &[[u8; 
     }
     let mut hosts = String::from("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n");
     if spec.flags & run_flags::STEP != 0 {
-        // BuildKit's: the sandbox's name on the loopback line, nothing else.
+        // BuildKit's: the sandbox's name on the loopback line rather than on
+        // its transient container IP.
         hosts = format!("127.0.0.1\tlocalhost {}\n::1\tlocalhost ip6-localhost ip6-loopback\n", spec.hostname);
     } else {
         // On an IPv6-only network the IPv4 address is Kiri's own name for it.
@@ -1911,24 +1978,24 @@ fn write_etc_files(spec: &RunSpec<'_>, base: &std::path::Path, upstream: &[[u8; 
                 }
             }
         }
-        // On a plain Linux host there is no loopback redirect; host.docker.internal
-        // points at the bridge gateway (or 127.0.0.1 for `--network host`).
-        // On Windows (WSL 2) when `kiri hostrelay` is active (`192.168.65.254` on
-        // `lo`), host.docker.internal / host.kiri.internal / host-gateway point at
-        // `192.168.65.254` for all networks (default bridge, user networks, and
-        // `--network host`), matching Docker Desktop.
-        let host_addr = net::ip_str(net::HOST_ADDR);
-        let host_net = spec.flags & run_flags::NET_HOST != 0;
-        let mapped = host_etc_target(super::transport::is_host_process(), net::wsl_host_relay_active(), host_net, spec.net.gateway);
-        for line in spec.net.extra_hosts.iter() {
-            check_etc_line("extra_hosts", line)?;
-            if let Some(target) = mapped.as_deref() {
-                hosts.push_str(&line.replace(&host_addr, target));
-            } else {
-                hosts.push_str(line);
-            }
-            hosts.push('\n');
+    }
+    // On a plain Linux host there is no loopback redirect; host.docker.internal
+    // points at the bridge gateway (or 127.0.0.1 for `--network host`).
+    // On Windows (WSL 2) when `kiri hostrelay` is active (`192.168.65.254` on
+    // `lo`), host.docker.internal / host.kiri.internal / host-gateway point at
+    // `192.168.65.254` for all networks (default bridge, user networks, and
+    // `--network host`), matching Docker Desktop.
+    let host_addr = net::ip_str(net::HOST_ADDR);
+    let host_net = spec.flags & run_flags::NET_HOST != 0;
+    let mapped = host_etc_target(super::transport::is_host_process(), net::wsl_host_relay_active(), host_net, spec.net.gateway);
+    for line in spec.net.extra_hosts.iter() {
+        check_etc_line("extra_hosts", line)?;
+        if let Some(target) = mapped.as_deref() {
+            hosts.push_str(&line.replace(&host_addr, target));
+        } else {
+            hosts.push_str(line);
         }
+        hosts.push('\n');
     }
     let resolv = resolv_conf_checked(spec, upstream, embedded)?;
     let files = [("hosts", hosts), ("resolv.conf", resolv), ("hostname", format!("{}\n", spec.hostname))];
@@ -2172,6 +2239,13 @@ pub(super) fn use_embedded_dns(id: &str, is_kiri: impl Fn([u8; 4]) -> bool) -> i
     Ok(Some(servers))
 }
 
+/// SELinux bind/volume relabelling mode (`:z` vs `:Z`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Relabel {
+    Shared,
+    Private,
+}
+
 /// One mount, resolved before clone.
 pub(super) struct Mount {
     /// A guest path, or None for a tmpfs.
@@ -2190,6 +2264,8 @@ pub(super) struct Mount {
     /// Fill an empty volume from the image's files at the target, as
     /// Docker does the first time a volume is used.
     copy_up: bool,
+    /// SELinux `:z` (`Shared`) or `:Z` (`Private`) relabelling request.
+    relabel: Option<Relabel>,
     /// tmpfs options (`size=64m,mode=1777`).
     tmpfs_opts: Option<CString>,
     /// tmpfs mount flags (`noexec`, `nosuid`, `nodev`, `ro`).
@@ -2453,12 +2529,34 @@ fn parse_mount_lines_opts<'a>(
             let rel = given_target.trim_start_matches('/');
             let target = CString::new(if rel.is_empty() { "." } else { rel })?;
             let ro = flags.contains(&"ro");
+            let mut relabel = None;
+            for w in &flags {
+                match *w {
+                    "relabel=z" => {
+                        if relabel == Some(Relabel::Private) {
+                            return Err(bad());
+                        }
+                        relabel = Some(Relabel::Shared);
+                    }
+                    "relabel=Z" => {
+                        if relabel == Some(Relabel::Shared) {
+                            return Err(bad());
+                        }
+                        relabel = Some(Relabel::Private);
+                    }
+                    w if w.starts_with("relabel=") => return Err(bad()),
+                    _ => {}
+                }
+            }
             if flags.contains(&"tmpfs") {
+                if relabel.is_some() {
+                    return Err(bad());
+                }
                 let opts: Vec<&str> = flags.iter().copied().filter(|f| f.contains('=')).collect();
                 let opts = if opts.is_empty() { "mode=1777".to_owned() } else { opts.join(",") };
                 let tmpfs_flags = tmpfs_flags(&flags);
                 let ro = tmpfs_flags & libc::MS_RDONLY != 0;
-                out.push(Mount { source: None, within: None, subpath: None, target, ro, dir: true, copy_up: false, tmpfs_opts: Some(CString::new(opts)?), tmpfs_flags, loop_mount: None });
+                out.push(Mount { source: None, within: None, subpath: None, target, ro, dir: true, copy_up: false, relabel: None, tmpfs_opts: Some(CString::new(opts)?), tmpfs_flags, loop_mount: None });
                 continue;
             }
             check_vm_mount_source(src)?;
@@ -2531,6 +2629,7 @@ fn parse_mount_lines_opts<'a>(
                 ro,
                 dir,
                 copy_up,
+                relabel,
                 tmpfs_opts: None,
                 tmpfs_flags: 0,
                 loop_mount,
@@ -2640,6 +2739,64 @@ mod mount_and_etc_security_tests {
         assert_eq!(run_etc("web", &[], &["nameserver=8.8.8.8\noptions debug"]).unwrap_err().kind(), io::ErrorKind::InvalidInput);
         assert_eq!(run_etc("web", &[], &["search=corp.local\nnameserver 1.2.3.4"]).unwrap_err().kind(), io::ErrorKind::InvalidInput);
         assert_eq!(run_etc("web", &[], &["option=ndots:2\rnameserver 1.2.3.4"]).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn step_write_etc_files_includes_mapped_extra_hosts() {
+        let dir = std::env::temp_dir().join(format!("kiri-etc-step-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let extra = [
+            "198.19.248.254\thost.docker.internal host.kiri.internal",
+            "198.19.248.254\tgateway.docker.internal",
+        ];
+        let mut buf = Vec::new();
+        let net = Net {
+            bridge: "kiri0",
+            ip: [172, 17, 0, 2],
+            prefix: 16,
+            gateway: [172, 17, 0, 1],
+            extra_hosts: &extra,
+            dns_names: &[],
+            opts: &[],
+        };
+        encode_run(
+            &mut buf,
+            "kiri-step-test01",
+            &[],
+            &["sh"],
+            &[],
+            "/",
+            "",
+            "buildkitsandbox",
+            run_flags::STEP,
+            net,
+            &[],
+            &Limits::default(),
+            0,
+            &[] as &[&str],
+            &[],
+        );
+        let Ok(Msg::Run(spec)) = decode(&buf) else { panic!("decode Run") };
+        let mounted = write_etc_files(&spec, &dir, &[[8, 8, 8, 8]], None).unwrap();
+        let targets: Vec<String> = mounted.iter().map(|(_, dst)| dst.to_string_lossy().into_owned()).collect();
+        assert_eq!(targets, vec!["etc/hosts", "etc/resolv.conf"], "STEP never bind-mounts /etc/hostname");
+
+        let hosts = fs::read_to_string(dir.join("hosts")).unwrap();
+        assert!(hosts.starts_with("127.0.0.1\tlocalhost buildkitsandbox\n"), "{hosts}");
+        assert!(!hosts.contains("172.17.0.2\tbuildkitsandbox"), "{hosts}");
+        assert!(hosts.contains("\thost.docker.internal host.kiri.internal\n"), "{hosts}");
+        assert!(hosts.contains("\tgateway.docker.internal\n"), "{hosts}");
+
+        // Host target mapping across macOS VM, Linux bridge, Linux --network host, and WSL 2 hostrelay.
+        assert_eq!(host_etc_target(false, false, false, [172, 17, 0, 1]), None);
+        assert_eq!(host_etc_target(true, false, false, [172, 17, 0, 1]).as_deref(), Some("172.17.0.1"));
+        assert_eq!(host_etc_target(true, false, true, [0; 4]).as_deref(), Some("127.0.0.1"));
+        assert_eq!(host_etc_target(true, true, false, [172, 17, 0, 1]).as_deref(), Some("192.168.65.254"));
+        assert_eq!(host_etc_target(true, true, true, [0; 4]).as_deref(), Some("192.168.65.254"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2913,10 +3070,29 @@ fn harden_cgroup_mounts(root: BorrowedFd<'_>, t: &Path) -> io::Result<()> {
 /// target is looked up inside `root`, so an image's symlink cannot point
 /// the mount, the copy-up or the new directory outside the container.
 pub(super) fn apply_mount(root: BorrowedFd<'_>, image: Option<BorrowedFd<'_>>, m: &Mount, privileged: bool) -> io::Result<()> {
+    apply_mount_labeled(root, image, m, privileged, None, None)
+}
+
+pub(super) fn apply_mount_labeled(
+    root: BorrowedFd<'_>,
+    image: Option<BorrowedFd<'_>>,
+    m: &Mount,
+    privileged: bool,
+    selinux_mount: Option<&str>,
+    selinux_shared: Option<&str>,
+) -> io::Result<()> {
     let t = Path::new(std::ffi::OsStr::from_bytes(m.target.to_bytes()));
     if let Some(opts) = &m.tmpfs_opts {
         let at = inroot::open(root, t, Last::Dir)?;
-        return sys::mount(c"tmpfs", &at.proc_path(), c"tmpfs", m.tmpfs_flags, Some(opts));
+        let opts_with_ctx;
+        let data: &CStr = match selinux_mount {
+            Some(lbl) => {
+                opts_with_ctx = CString::new(super::selinux::append_context(&opts.to_string_lossy(), Some(lbl)))?;
+                &opts_with_ctx
+            }
+            None => opts,
+        };
+        return sys::mount(c"tmpfs", &at.proc_path(), c"tmpfs", m.tmpfs_flags, Some(data));
     }
     let src = m.source.as_ref().expect("bind mounts have a source");
     let src_path = Path::new(std::ffi::OsStr::from_bytes(src.to_bytes()));
@@ -2972,6 +3148,17 @@ pub(super) fn apply_mount(root: BorrowedFd<'_>, image: Option<BorrowedFd<'_>>, m
                 copy_tree(image_path, src_path)?;
             }
         }
+    }
+    let relabel_ctx = match m.relabel {
+        Some(Relabel::Private) => selinux_mount,
+        Some(Relabel::Shared) => selinux_shared.or(selinux_mount),
+        None if m.within.is_none() && src_path.starts_with("/var/lib/kiri/volumes/") => selinux_shared,
+        None => None,
+    };
+    if let Some(lbl) = relabel_ctx
+        && m.within.is_none()
+    {
+        super::selinux::relabel_tree(src_path, lbl)?;
     }
     // A stage path or volume subpath: looked up inside the stage/volume now,
     // in this child's own mount namespace, and bound through `/proc/self/fd/N`.
@@ -3362,12 +3549,23 @@ fn child_fds(p: &Prepared, io: &ChildStdio) -> Vec<RawFd> {
         uts_host: _,
         timer_slack_ns: _,
         // Paths, numbers and names only.
-        host: HostApplied { rlimits: _, groups: _, nodes: _, masked: _, readonly: _, apparmor: _ },
+        host: HostApplied {
+            rlimits: _,
+            groups: _,
+            nodes: _,
+            masked: _,
+            readonly: _,
+            apparmor: _,
+            selinux: _,
+            selinux_mount: _,
+            selinux_shared: _,
+        },
         root_ready,
         cgroup_ready,
         exec_ready,
         // Execs only, which keep every descriptor until `finish_child`.
         exec_status: _,
+        resolved_exe: _,
     } = p;
     let mut fds = match io {
         ChildStdio::Tty { sock } => vec![sock.as_raw_fd()],
@@ -3489,7 +3687,15 @@ fn container_child(p: &mut Prepared, rootfs: &CStr, io: &ChildStdio, close_first
         }
     }
     for m in &p.mounts {
-        apply_mount(root, image.as_ref().map(|f| f.as_fd()), m, p.privileged).unwrap_or_else(|e| fail(&format!("mount {}", m.target.to_string_lossy()), e));
+        apply_mount_labeled(
+            root,
+            image.as_ref().map(|f| f.as_fd()),
+            m,
+            p.privileged,
+            p.host.selinux_mount.as_deref(),
+            p.host.selinux_shared.as_deref(),
+        )
+        .unwrap_or_else(|e| fail(&format!("mount {}", m.target.to_string_lossy()), e));
     }
     drop(image);
 
@@ -3518,8 +3724,15 @@ fn container_child(p: &mut Prepared, rootfs: &CStr, io: &ChildStdio, close_first
             unsafe { libc::lchown(d.as_ptr(), uid, gid) };
         }
     }
-    api_paths(root, p.privileged, p.host.readonly.as_deref().unwrap_or_default(), p.host.masked.as_deref().unwrap_or_default(), null.as_ref())
-        .unwrap_or_else(|e| fail("masked paths", e));
+    api_paths(
+        root,
+        p.privileged,
+        p.host.readonly.as_deref().unwrap_or_default(),
+        p.host.masked.as_deref().unwrap_or_default(),
+        null.as_ref(),
+        p.host.selinux_mount.as_deref(),
+    )
+    .unwrap_or_else(|e| fail("masked paths", e));
     if let Some(flags) = root_remount_flags(p.readonly_rootfs, p.nodev_root) {
         // Only the root itself: volumes, tmpfs and /dev stay as they are.
         sys::mount(c"none", c"/", c"none", flags, None).unwrap_or_else(|e| fail(if p.readonly_rootfs { "read-only root" } else { "nodev root" }, e));
@@ -3534,18 +3747,26 @@ fn container_child(p: &mut Prepared, rootfs: &CStr, io: &ChildStdio, close_first
         sys::loopback_up().unwrap_or_else(|e| fail("loopback", e));
     }
     // Docker fails the start of a container whose user or command cannot be
-    // found, and its program writes nothing. Looked for here, before the
-    // root is said to be in place, either ends the start as a failed start
-    // (see `Process::root`), not as a run that wrote the reason and exited
-    // 127. `finish_child` looks again, as the user, before the exec.
+    // found or executed, and its program writes nothing. Looked up here
+    // against the target user's uid/gid/groups before `root_ready` is written,
+    // either ends the start as a failed start (see `Process::root`), not as a
+    // run that wrote the reason and exited 126/127.
     if !p.step {
-        if let Err(e) = resolve_user(&p.user) {
-            sys::child_refuse(err, &user_error(&p.user, &e), err);
-        }
+        let (uid, gid) = match resolve_user(&p.user) {
+            Ok(ids) => ids,
+            Err(e) => sys::child_refuse(err, 127, &user_error(&p.user, &e), err),
+        };
         // Under `--init` the program is tini's to start, and Docker's start
         // goes on: tini says it could not run it, and the container exits.
-        if let Some(why) = command_not_found(p).filter(|_| !p.init) {
-            sys::child_refuse(err, &why, err);
+        // Skip pre-resolving relative paths when `cwd` points into `/proc` so
+        // `finish_child` closes inherited descriptors before `chdir` (#CVE-2024-21626).
+        if !p.init && !uses_proc_cwd(p) {
+            let groups = super::hostopts::supplementary_groups(&p.user, uid, gid, &p.host.groups)
+                .unwrap_or_else(|e| fail("groups", e));
+            match resolve_command(p, uid, gid, &groups) {
+                Ok(exe) => p.resolved_exe = Some(exe),
+                Err((code, why)) => sys::child_refuse(err, code, &why, err),
+            }
         }
     }
     if let Some(done) = &p.root_ready {
@@ -3701,6 +3922,9 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
     if let Some(profile) = &p.host.apparmor {
         super::apparmor::apply(profile, console && p.init).unwrap_or_else(|e| fail("apparmor", e));
     }
+    if let Some(label) = &p.host.selinux {
+        super::selinux::apply(label, console && p.init).unwrap_or_else(|e| fail("selinux", e));
+    }
 
     if p.no_new_privs {
         // SAFETY: a plain prctl.
@@ -3729,7 +3953,7 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
         }
         // An exec's, as Docker's exec is refused (see `Prepared::exec_status`).
         if let Some(status) = &p.exec_status {
-            sys::child_refuse(status.as_raw_fd(), &user_error(&p.user, &e), 2);
+            sys::child_refuse(status.as_raw_fd(), 127, &user_error(&p.user, &e), 2);
         }
         fail("user", e)
     });
@@ -3737,11 +3961,13 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
     let groups = super::hostopts::supplementary_groups(&p.user, uid, gid, &p.host.groups).unwrap_or_else(|e| fail("groups", e));
     give_stdio([0, 1, 2], uid).unwrap_or_else(|e| fail("stdio", e));
     // The child holds a copy of every descriptor the agent had open, the
-    // container's cgroup directory among them. Only stdio is needed from
-    // here, so the rest go before the chdir: a working directory of
-    // `/proc/self/fd/N` (an image's WORKDIR, `-w`) would otherwise leave
-    // the process in a directory outside its root (CVE-2024-21626 in runc).
-    sys::close_from(3);
+    // container's cgroup directory among them. Only stdio (and an exec's
+    // close-on-exec status pipe, which is a FIFO and never a directory) stays
+    // open across `chdir`: a working directory of `/proc/self/fd/N` would
+    // otherwise leave the process in a directory outside its root
+    // (CVE-2024-21626 in runc).
+    let status_fd = p.exec_status.as_ref().map(AsRawFd::as_raw_fd);
+    sys::close_from_except(3, status_fd);
     // SAFETY: plain id-setting syscalls; `groups` outlives setgroups.
     unsafe {
         if libc::setgroups(groups.len() as _, groups.as_ptr()) != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0 {
@@ -3761,9 +3987,32 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
         fail("working directory", io::Error::new(io::ErrorKind::PermissionDenied, "outside the container's root"));
     }
 
-    let exe = find_executable(p).unwrap_or_else(|| {
-        fail(&p.argv[0].to_string_lossy(), io::Error::new(io::ErrorKind::NotFound, "executable file not found in $PATH"))
-    });
+    let exe = match &p.resolved_exe {
+        Some(exe) => exe.clone(),
+        None if p.step => find_step_executable(p, uid, gid, &groups).unwrap_or_else(|| {
+            fail(&p.argv[0].to_string_lossy(), io::Error::new(io::ErrorKind::NotFound, "executable file not found in $PATH"))
+        }),
+        None => match resolve_command_in_cwd(p, uid, gid, &groups) {
+            Ok(exe) => exe,
+            Err((code, why)) => {
+                if let Some(sfd) = status_fd {
+                    sys::child_refuse(sfd, code, &why, 2);
+                }
+                let msg = format!("kiri: cannot start container: {}\n", sys::one_line(&why));
+                // SAFETY: writing to fd 2 and exiting immediately in the child.
+                unsafe {
+                    libc::write(2, msg.as_ptr().cast(), msg.len());
+                    libc::_exit(code);
+                }
+            }
+        },
+    };
+    if let Some(sfd) = status_fd {
+        // SAFETY: ensure FD_CLOEXEC so a successful execve closes `sfd`, while
+        // a post-check execve failure (e.g. ENOEXEC without shebang) leaves
+        // `sfd` unwritten and exits 255 on stderr via `sys::exec_fail`.
+        unsafe { libc::fcntl(sfd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
     let mut argv: Vec<*const libc::c_char> = p.argv.iter().map(|a| a.as_ptr()).collect();
     argv.push(std::ptr::null());
     // Docker sets HOME from the user's passwd entry when the image and the
@@ -3868,7 +4117,9 @@ fn mount_container_filesystems(privileged: bool, shm_size: u64, shm_mode: &ShmMo
     // the host's device nodes. On a Linux host that broke every terminal on
     // the machine. A privileged container gets copies of the host's devices
     // on its own tmpfs instead, as runc does.
-    sys::mount(c"tmpfs", c"dev", c"tmpfs", libc::MS_NOSUID, Some(c"mode=755,size=65536k"))?;
+    let mount_lbl = host.selinux_mount.as_deref();
+    let dev_opts = CString::new(super::selinux::append_context("mode=755,size=65536k", mount_lbl)).expect("no NUL");
+    sys::mount(c"tmpfs", c"dev", c"tmpfs", libc::MS_NOSUID, Some(&dev_opts))?;
     if privileged {
         copy_host_devices(Path::new("/dev"), Path::new("dev"))?;
     }
@@ -3897,12 +4148,28 @@ fn mount_container_filesystems(privileged: bool, shm_size: u64, shm_mode: &ShmMo
     for d in [c"dev/pts", c"dev/mqueue"] {
         sys::mkdir(d, 0o755);
     }
-    sys::mount(c"devpts", c"dev/pts", c"devpts", libc::MS_NOSUID | libc::MS_NOEXEC, Some(c"newinstance,ptmxmode=0666,mode=0620,gid=5"))?;
+    let pts_base = "newinstance,ptmxmode=0666,mode=0620,gid=5";
+    match mount_lbl {
+        Some(lbl) => {
+            let pts_opts = CString::new(super::selinux::append_context(pts_base, Some(lbl))).expect("no NUL");
+            match sys::mount(c"devpts", c"dev/pts", c"devpts", libc::MS_NOSUID | libc::MS_NOEXEC, Some(&pts_opts)) {
+                Ok(()) => {}
+                Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+                    sys::mount(c"devpts", c"dev/pts", c"devpts", libc::MS_NOSUID | libc::MS_NOEXEC, Some(c"newinstance,ptmxmode=0666,mode=0620,gid=5"))?;
+                    let _ = super::selinux::set_file_label(c"dev/pts", lbl);
+                    let _ = super::selinux::set_file_label(c"dev/pts/ptmx", lbl);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        None => sys::mount(c"devpts", c"dev/pts", c"devpts", libc::MS_NOSUID | libc::MS_NOEXEC, Some(c"newinstance,ptmxmode=0666,mode=0620,gid=5"))?,
+    }
     match shm_mode {
         ShmMount::Private => {
             sys::mkdir(c"dev/shm", 0o755);
             if !replaced(c"dev/shm") {
-                let shm = CString::new(format!("mode=1777,size={}k", shm_size.div_ceil(1024))).expect("no NUL");
+                let shm_base = format!("mode=1777,size={}k", shm_size.div_ceil(1024));
+                let shm = CString::new(super::selinux::append_context(&shm_base, mount_lbl)).expect("no NUL");
                 sys::mount(c"shm", c"dev/shm", c"tmpfs", nosuid_nodev_noexec, Some(&shm))?;
             }
         }
@@ -3915,7 +4182,20 @@ fn mount_container_filesystems(privileged: bool, shm_size: u64, shm_mode: &ShmMo
         }
     }
     if !replaced(c"dev/mqueue") {
-        sys::mount(c"mqueue", c"dev/mqueue", c"mqueue", nosuid_nodev_noexec, None)?;
+        match mount_lbl {
+            Some(lbl) => {
+                let mq_opts = CString::new(super::selinux::append_context("", Some(lbl))).expect("no NUL");
+                match sys::mount(c"mqueue", c"dev/mqueue", c"mqueue", nosuid_nodev_noexec, Some(&mq_opts)) {
+                    Ok(()) => {}
+                    Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+                        sys::mount(c"mqueue", c"dev/mqueue", c"mqueue", nosuid_nodev_noexec, None)?;
+                        let _ = super::selinux::set_file_label(c"dev/mqueue", lbl);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            None => sys::mount(c"mqueue", c"dev/mqueue", c"mqueue", nosuid_nodev_noexec, None)?,
+        }
     }
     sys::mkdir(c"sys/fs/cgroup", 0o755);
     sys::mount(c"cgroup2", c"sys/fs/cgroup", c"cgroup2", nosuid_nodev_noexec | ro, None)?;
@@ -3924,7 +4204,7 @@ fn mount_container_filesystems(privileged: bool, shm_size: u64, shm_mode: &ShmMo
         harden_proc()?;
     }
     if !privileged && host.masked.is_none() {
-        mask_proc();
+        mask_proc(mount_lbl);
     }
     Ok(())
 }
@@ -4127,15 +4407,16 @@ fn harden_proc() -> io::Result<()> {
 }
 
 /// Hides what Docker's default `maskedPaths` does, relative to the container root.
-fn mask_proc() {
+fn mask_proc(mount_label: Option<&str>) {
     // Hide files that leak host memory or kernel addresses, by covering them
     // with /dev/null (already created above).
     for p in [c"proc/kcore", c"proc/keys", c"proc/latency_stats", c"proc/timer_list", c"proc/timer_stats", c"proc/sched_debug", c"proc/interrupts"] {
         let _ = sys::mount(c"dev/null", p, c"none", libc::MS_BIND, None);
     }
     // Directories to hide, covered with an empty read-only tmpfs.
+    let mask_opts = CString::new(super::selinux::append_context("size=0k", mount_label)).expect("no NUL");
     for p in [c"proc/scsi", c"proc/acpi", c"proc/asound", c"sys/firmware", c"sys/devices/virtual/powercap"] {
-        let _ = sys::mount(c"tmpfs", p, c"tmpfs", (libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong, Some(c"size=0k"));
+        let _ = sys::mount(c"tmpfs", p, c"tmpfs", (libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong, Some(&mask_opts));
     }
 }
 
@@ -4207,7 +4488,14 @@ fn lookup_existing(root: BorrowedFd<'_>, path: &Path) -> io::Result<Option<(Owne
 }
 
 /// The API's own `ReadonlyPaths` and `MaskedPaths`, applied after pivot_root as runc does.
-fn api_paths(root: BorrowedFd<'_>, privileged: bool, readonly: &[CString], masked: &[CString], null: Option<&OwnedFd>) -> io::Result<()> {
+fn api_paths(
+    root: BorrowedFd<'_>,
+    privileged: bool,
+    readonly: &[CString],
+    masked: &[CString],
+    null: Option<&OwnedFd>,
+    mount_label: Option<&str>,
+) -> io::Result<()> {
     if privileged {
         return Ok(());
     }
@@ -4230,13 +4518,14 @@ fn api_paths(root: BorrowedFd<'_>, privileged: bool, readonly: &[CString], maske
         let keep = st.f_flag & (libc::ST_NOSUID | libc::ST_NODEV | libc::ST_NOEXEC);
         sys::remount(&target, (libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY) as libc::c_ulong | keep)?;
     }
+    let mask_opts = CString::new(super::selinux::append_context("size=0k", mount_label)).expect("no NUL");
     for p in masked {
         let null = null.ok_or_else(|| io::Error::other("no /dev/null to mask with"))?;
         let path = Path::new(std::ffi::OsStr::from_bytes(p.as_bytes()));
         let Some((fd, is_dir)) = lookup_existing(root, path)? else { continue };
         let target = proc_fd(&fd);
         if is_dir {
-            sys::mount(c"tmpfs", &target, c"tmpfs", (libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong, Some(c"size=0k"))?;
+            sys::mount(c"tmpfs", &target, c"tmpfs", (libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong, Some(&mask_opts))?;
         } else {
             let src = proc_fd(null);
             sys::mount(&src, &target, c"none", libc::MS_BIND, None)?;
@@ -4385,44 +4674,314 @@ fn not_found_in_path(name: &CStr) -> String {
     format!("{}exec: \"{}\": executable file not found in $PATH", sys::CANNOT_START_PROCESS, name.to_string_lossy())
 }
 
-/// Docker's error for a container whose command, a bare name, is on no
-/// `$PATH` directory. A path is left to the exec, which words what it
-/// finds there, and so is a `$PATH` with a relative directory, which is
-/// looked for from the working directory, not entered yet.
-fn command_not_found(p: &Prepared) -> Option<String> {
-    let name = p.argv.first()?;
-    let absolute = p.path_dirs.iter().all(|d| d.first() == Some(&b'/'));
-    (absolute && !name.as_bytes().contains(&b'/') && find_executable(p).is_none()).then(|| not_found_in_path(name))
+/// Whether `p.cwd` traverses `/proc` while `p` uses a relative command or a
+/// relative `$PATH` entry; `container_child` defers those until `finish_child`
+/// has closed inherited descriptors >= 3 (`CVE-2024-21626`).
+fn uses_proc_cwd(p: &Prepared) -> bool {
+    let cwd = p.cwd.to_bytes();
+    let in_proc = cwd == b"/proc" || cwd.starts_with(b"/proc/") || (!cwd.starts_with(b"/") && (cwd == b"proc" || cwd.starts_with(b"proc/")));
+    if !in_proc {
+        return false;
+    }
+    let rel_cmd = p.argv.first().is_some_and(|a| !a.to_bytes().starts_with(b"/"));
+    let rel_path = p.path_dirs.iter().any(|d| d.first() != Some(&b'/'));
+    rel_cmd || rel_path
 }
 
-fn is_executable_file(path: &CStr) -> bool {
-    // SAFETY: valid NUL-terminated path and zeroed stat buffer.
-    unsafe {
-        let mut st: libc::stat = std::mem::zeroed();
-        libc::stat(path.as_ptr(), &mut st) == 0
-            && st.st_mode & libc::S_IFMT != libc::S_IFDIR
-            && libc::access(path.as_ptr(), libc::X_OK) == 0
+/// POSIX + Linux `CAP_DAC_OVERRIDE` execute permission check for a non-directory
+/// inode (`mode`, `file_uid`, `file_gid`) evaluated as `(uid, gid, groups)`.
+/// Even with `CAP_DAC_OVERRIDE`, Linux refuses `execve` unless at least one
+/// execute bit (`0o111`) is set.
+fn can_execute_mode(
+    mode: u32,
+    file_uid: libc::uid_t,
+    file_gid: libc::gid_t,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    groups: &[libc::gid_t],
+    has_dac_override: bool,
+) -> bool {
+    if mode & libc::S_IFMT == libc::S_IFDIR {
+        return false;
+    }
+    if has_dac_override && (mode & 0o111) != 0 {
+        return true;
+    }
+    if uid == file_uid {
+        (mode & 0o100) != 0
+    } else if gid == file_gid || groups.contains(&file_gid) {
+        (mode & 0o010) != 0
+    } else {
+        (mode & 0o001) != 0
     }
 }
 
-fn find_executable(p: &Prepared) -> Option<CString> {
+/// POSIX + Linux `CAP_DAC_OVERRIDE` / `CAP_DAC_READ_SEARCH` directory traversal
+/// (`X_OK`) check for `(mode, dir_uid, dir_gid)`.
+fn can_search_dir_mode(
+    mode: u32,
+    dir_uid: libc::uid_t,
+    dir_gid: libc::gid_t,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    groups: &[libc::gid_t],
+    has_dac_search: bool,
+) -> bool {
+    if mode & libc::S_IFMT != libc::S_IFDIR {
+        return false;
+    }
+    if has_dac_search {
+        return true;
+    }
+    if uid == dir_uid {
+        (mode & 0o100) != 0
+    } else if gid == dir_gid || groups.contains(&dir_gid) {
+        (mode & 0o010) != 0
+    } else {
+        (mode & 0o001) != 0
+    }
+}
+
+fn can_execute_as(
+    meta: &fs::Metadata,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    groups: &[libc::gid_t],
+    has_dac_override: bool,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    !meta.is_dir() && can_execute_mode(meta.mode(), meta.uid(), meta.gid(), uid, gid, groups, has_dac_override)
+}
+
+fn can_search_dir_as(
+    meta: &fs::Metadata,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    groups: &[libc::gid_t],
+    has_dac_search: bool,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_dir() && can_search_dir_mode(meta.mode(), meta.uid(), meta.gid(), uid, gid, groups, has_dac_search)
+}
+
+/// Capabilities effective at `execve` in `finish_child`: `setuid(non-zero)`
+/// clears `CapEff`, whereas `uid == 0` retains kept capabilities.
+fn user_dac_caps(p: &Prepared, uid: libc::uid_t) -> (bool, bool) {
+    if uid != 0 {
+        return (false, false);
+    }
+    let dac_override = p.privileged || (p.caps & (1 << 1)) != 0;
+    let dac_search = dac_override || (p.caps & (1 << 2)) != 0;
+    (dac_override, dac_search)
+}
+
+#[derive(Debug)]
+enum TargetCheck {
+    Executable,
+    Directory,
+    PermissionDenied,
+    SearchDenied,
+    Missing,
+    NotDir,
+    Other(io::Error),
+}
+
+/// Evaluates `raw` inside root `base` (with container-relative working directory
+/// `cwd`) as `(uid, gid, groups)`, following symlinks confined to `base` and
+/// checking directory search (`X_OK`) and file execute permissions at each step.
+fn inspect_target_in(
+    base: &Path,
+    cwd: &Path,
+    raw: &[u8],
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    groups: &[libc::gid_t],
+    has_dac_override: bool,
+    has_dac_search: bool,
+) -> TargetCheck {
+    use std::collections::VecDeque;
+    use std::ffi::{OsStr, OsString};
+    use std::path::Component;
+
+    let push_parts = |bytes: &[u8], dst: &mut VecDeque<OsString>| {
+        for c in Path::new(OsStr::from_bytes(bytes)).components() {
+            match c {
+                Component::Normal(n) => dst.push_back(n.to_owned()),
+                Component::ParentDir => dst.push_back(OsString::from("..")),
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            }
+        }
+    };
+
+    let mut cur_parts: Vec<OsString> = Vec::new();
+    if raw.first() != Some(&b'/') {
+        for c in cwd.components() {
+            match c {
+                Component::Normal(n) => cur_parts.push(n.to_owned()),
+                Component::ParentDir => {
+                    cur_parts.pop();
+                }
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            }
+        }
+    }
+
+    let mut must_be_dir = raw.ends_with(b"/") || raw.ends_with(b"/.") || raw.ends_with(b"/..");
+    let mut todo = VecDeque::new();
+    push_parts(raw, &mut todo);
+
+    let build_dir = |parts: &[OsString]| -> PathBuf {
+        let mut p = base.to_path_buf();
+        for seg in parts {
+            p.push(seg);
+        }
+        p
+    };
+
+    let mut links = 0u32;
+    while let Some(seg) = todo.pop_front() {
+        let cur_dir = build_dir(&cur_parts);
+        if !cur_parts.is_empty() || base == Path::new("/") {
+            match fs::symlink_metadata(&cur_dir) {
+                Ok(m) if !m.is_dir() => return TargetCheck::NotDir,
+                Ok(m) if !can_search_dir_as(&m, uid, gid, groups, has_dac_search) => return TargetCheck::SearchDenied,
+                Ok(_) => {}
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return TargetCheck::Missing,
+                Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => return TargetCheck::NotDir,
+                Err(e) if e.raw_os_error() == Some(libc::EACCES) => return TargetCheck::SearchDenied,
+                Err(e) => return TargetCheck::Other(e),
+            }
+        }
+        if seg == ".." {
+            cur_parts.pop();
+            continue;
+        }
+        let candidate = cur_dir.join(&seg);
+        let meta = match fs::symlink_metadata(&candidate) {
+            Ok(m) => m,
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return TargetCheck::Missing,
+            Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => return TargetCheck::NotDir,
+            Err(e) if e.raw_os_error() == Some(libc::EACCES) => return TargetCheck::SearchDenied,
+            Err(e) => return TargetCheck::Other(e),
+        };
+        if meta.file_type().is_symlink() {
+            links += 1;
+            if links > 40 {
+                return TargetCheck::Other(io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            let target = match fs::read_link(&candidate) {
+                Ok(t) => t,
+                Err(e) if e.raw_os_error() == Some(libc::EACCES) => return TargetCheck::SearchDenied,
+                Err(e) => return TargetCheck::Other(e),
+            };
+            let tbytes = target.as_os_str().as_bytes();
+            if tbytes.first() == Some(&b'/') {
+                cur_parts.clear();
+            }
+            if todo.is_empty() && (tbytes.ends_with(b"/") || tbytes.ends_with(b"/.") || tbytes.ends_with(b"/..")) {
+                must_be_dir = true;
+            }
+            let mut next = VecDeque::new();
+            push_parts(tbytes, &mut next);
+            for item in next.into_iter().rev() {
+                todo.push_front(item);
+            }
+            continue;
+        }
+        if !todo.is_empty() {
+            if !meta.is_dir() {
+                return TargetCheck::NotDir;
+            }
+            cur_parts.push(seg);
+        } else if meta.is_dir() {
+            return TargetCheck::Directory;
+        } else if must_be_dir {
+            return TargetCheck::NotDir;
+        } else if can_execute_as(&meta, uid, gid, groups, has_dac_override) {
+            return TargetCheck::Executable;
+        } else {
+            return TargetCheck::PermissionDenied;
+        }
+    }
+
+    let final_dir = build_dir(&cur_parts);
+    match fs::symlink_metadata(&final_dir) {
+        Ok(m) if m.is_dir() => TargetCheck::Directory,
+        Ok(_) => TargetCheck::NotDir,
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => TargetCheck::Missing,
+        Err(e) if e.raw_os_error() == Some(libc::EACCES) => TargetCheck::SearchDenied,
+        Err(e) => TargetCheck::Other(e),
+    }
+}
+
+/// Resolves `p.argv[0]` inside `base` (with container-relative working directory
+/// `cwd`) for `(uid, gid, groups)`, returning `Ok(exe_cstr)` or `Err((exit_code,
+/// docker_error_message))` matching Docker/runc's exit codes (`126` vs `127`)
+/// and wording.
+fn resolve_command_in(
+    base: &Path,
+    cwd: &Path,
+    p: &Prepared,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    groups: &[libc::gid_t],
+) -> Result<CString, (i32, String)> {
+    let Some(argv0) = p.argv.first() else {
+        return Err((127, not_found_in_path(c"")));
+    };
+    let name = argv0.as_bytes();
+    if name.is_empty() {
+        return Err((127, not_found_in_path(argv0)));
+    }
+    let (dac_override, dac_search) = user_dac_caps(p, uid);
+    if name.contains(&b'/') {
+        let disp = argv0.to_string_lossy();
+        return match inspect_target_in(base, cwd, name, uid, gid, groups, dac_override, dac_search) {
+            TargetCheck::Executable => Ok(argv0.clone()),
+            TargetCheck::Directory => Err((126, format!("{}exec: \"{disp}\": is a directory: permission denied", sys::CANNOT_START_PROCESS))),
+            TargetCheck::PermissionDenied => Err((126, format!("{}exec: \"{disp}\": permission denied", sys::CANNOT_START_PROCESS))),
+            TargetCheck::SearchDenied => Err((126, format!("{}exec: \"{disp}\": stat {disp}: permission denied", sys::CANNOT_START_PROCESS))),
+            TargetCheck::Missing => Err((127, format!("{}exec: \"{disp}\": stat {disp}: no such file or directory", sys::CANNOT_START_PROCESS))),
+            TargetCheck::NotDir => Err((127, format!("{}exec: \"{disp}\": stat {disp}: not a directory", sys::CANNOT_START_PROCESS))),
+            TargetCheck::Other(e) => Err((127, format!("{}exec: \"{disp}\": {e}", sys::CANNOT_START_PROCESS))),
+        };
+    }
+
+    for dir in &p.path_dirs {
+        let mut full = Vec::with_capacity(dir.len() + 1 + name.len());
+        full.extend_from_slice(dir);
+        full.push(b'/');
+        full.extend_from_slice(name);
+        let Ok(c) = CString::new(full) else { continue };
+        if matches!(
+            inspect_target_in(base, cwd, c.as_bytes(), uid, gid, groups, dac_override, dac_search),
+            TargetCheck::Executable
+        ) {
+            return Ok(c);
+        }
+    }
+    Err((127, not_found_in_path(argv0)))
+}
+
+fn resolve_command(p: &Prepared, uid: libc::uid_t, gid: libc::gid_t, groups: &[libc::gid_t]) -> Result<CString, (i32, String)> {
+    let cwd = Path::new(std::ffi::OsStr::from_bytes(p.cwd.to_bytes()));
+    resolve_command_in(Path::new("/"), cwd, p, uid, gid, groups)
+}
+
+fn resolve_command_in_cwd(p: &Prepared, uid: libc::uid_t, gid: libc::gid_t, groups: &[libc::gid_t]) -> Result<CString, (i32, String)> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from(std::ffi::OsStr::from_bytes(p.cwd.to_bytes())));
+    resolve_command_in(Path::new("/"), &cwd, p, uid, gid, groups)
+}
+
+fn find_step_executable(p: &Prepared, uid: libc::uid_t, gid: libc::gid_t, groups: &[libc::gid_t]) -> Option<CString> {
     let name = p.argv.first()?.as_bytes();
-    // An empty name is no program: joined to a PATH directory it would name
-    // the directory itself and fail with a misleading "is a directory".
     if name.is_empty() {
         return None;
     }
     if name.contains(&b'/') {
         return Some(p.argv[0].clone());
     }
-    p.path_dirs.iter().find_map(|dir| {
-        let mut full = Vec::with_capacity(dir.len() + 1 + name.len());
-        full.extend_from_slice(dir);
-        full.push(b'/');
-        full.extend_from_slice(name);
-        let c = CString::new(full).ok()?;
-        is_executable_file(&c).then_some(c)
-    })
+    resolve_command_in_cwd(p, uid, gid, groups).ok()
 }
 
 #[cfg(test)]
@@ -5279,26 +5838,186 @@ mod tests {
         };
         let dir = missing.display().to_string();
         assert_eq!(
-            super::command_not_found(&prepared("nocommandbythatname", &dir)).as_deref(),
-            Some("unable to start container process: exec: \"nocommandbythatname\": executable file not found in $PATH")
+            super::resolve_command(&prepared("nocommandbythatname", &dir), 0, 0, &[0]),
+            Err((127, "unable to start container process: exec: \"nocommandbythatname\": executable file not found in $PATH".to_owned()))
         );
         // A searchable directory named `app` on $PATH is not an executable file.
         let a_only = dir_a.display().to_string();
         assert_eq!(
-            super::command_not_found(&prepared("app", &a_only)).as_deref(),
-            Some("unable to start container process: exec: \"app\": executable file not found in $PATH")
+            super::resolve_command(&prepared("app", &a_only), 0, 0, &[0]),
+            Err((127, "unable to start container process: exec: \"app\": executable file not found in $PATH".to_owned()))
         );
         // When a later $PATH entry has a real executable `app`, the earlier directory is skipped.
         let a_then_b = format!("{}:{}", dir_a.display(), dir_b.display());
-        assert_eq!(super::command_not_found(&prepared("app", &a_then_b)), None);
         assert_eq!(
-            super::find_executable(&prepared("app", &a_then_b)),
-            Some(std::ffi::CString::new(real_app.to_string_lossy().as_bytes()).unwrap())
+            super::resolve_command(&prepared("app", &a_then_b), 0, 0, &[0]),
+            Ok(std::ffi::CString::new(real_app.to_string_lossy().as_bytes()).unwrap())
         );
-        assert_eq!(super::command_not_found(&prepared("sh", &format!("{dir}:/bin:/usr/bin"))), None);
-        assert_eq!(super::command_not_found(&prepared("/no/such/file", &dir)), None);
-        assert_eq!(super::command_not_found(&prepared("nocommandbythatname", &format!("{dir}:bin"))), None);
+        assert!(super::resolve_command(&prepared("sh", &format!("{dir}:/bin:/usr/bin")), 0, 0, &[0]).is_ok());
+        assert_eq!(
+            super::resolve_command(&prepared("/no/such/file", &dir), 0, 0, &[0]),
+            Err((127, "unable to start container process: exec: \"/no/such/file\": stat /no/such/file: no such file or directory".to_owned()))
+        );
+        assert_eq!(
+            super::resolve_command(&prepared("nocommandbythatname", &format!("{dir}:bin")), 0, 0, &[0]),
+            Err((127, "unable to start container process: exec: \"nocommandbythatname\": executable file not found in $PATH".to_owned()))
+        );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn target_user_execute_permissions_and_path_commands_match_docker() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        use std::path::Path;
+
+        // 1. Pure POSIX + CAP_DAC_OVERRIDE permission matrix.
+        let reg = libc::S_IFREG;
+        let dir_bit = libc::S_IFDIR;
+        assert!(!super::can_execute_mode(dir_bit | 0o755, 0, 0, 0, 0, &[0], true), "directories are never executable files");
+        assert!(!super::can_execute_mode(reg | 0o644, 0, 0, 0, 0, &[0], true), "0644 is denied even for root with CAP_DAC_OVERRIDE");
+        assert!(super::can_execute_mode(reg | 0o700, 1000, 1000, 0, 0, &[0], true), "root with CAP_DAC_OVERRIDE executes 0700 owned by 1000");
+        assert!(!super::can_execute_mode(reg | 0o700, 1000, 1000, 0, 0, &[0], false), "root without CAP_DAC_OVERRIDE is denied 0700 owned by 1000");
+        assert!(!super::can_execute_mode(reg | 0o700, 0, 0, 65534, 65534, &[65534], false), "65534 is denied 0700 root:root");
+        assert!(super::can_execute_mode(reg | 0o700, 1000, 1000, 1000, 1000, &[1000], false), "owner executes 0700");
+        assert!(!super::can_execute_mode(reg | 0o070, 1000, 1000, 1000, 1000, &[1000], false), "owner bits take precedence over group bits");
+        assert!(super::can_execute_mode(reg | 0o750, 0, 2000, 65534, 65534, &[65534, 2000], false), "supplementary group grants 0750");
+        assert!(super::can_execute_mode(reg | 0o705, 0, 0, 65534, 65534, &[65534], false), "other bit grants 0705");
+
+        // 2. Container rootfs command resolution for bare names, absolute/relative paths, symlinks, and inaccessible parents.
+        let root = std::env::temp_dir().join(format!("kiri-exec-perms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["usr/local/bin", "usr/bin", "bin", "etc", "work", "opt/locked"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let owner = std::fs::metadata(&root).unwrap().uid();
+        let non_owner = if owner == 65534 { 65533 } else { 65534 };
+
+        let secret = root.join("usr/local/bin/secretcmd");
+        std::fs::write(&secret, b"#!/bin/sh\necho hi\n").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let passwd = root.join("etc/passwd");
+        std::fs::write(&passwd, b"root:x:0:0:root:/root:/bin/sh\n").unwrap();
+        std::fs::set_permissions(&passwd, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let busybox = root.join("bin/busybox");
+        std::fs::write(&busybox, b"\x7fELF").unwrap();
+        std::fs::set_permissions(&busybox, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink("/bin/busybox", root.join("bin/sh")).unwrap();
+
+        let work_script = root.join("work/run.sh");
+        std::fs::write(&work_script, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&work_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let hidden = root.join("opt/locked/tool");
+        std::fs::write(&hidden, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(root.join("opt/locked"), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let make_p = |argv: &str, path: &str, cwd: &str, caps: u64| {
+            let mut buf = Vec::new();
+            let net = Net { bridge: "", ip: [0; 4], prefix: 0, gateway: [0; 4], extra_hosts: &[], dns_names: &[], opts: &[] };
+            let env = format!("PATH={path}");
+            encode_run(&mut buf, "c1", &[], &[argv], &[env.as_str()], cwd, "", "c1", 0, net, &[], &Limits::default(), caps, &[] as &[&str], &[]);
+            let Ok(Msg::Run(spec)) = decode(&buf) else { panic!() };
+            super::prepare(spec.argv, spec.env, spec.cwd, spec.user, Some(spec.hostname), spec.flags, spec.caps).unwrap()
+        };
+        let std_path = "/usr/local/bin:/usr/bin:/bin";
+
+        // `0700` binary in `/usr/local/bin/secretcmd` run as `non_owner` (`65534`):
+        // bare `$PATH` lookup skips non-executable entries and refuses start with 127
+        // (`executable file not found in $PATH`, matching Go `exec.LookPath` in runc),
+        // while slash path `/usr/local/bin/secretcmd` refuses start with 126 (`permission denied`).
+        assert_eq!(
+            super::resolve_command_in(&root, Path::new("/"), &make_p("secretcmd", std_path, "/", 0), non_owner, non_owner, &[non_owner]),
+            Err((127, "unable to start container process: exec: \"secretcmd\": executable file not found in $PATH".to_owned()))
+        );
+        assert_eq!(
+            super::resolve_command_in(&root, Path::new("/"), &make_p("/usr/local/bin/secretcmd", std_path, "/", 0), non_owner, non_owner, &[non_owner]),
+            Err((126, "unable to start container process: exec: \"/usr/local/bin/secretcmd\": permission denied".to_owned()))
+        );
+        // Owner and root (with CAP_DAC_OVERRIDE) can execute `0700`; if `/usr/bin/secretcmd` (`0755`) also exists, `non_owner` skips `/usr/local/bin/secretcmd` and runs `/usr/bin/secretcmd`.
+        assert_eq!(
+            super::resolve_command_in(&root, Path::new("/"), &make_p("secretcmd", std_path, "/", 0), owner, owner, &[owner]),
+            Ok(std::ffi::CString::new("/usr/local/bin/secretcmd").unwrap())
+        );
+        assert_eq!(
+            super::resolve_command_in(&root, Path::new("/"), &make_p("secretcmd", std_path, "/", 0), 0, 0, &[0]),
+            Ok(std::ffi::CString::new("/usr/local/bin/secretcmd").unwrap())
+        );
+        let fallback_secret = root.join("usr/bin/secretcmd");
+        std::fs::write(&fallback_secret, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&fallback_secret, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            super::resolve_command_in(&root, Path::new("/"), &make_p("secretcmd", std_path, "/", 0), non_owner, non_owner, &[non_owner]),
+            Ok(std::ffi::CString::new("/usr/bin/secretcmd").unwrap())
+        );
+
+        // Slash paths: `/etc/passwd` (126), `/etc` (126), `/no/such/bin` (127), `./no/such/bin` (127), `./run.sh` in `/work` (Ok), confined `/bin/sh` symlink (Ok), locked parent dir (126).
+        assert_eq!(
+            super::resolve_command_in(&root, Path::new("/"), &make_p("/etc/passwd", std_path, "/", 0), 0, 0, &[0]),
+            Err((126, "unable to start container process: exec: \"/etc/passwd\": permission denied".to_owned()))
+        );
+        assert_eq!(
+            super::resolve_command_in(&root, Path::new("/"), &make_p("/etc", std_path, "/", 0), 0, 0, &[0]),
+            Err((126, "unable to start container process: exec: \"/etc\": is a directory: permission denied".to_owned()))
+        );
+        assert_eq!(
+            super::resolve_command_in(&root, Path::new("/"), &make_p("/no/such/bin", std_path, "/", 0), 0, 0, &[0]),
+            Err((127, "unable to start container process: exec: \"/no/such/bin\": stat /no/such/bin: no such file or directory".to_owned()))
+        );
+        assert_eq!(
+            super::resolve_command_in(&root, Path::new("/work"), &make_p("./no/such/bin", std_path, "/work", 0), 0, 0, &[0]),
+            Err((127, "unable to start container process: exec: \"./no/such/bin\": stat ./no/such/bin: no such file or directory".to_owned()))
+        );
+        assert_eq!(
+            super::resolve_command_in(&root, Path::new("/work"), &make_p("./run.sh", std_path, "/work", 0), non_owner, non_owner, &[non_owner]),
+            Ok(std::ffi::CString::new("./run.sh").unwrap())
+        );
+        assert_eq!(
+            super::resolve_command_in(&root, Path::new("/"), &make_p("sh", std_path, "/", 0), non_owner, non_owner, &[non_owner]),
+            Ok(std::ffi::CString::new("/bin/sh").unwrap())
+        );
+        assert_eq!(
+            super::resolve_command_in(&root, Path::new("/"), &make_p("/opt/locked/tool", "/opt/locked:/bin", "/", 0), non_owner, non_owner, &[non_owner]),
+            Err((126, "unable to start container process: exec: \"/opt/locked/tool\": stat /opt/locked/tool: permission denied".to_owned()))
+        );
+        assert_eq!(
+            super::resolve_command_in(&root, Path::new("/"), &make_p("tool", "/opt/locked:/bin", "/", 0), non_owner, non_owner, &[non_owner]),
+            Err((127, "unable to start container process: exec: \"tool\": executable file not found in $PATH".to_owned()))
+        );
+
+        // 3. Forked `child_refuse` exit code (`126` vs `127`) and `close_from_except` preserving `status_fd`.
+        for want_code in [126, 127] {
+            let (status_r, status_w) = super::sys::pipe().unwrap();
+            let (extra_r, extra_w) = super::sys::pipe().unwrap();
+            let keep_fd = status_w.as_raw_fd();
+            let extra_fd = extra_w.as_raw_fd();
+            // SAFETY: single-syscall forked child.
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0);
+            if pid == 0 {
+                super::sys::close_from_except(3, Some(keep_fd));
+                let extra_closed = unsafe { libc::fcntl(extra_fd, libc::F_GETFD) } < 0;
+                if !extra_closed {
+                    unsafe { libc::_exit(99) };
+                }
+                super::sys::child_refuse(keep_fd, want_code, "exec: \"/x\": refused", 2);
+            }
+            drop((status_w, extra_r, extra_w));
+            let mut st = 0;
+            assert_eq!(unsafe { libc::waitpid(pid, &mut st, 0) }, pid);
+            assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == want_code, "status={st:#x}");
+            assert_eq!(
+                super::exec_refused(status_r.as_raw_fd(), std::time::Duration::from_millis(200)).as_deref(),
+                Some("exec: \"/x\": refused")
+            );
+        }
+
+        std::fs::set_permissions(root.join("opt/locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// `network connect` to a user network (#449): the embedded DNS becomes
@@ -5365,7 +6084,7 @@ mod tests {
 
     #[test]
     fn mounts_go_parents_first_whatever_order_they_came_in() {
-        let m = |t: &str| super::Mount { source: None, within: None, subpath: None, target: std::ffi::CString::new(t).unwrap(), ro: false, dir: true, copy_up: false, tmpfs_opts: None, tmpfs_flags: 0, loop_mount: None };
+        let m = |t: &str| super::Mount { source: None, within: None, subpath: None, target: std::ffi::CString::new(t).unwrap(), ro: false, dir: true, copy_up: false, relabel: None, tmpfs_opts: None, tmpfs_flags: 0, loop_mount: None };
         let mut mounts = vec![m("app/node_modules"), m("app"), m("data"), m("app/cache/x"), m(".")];
         mounts.sort_by_key(|x| super::depth(&x.target));
         let order: Vec<_> = mounts.iter().map(|x| x.target.to_str().unwrap()).collect();
@@ -5756,8 +6475,8 @@ mod tests {
         assert!(super::lookup_existing(r.as_fd(), Path::new("/")).unwrap().is_none(), "root itself is not returned");
         assert_eq!(super::lookup_existing(r.as_fd(), Path::new("/custom/loop_a")).unwrap_err().raw_os_error(), Some(libc::ELOOP));
         let paths = [std::ffi::CString::new("/etc/os-release").unwrap()];
-        assert!(super::api_paths(r.as_fd(), true, &paths, &paths, None).is_ok(), "privileged skips api_paths");
-        assert!(super::api_paths(r.as_fd(), false, &[], &paths, None).is_err(), "unprivileged applies masked paths");
+        assert!(super::api_paths(r.as_fd(), true, &paths, &paths, None, None).is_ok(), "privileged skips api_paths");
+        assert!(super::api_paths(r.as_fd(), false, &[], &paths, None, None).is_err(), "unprivileged applies masked paths");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -6101,5 +6820,43 @@ mod tests {
             assert_eq!(libc::kill(pid, 0), -1);
             assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
         }
+    }
+
+    #[test]
+    fn parse_mount_lines_handles_selinux_relabel_and_rejects_bad_flags() {
+        let dir = std::env::temp_dir().join(format!("kiri-init-mount-relabel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = dir.join("a");
+        let b = dir.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let lines = [
+            format!("{}\t/shared\trelabel=z", a.display()),
+            format!("{}\t/priv\trelabel=Z,ro", b.display()),
+            "/tmp\t/host-tmp\trelabel=z".to_owned(),
+        ];
+        let parsed = super::parse_mount_lines(lines.iter().map(String::as_str)).unwrap();
+        assert_eq!(parsed[0].relabel, Some(super::Relabel::Shared));
+        assert!(!parsed[0].ro);
+        assert_eq!(parsed[1].relabel, Some(super::Relabel::Private));
+        assert!(parsed[1].ro);
+        assert_eq!(parsed[2].relabel, Some(super::Relabel::Shared));
+
+        for bad in [
+            format!("{}\t/x\trelabel=z,relabel=Z", a.display()),
+            format!("{}\t/x\trelabel=bogus", a.display()),
+            "tmpfs\t/x\ttmpfs,relabel=z".to_owned(),
+        ] {
+            assert!(super::parse_mount_lines([bad.as_str()].into_iter()).is_err(), "{bad}");
+        }
+        assert_eq!(
+            super::super::selinux::check_relabel_path(std::path::Path::new("/")).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            super::super::selinux::check_relabel_path(std::path::Path::new("/tmp")).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

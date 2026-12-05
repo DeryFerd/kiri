@@ -7,7 +7,7 @@
 
 use std::io;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -56,6 +56,7 @@ pub(crate) enum Cmd {
     /// Start, except that an engine the person stopped stays stopped.
     Launch,
     Stop,
+    ExternalStop(u64),
     Refresh,
     Pull(String),
     RemoveImage(String),
@@ -75,6 +76,8 @@ struct PageCmd {
     cmd: String,
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    source: String,
     #[serde(default)]
     id: String,
     #[serde(default)]
@@ -226,6 +229,7 @@ fn emit_stopped(zero_vm: bool) {
 /// Called after an external `POST /kiri/wake` (for example `kiri start` from
 /// the CLI) wakes Kiri through the named pipe while `kiri-win` was stopped.
 pub(crate) fn on_external_wake() {
+    crate::relay::renew();
     crate::win::spawn_logged("kiri-wake-roots", || send_windows_roots(true));
     crate::win::spawn_logged("kiri-wake-proxy", send_windows_proxy);
     crate::win::spawn_logged("kiri-wake-catchup", crate::update::catch_up_engine);
@@ -236,13 +240,17 @@ pub(crate) fn on_external_wake() {
 }
 
 /// Called after an external `POST /kiri/stop` (`kiri engine stop`) stops the
-/// WSL daemon through the named pipe: marks `kiri-win` stopped immediately so
-/// subsequent pipe/status checks see the stopped gate without a race, then
-/// tells the engine thread to tear down bridges/relays, terminate Kiri's
-/// dedicated WSL distro, and update the window and tray (#983).
-pub(crate) fn on_external_stop() {
-    crate::serve::set_stopped(true);
-    send(Cmd::Stop);
+/// WSL daemon through the named pipe: tears down bridges/relays immediately if
+/// `seq` has not already been superseded by a subsequent `POST /kiri/wake`
+/// (such as during `kiri engine restart`), then asks the engine thread to
+/// finish stopping shares, WSL, and the UI (#983, #1049).
+pub(crate) fn on_external_stop(seq: u64) {
+    if !crate::serve::is_stop_seq_current(seq) {
+        return;
+    }
+    crate::serve::stop_bridge();
+    crate::relay::stop();
+    send(Cmd::ExternalStop(seq));
 }
 
 fn engine(rx: &Receiver<Cmd>, tx: Sender<Cmd>) {
@@ -284,6 +292,19 @@ fn engine(rx: &Receiver<Cmd>, tx: Sender<Cmd>) {
                 crate::serve::set_stopped(true);
                 crate::serve::stop_bridge();
                 crate::relay::stop();
+                crate::ports::notify();
+                crate::watch::notify_containers_changed();
+                terminate_kiri_distro();
+                emit_stopped(true);
+            }
+            Ok(Cmd::ExternalStop(seq)) => {
+                if !crate::serve::is_stop_seq_current(seq) {
+                    continue;
+                }
+                sharing::close_all();
+                if !crate::serve::is_stop_seq_current(seq) {
+                    continue;
+                }
                 crate::ports::notify();
                 crate::watch::notify_containers_changed();
                 terminate_kiri_distro();
@@ -362,6 +383,7 @@ fn engine(rx: &Receiver<Cmd>, tx: Sender<Cmd>) {
             }
             Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {
+                maybe_heal_external_cli_plugins();
                 if crate::app::is_visible() {
                     emit_docker_state_if_changed();
                 }
@@ -1038,6 +1060,31 @@ fn docker_state() -> (String, String) {
 }
 
 static LAST_DOCKER_STATE: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
+static LAST_EXTERNAL_PLUGINS: AtomicU8 = AtomicU8::new(u8::MAX);
+
+fn external_plugins_changed(slot: &AtomicU8, now: u8) -> bool {
+    let prev = slot.swap(now, Ordering::AcqRel);
+    prev != u8::MAX && prev != now
+}
+
+fn current_external_plugin_mask() -> u8 {
+    let exe = std::env::current_exe().ok();
+    let local = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
+    let plugins = crate::dockerctx::find_windows_cli_plugins(exe.as_deref(), local.as_deref());
+    let sys_dirs = crate::dockerctx::windows_system_plugin_dirs();
+    let sys_refs: Vec<&std::path::Path> = sys_dirs.iter().map(std::path::PathBuf::as_path).collect();
+    let desktop = std::env::var_os("ProgramFiles").is_some_and(|p| std::path::Path::new(&p).join(r"Docker\Docker\Docker Desktop.exe").is_file());
+    crate::dockerctx::windows_external_plugin_mask(&sys_refs, plugins.as_deref(), local.as_deref(), desktop)
+}
+
+fn maybe_heal_external_cli_plugins() {
+    if crate::serve::setup_pending() {
+        return;
+    }
+    if external_plugins_changed(&LAST_EXTERNAL_PLUGINS, current_external_plugin_mask()) {
+        heal_docker_config(&crate::client::pipe());
+    }
+}
 
 fn emit_docker_state() {
     let (status, sock) = docker_state();
@@ -1086,6 +1133,7 @@ fn spawn_docker_state(force: bool) {
         let _guard = Guard(&BUSY);
         loop {
             RERUN.store(false, Ordering::Release);
+            maybe_heal_external_cli_plugins();
             if FORCE.swap(false, Ordering::AcqRel) {
                 emit_docker_state();
             } else {
@@ -1114,6 +1162,10 @@ pub fn heal_docker_config(pipe: &str) {
     let sys_dirs = crate::dockerctx::windows_system_plugin_dirs();
     let sys_refs: Vec<&std::path::Path> = sys_dirs.iter().map(std::path::PathBuf::as_path).collect();
     let desktop = std::env::var_os("ProgramFiles").is_some_and(|p| std::path::Path::new(&p).join(r"Docker\Docker\Docker Desktop.exe").is_file());
+    LAST_EXTERNAL_PLUGINS.store(
+        crate::dockerctx::windows_external_plugin_mask(&sys_refs, plugins.as_deref(), local.as_deref(), desktop),
+        Ordering::Release,
+    );
     let host = npipe_host(pipe);
     match crate::dockerctx::repair_windows_config(
         &dir,
@@ -1493,6 +1545,65 @@ mod tests {
         let put_req = String::from_utf8(proxy_put.lock().unwrap().clone()).unwrap();
         assert!(get_req.starts_with("GET /kiri/proxy HTTP/1.1\r\n") && get_req.contains("\r\nX-Kiri-Background: 1\r\n"), "{get_req}");
         assert!(put_req.starts_with("PUT /kiri/proxy/system HTTP/1.1\r\n") && put_req.contains("\r\nX-Kiri-Background: 1\r\n"), "{put_req}");
+    }
+
+    #[test]
+    fn windows_proxy_parses_socks_and_relays_loopback_ports() {
+        let reg_socks_only = "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\r\n    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    socks=127.0.0.1:10808\r\n    ProxyOverride    REG_SZ    localhost;127.*;<local>\r\n";
+        let parsed = super::parse_windows_proxy_reg(reg_socks_only);
+        assert_eq!(parsed["http"], "socks5h://127.0.0.1:10808");
+        assert_eq!(parsed["https"], "socks5h://127.0.0.1:10808");
+        assert_eq!(parsed["no_proxy"], serde_json::json!(["localhost", "127.*"]));
+        assert_eq!(parsed["pac"], false);
+
+        // Default SOCKS port 1080 when omitted.
+        let reg_socks_default_port = "    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    socks=127.0.0.1\r\n";
+        let parsed_default = super::parse_windows_proxy_reg(reg_socks_default_port);
+        assert_eq!(parsed_default["http"], "socks5h://127.0.0.1:1080");
+        assert_eq!(parsed_default["https"], "socks5h://127.0.0.1:1080");
+
+        // Explicit http= keeps http while unset https= falls back to socks=.
+        let reg_mixed = "    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    http=127.0.0.1:7890;socks=127.0.0.1:10808\r\n";
+        let parsed_mixed = super::parse_windows_proxy_reg(reg_mixed);
+        assert_eq!(parsed_mixed["http"], "127.0.0.1:7890");
+        assert_eq!(parsed_mixed["https"], "socks5h://127.0.0.1:10808");
+
+        // Explicit http= and https= take precedence over socks=.
+        let reg_all = "    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:10808\r\n";
+        let parsed_all = super::parse_windows_proxy_reg(reg_all);
+        assert_eq!(parsed_all["http"], "127.0.0.1:7890");
+        assert_eq!(parsed_all["https"], "127.0.0.1:7891");
+
+        // AutoConfigURL sets pac = true even when ProxyEnable is 0x0.
+        let reg_pac = "    ProxyEnable    REG_DWORD    0x0\r\n    AutoConfigURL    REG_SZ    http://wpad.corp/wpad.dat\r\n";
+        let parsed_pac = super::parse_windows_proxy_reg(reg_pac);
+        assert_eq!(parsed_pac["http"], serde_json::Value::Null);
+        assert_eq!(parsed_pac["https"], serde_json::Value::Null);
+        assert_eq!(parsed_pac["pac"], true);
+
+        // Loopback SOCKS5 system and custom ports are registered with the WSL relay.
+        let custom_json = br#"{"settings":{"http":"","https":"socks5://localhost:1080"}}"#;
+        let _proxy_get = super::client::mock_reply(
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", custom_json.len())
+                .into_bytes()
+                .into_iter()
+                .chain(custom_json.iter().copied())
+                .collect::<Vec<_>>()
+                .as_slice(),
+        );
+        let proxy_put = super::client::mock_reply(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        let mut requested = Vec::new();
+        super::push_windows_proxy(parsed, |ports| {
+            requested = ports.to_vec();
+            std::collections::HashMap::from([(1080, 41080), (10808, 41808)])
+        });
+        assert_eq!(requested, vec![1080, 10808]);
+        let put_req = String::from_utf8(proxy_put.lock().unwrap().clone()).unwrap();
+        let (_, body_raw) = put_req.split_once("\r\n\r\n").unwrap();
+        let sent: serde_json::Value = serde_json::from_str(body_raw).unwrap();
+        assert_eq!(sent["https"], "socks5h://127.0.0.1:10808");
+        assert_eq!(sent["relay"]["1080"], 41080);
+        assert_eq!(sent["relay"]["10808"], 41808);
     }
 
     #[test]
@@ -1878,12 +1989,12 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         }
         "build" => {
             crate::win::spawn_logged("kiri-build-detail", move || {
-                emit(match crate::builds::detail(&c.name, &c.id) {
+                emit(match crate::builds::detail_for(&c.source, &c.name, &c.id) {
                     Ok(mut b) => {
                         b["type"] = "build".into();
                         b
                     }
-                    Err(e) => json!({"type": "build", "builder": c.name, "id": c.id, "error": {"message": e.to_string()}, "steps": [], "failed": true}),
+                    Err(e) => json!({"type": "build", "builder": c.name, "source": c.source, "id": c.id, "error": {"message": e.to_string()}, "steps": [], "failed": true}),
                 }
                 .to_string());
             });
@@ -1891,12 +2002,12 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         // Builds → Layers: the image a build made.
         "buildlayers" => {
             crate::win::spawn_logged("kiri-build-layers", move || {
-                emit(match crate::builds::layers(&c.name, &c.id) {
+                emit(match crate::builds::layers_for(&c.source, &c.name, &c.id) {
                     Ok(mut l) => {
                         l["type"] = "buildlayers".into();
                         l
                     }
-                    Err(e) => json!({"type": "buildlayers", "builder": c.name, "id": c.id, "error": e.to_string()}),
+                    Err(e) => json!({"type": "buildlayers", "builder": c.name, "source": c.source, "id": c.id, "error": e.to_string()}),
                 }
                 .to_string());
             });
@@ -1963,7 +2074,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         "advisory" => crate::scan::open_advisory(&c.name),
         "rmbuild" => {
             crate::win::spawn_logged("kiri-rm-build", move || {
-                if let Err(e) = crate::builds::remove(&c.name, &c.id) {
+                if let Err(e) = crate::builds::remove_for(&c.source, &c.name, &c.id) {
                     emit(notice("error", &trf("Couldn't remove the build: {error}", &[("error", &e)])));
                 }
                 spawn_builds_fn();
@@ -1975,6 +2086,14 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         }
         "volumesizes" => {
             spawn_volume_sizes();
+        }
+        // Settings > Storage: what uses Kiri's space, without waking the VM.
+        "diskusage" => {
+            crate::win::spawn_logged("kiri-disk-usage", || {
+                let mut v = if crate::serve::is_stopped() { json!({}) } else { client::get_background("/kiri/disk-usage").unwrap_or_else(|_| json!({})) };
+                v["type"] = "diskusage".into();
+                emit(v.to_string());
+            });
         }
         "storagepick" => {
             crate::app::pick_folder(&tr("Choose a storage folder"), |path| {
@@ -2055,28 +2174,74 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
 
 /// Windows' proxy, from Internet Settings, for the daemon's "system" mode:
 /// `{http, https, no_proxy, pac}`. ProxyServer is `host:port` for every
-/// protocol, or `http=host:port;https=host:port`.
+/// protocol, or `http=host:port;https=host:port;socks=host:port`.
 fn windows_proxy() -> Value {
     let mut cmd = crate::win::tool("reg");
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
     let out = cmd.args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings"]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    parse_windows_proxy_reg(&out)
+}
+
+fn format_socks_proxy(raw: &str) -> Option<String> {
+    let v = raw.trim();
+    if v.is_empty() {
+        return None;
+    }
+    if let Some((scheme, rest)) = v.split_once("://") {
+        if rest.is_empty() {
+            return None;
+        }
+        if scheme.eq_ignore_ascii_case("socks") {
+            return Some(format!("socks5h://{rest}"));
+        }
+        return Some(format!("{}://{rest}", scheme.to_ascii_lowercase()));
+    }
+    let has_port = if v.ends_with(']') {
+        false
+    } else {
+        v.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok_and(|p| p != 0))
+    };
+    if has_port {
+        Some(format!("socks5h://{v}"))
+    } else if v.contains(':') && !v.starts_with('[') {
+        Some(format!("socks5h://[{v}]:1080"))
+    } else {
+        Some(format!("socks5h://{v}:1080"))
+    }
+}
+
+fn parse_windows_proxy_reg(out: &str) -> Value {
     let field = |name: &str| out.lines().find_map(|l| {
         let mut p = l.split_whitespace();
         (p.next()? == name).then(|| p.skip(1).collect::<Vec<_>>().join(" "))
     });
     let enabled = field("ProxyEnable").is_some_and(|v| v == "0x1");
     let server = if enabled { field("ProxyServer").unwrap_or_default() } else { String::new() };
-    let (mut http, mut https) = (None, None);
+    let server = server.trim();
+    let (mut http, mut https, mut socks) = (None, None, None);
     if server.contains('=') {
         for part in server.split(';') {
-            match part.split_once('=') {
-                Some(("http", v)) => http = Some(v.to_owned()),
-                Some(("https", v)) => https = Some(v.to_owned()),
+            let Some((k, v)) = part.split_once('=') else { continue };
+            let v = v.trim();
+            if v.is_empty() {
+                continue;
+            }
+            match k.trim().to_ascii_lowercase().as_str() {
+                "http" => http = Some(v.to_owned()),
+                "https" => https = Some(v.to_owned()),
+                "socks" | "socks5" | "socks5h" => socks = format_socks_proxy(v),
                 _ => {}
             }
         }
+        http = http.or_else(|| socks.clone());
+        https = https.or(socks);
     } else if !server.is_empty() {
-        (http, https) = (Some(server.clone()), Some(server));
+        let normalized = if server.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("socks://")) {
+            format!("socks5h://{}", &server[8..])
+        } else {
+            server.to_owned()
+        };
+        (http, https) = (Some(normalized.clone()), Some(normalized));
     }
     let no_proxy: Vec<String> = if enabled {
         field("ProxyOverride").unwrap_or_default().split(';').map(str::trim).filter(|h| !h.is_empty() && *h != "<local>").map(str::to_owned).collect()
@@ -2440,5 +2605,20 @@ mod notes_url_tests {
 
         let empty_err = expect_done("stop", answer(500, "")).unwrap_err();
         assert_eq!(empty_err.to_string(), "HTTP 500");
+    }
+
+    #[test]
+    fn external_plugin_watcher_detects_docker_desktop_install_and_uninstall_transitions() {
+        use std::sync::atomic::AtomicU8;
+        let slot = AtomicU8::new(u8::MAX);
+        // Uninitialised baseline records current mask without triggering a spurious transition.
+        assert!(!super::external_plugins_changed(&slot, 0));
+        assert!(!super::external_plugins_changed(&slot, 0));
+        // Docker Desktop installed while kiri-win is running: compose + buildx + Desktop appear.
+        assert!(super::external_plugins_changed(&slot, 0b111));
+        assert!(!super::external_plugins_changed(&slot, 0b111));
+        // Docker Desktop uninstalled while kiri-win is running: transitions back to 0 and triggers heal.
+        assert!(super::external_plugins_changed(&slot, 0));
+        assert!(!super::external_plugins_changed(&slot, 0));
     }
 }

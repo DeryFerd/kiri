@@ -22,6 +22,7 @@ mod rmtree;
 mod roots;
 mod rosetta;
 mod seccomp;
+mod selinux;
 mod stepdiff;
 mod stepmounts;
 mod stepssh;

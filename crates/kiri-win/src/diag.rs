@@ -206,7 +206,7 @@ fn report_text(containers: bool) -> String {
     redactor().apply(&out)
 }
 
-fn desktop_folder() -> io::Result<PathBuf> {
+fn shell_desktop() -> Option<PathBuf> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use windows::Win32::System::Com::CoTaskMemFree;
@@ -215,11 +215,38 @@ fn desktop_folder() -> io::Result<PathBuf> {
     // SAFETY: the shell returns a NUL-terminated path for the current user.
     // Copy its UTF-16 units before freeing the shell's allocation.
     unsafe {
-        let ptr = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None)?;
+        let ptr = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None).ok()?;
         let desktop = OsString::from_wide(ptr.as_wide());
         CoTaskMemFree(Some(ptr.0.cast()));
-        Ok(PathBuf::from(desktop))
+        (!desktop.is_empty()).then(|| PathBuf::from(desktop))
     }
+}
+
+fn resolve_report_dir(
+    shell_desktop: Option<PathBuf>,
+    user_profile: Option<PathBuf>,
+    temp_dir: PathBuf,
+) -> PathBuf {
+    if let Some(desktop) = shell_desktop.filter(|d| d.is_dir()) {
+        return desktop;
+    }
+    if let Some(profile) = user_profile {
+        let desktop = profile.join("Desktop");
+        if desktop.is_dir() {
+            return desktop;
+        }
+        if profile.is_dir() {
+            return profile;
+        }
+    }
+    temp_dir
+}
+
+fn report_dir() -> PathBuf {
+    let user_profile = std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    resolve_report_dir(shell_desktop(), user_profile, std::env::temp_dir())
 }
 
 fn report_path_in(desktop: &std::path::Path, now: SystemTime) -> PathBuf {
@@ -230,7 +257,7 @@ fn report_path_in(desktop: &std::path::Path, now: SystemTime) -> PathBuf {
 
 #[cfg(test)]
 fn report_path() -> io::Result<PathBuf> {
-    Ok(report_path_in(&desktop_folder()?, SystemTime::now()))
+    Ok(report_path_in(&report_dir(), SystemTime::now()))
 }
 
 fn save_report_in(desktop: &std::path::Path, text: &str) -> io::Result<PathBuf> {
@@ -240,7 +267,7 @@ fn save_report_in(desktop: &std::path::Path, text: &str) -> io::Result<PathBuf> 
 }
 
 fn save_report(text: &str) -> io::Result<PathBuf> {
-    save_report_in(&desktop_folder()?, text)
+    save_report_in(&report_dir(), text)
 }
 
 /// This install's random id, made once, as the Mac's ~/.kiri/install_id.
@@ -370,7 +397,7 @@ mod tests {
         // USERPROFILE. Change only the child's environment and write no report.
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "diag::tests::report_uses_the_shell_desktop"])
-            .env(EXPECTED, desktop_folder().unwrap())
+            .env(EXPECTED, shell_desktop().filter(|d| d.is_dir()).unwrap_or_else(std::env::temp_dir))
             .env_remove("USERPROFILE")
             .status()
             .unwrap();
@@ -394,6 +421,58 @@ mod tests {
         let saved = save_report_in(&redirected, payload).unwrap();
         assert_eq!(saved.parent(), Some(redirected.as_path()));
         assert_eq!(std::fs::read_to_string(&saved).unwrap(), payload);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_report_falls_back_when_shell_desktop_is_missing_or_unmounted() {
+        let root = std::env::temp_dir().join(format!(
+            "kiri-diag-fallback-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+        ));
+        let shell_ok = root.join("shell-desktop");
+        let unmounted_onedrive = root.join("OneDrive - Unmounted").join("Desktop");
+        let profile = root.join("profile");
+        let profile_desktop = profile.join("Desktop");
+        let tmp_fallback = root.join("temp");
+        std::fs::create_dir_all(&shell_ok).unwrap();
+        std::fs::create_dir_all(&profile_desktop).unwrap();
+        std::fs::create_dir_all(&tmp_fallback).unwrap();
+
+        // 1. Existing shell Desktop wins.
+        assert_eq!(
+            resolve_report_dir(Some(shell_ok.clone()), Some(profile.clone()), tmp_fallback.clone()),
+            shell_ok
+        );
+
+        // 2. Unmounted/non-existent OneDrive shell Desktop or None falls back to `%USERPROFILE%\Desktop`.
+        for missing_shell in [Some(unmounted_onedrive.clone()), None] {
+            let dir = resolve_report_dir(missing_shell, Some(profile.clone()), tmp_fallback.clone());
+            assert_eq!(dir, profile_desktop);
+            let saved = save_report_in(&dir, "fallback profile desktop\n").unwrap();
+            assert_eq!(saved.parent(), Some(profile_desktop.as_path()));
+            let _ = std::fs::remove_file(saved);
+        }
+
+        // 3. When `%USERPROFILE%\Desktop` does not exist, falls back to `%USERPROFILE%`.
+        std::fs::remove_dir_all(&profile_desktop).unwrap();
+        let dir = resolve_report_dir(Some(unmounted_onedrive.clone()), Some(profile.clone()), tmp_fallback.clone());
+        assert_eq!(dir, profile);
+        let saved = save_report_in(&dir, "fallback profile root\n").unwrap();
+        assert_eq!(saved.parent(), Some(profile.as_path()));
+        let _ = std::fs::remove_file(saved);
+
+        // 4. Service session with missing/unset `%USERPROFILE%` falls back to `temp_dir()`.
+        std::fs::remove_dir_all(&profile).unwrap();
+        for missing_profile in [Some(profile), None] {
+            let dir = resolve_report_dir(Some(unmounted_onedrive.clone()), missing_profile, tmp_fallback.clone());
+            assert_eq!(dir, tmp_fallback);
+            let saved = save_report_in(&dir, "fallback temp dir\n").unwrap();
+            assert_eq!(saved.parent(), Some(tmp_fallback.as_path()));
+            let _ = std::fs::remove_file(saved);
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

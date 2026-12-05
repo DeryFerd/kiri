@@ -7,14 +7,15 @@
 //! first and only line says so (`{"fallback": reason}`, `{"native": "off"}`)
 //! and nothing has been done: the CLI then runs the build Kiri has always run.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, BufReader};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Instant, SystemTime};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::forge_mgr::{self, ConnectError};
@@ -562,25 +563,34 @@ fn run_on_worker(
         .map_err(|e| Failed::from(format!("could not send build to kiri-forge worker: {e}")))?;
     drop(cancel_r);
 
-    let done = ports
-        .serve_stream(worker_sock, &mut |ev| match ev["event"].as_str() {
-            Some("stream") => {
-                if let Some(text) = ev["text"].as_str().filter(|t| !t.is_empty()) {
-                    out.line(json!({"stream": text}));
-                }
+    let tracker = ActiveBuild::start(ask, state.join("build"));
+    let streamed = ports.serve_stream(worker_sock, &mut |ev| match ev["event"].as_str() {
+        Some("stream") => {
+            if let Some(text) = ev["text"].as_str().filter(|t| !t.is_empty()) {
+                tracker.feed_stream(text);
+                out.line(json!({"stream": text}));
             }
-            Some("warnings") => {
-                if let Some(arr) = ev.get("warnings").filter(|a| a.is_array()) {
-                    out.line(json!({"warnings": arr}));
-                }
+        }
+        Some("warnings") => {
+            if let Some(arr) = ev["warnings"].as_array() {
+                tracker.feed_warnings(arr);
+                out.line(json!({"warnings": arr}));
             }
-            _ => {}
-        })
-        .map_err(Failed::from)?;
+        }
+        _ => {}
+    });
+    let done = match streamed {
+        Ok(d) => d,
+        Err(e) => {
+            tracker.finish_failed(&e, "");
+            return Err(Failed::from(e));
+        }
+    };
 
     match done["done"].as_str() {
         Some("built") => {
             let id = done["id"].as_str().unwrap_or_default().to_owned();
+            tracker.finish_built(&id);
             let _ = record_path_in(&state.join("build"), &id, "native");
             crate::diag::info!(
                 "image built natively",
@@ -589,14 +599,23 @@ fn run_on_worker(
             );
             Ok(Done::Built(id))
         }
-        Some("fallback") => Ok(Done::Fallback(
-            done["reason"].as_str().unwrap_or("unsupported").to_owned(),
-        )),
-        Some("error") => Err(Failed {
-            message: done["message"].as_str().unwrap_or("build failed").to_owned(),
-            source: done["source"].as_str().unwrap_or_default().to_owned(),
-        }),
-        other => Err(Failed::from(format!("unexpected worker completion {other:?}"))),
+        Some("fallback") => {
+            tracker.discard();
+            Ok(Done::Fallback(
+                done["reason"].as_str().unwrap_or("unsupported").to_owned(),
+            ))
+        }
+        Some("error") => {
+            let message = done["message"].as_str().unwrap_or("build failed").to_owned();
+            let source = done["source"].as_str().unwrap_or_default().to_owned();
+            tracker.finish_failed(&message, &source);
+            Err(Failed { message, source })
+        }
+        other => {
+            let msg = format!("unexpected worker completion {other:?}");
+            tracker.finish_failed(&msg, "");
+            Err(Failed::from(msg))
+        }
     }
 }
 
@@ -741,6 +760,765 @@ pub fn post_path(req: &Request) -> Result<Value, Error> {
         return Err(Error::BadRequest("path must be one line starting with \"fallback \"".into()));
     }
     record_path(id, path).map_err(Error::Io)?;
+    Ok(Value::Null)
+}
+
+// --- Forge build history & live progress ----------------------------------
+
+const MAX_HISTORY: usize = 200;
+const MAX_STEP_LOG: usize = 256 * 1024;
+const MAX_BUILD_LOG: usize = 4 * 1024 * 1024;
+const MAX_BUILD_STEPS: usize = 1024;
+const MAX_BUILD_WARNINGS: usize = 256;
+
+#[derive(Default)]
+struct TrackerState {
+    active: HashMap<String, ForgeBuild>,
+    /// Terminal records currently being flushed to disk so readers see no gap while the lock is dropped.
+    persisting: HashMap<String, ForgeBuild>,
+    /// Bounded terminal records kept in memory if saving history to disk fails.
+    fallback: Vec<ForgeBuild>,
+}
+
+static BUILD_TRACKER: LazyLock<Mutex<TrackerState>> = LazyLock::new(Default::default);
+static HISTORY_IO_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Default::default);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ForgeStep {
+    #[serde(skip)]
+    vertex: usize,
+    #[serde(skip)]
+    saw_timed_log: bool,
+    #[serde(skip)]
+    terminal_raw: Option<String>,
+    name: String,
+    started: Option<String>,
+    completed: Option<String>,
+    cached: bool,
+    error: Option<String>,
+    log: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ForgeError {
+    message: String,
+    step: Option<String>,
+    source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ForgeWarning {
+    text: String,
+    detail: String,
+    url: Option<String>,
+    line: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ForgeSummary {
+    id: String,
+    name: String,
+    status: String,
+    started: String,
+    completed: Option<String>,
+    steps: usize,
+    done: usize,
+    cached: usize,
+    #[serde(default)]
+    image_id: Option<String>,
+}
+
+impl ForgeSummary {
+    fn from_build(rec: &ForgeBuild) -> Self {
+        let (steps, done, cached) = rec.counts();
+        Self {
+            id: rec.id.clone(),
+            name: rec.name.clone(),
+            status: rec.status.clone(),
+            started: rec.started.clone(),
+            completed: rec.completed.clone(),
+            steps,
+            done,
+            cached,
+            image_id: rec.image_id.clone(),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "builder": crate::builds::FORGE_BUILDER,
+            "source": crate::builds::FORGE_SOURCE,
+            "id": self.id,
+            "name": self.name,
+            "status": self.status,
+            "started": self.started,
+            "completed": self.completed,
+            "steps": self.steps,
+            "done": self.done,
+            "cached": self.cached,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ForgeBuild {
+    id: String,
+    name: String,
+    status: String,
+    started: String,
+    completed: Option<String>,
+    context: String,
+    dockerfile: String,
+    image_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    waiting: Option<String>,
+    error: Option<ForgeError>,
+    steps: Vec<ForgeStep>,
+    warnings: Vec<ForgeWarning>,
+    #[serde(skip)]
+    partial: String,
+    #[serde(skip)]
+    total_log_bytes: usize,
+}
+
+impl ForgeBuild {
+    fn new(id: String, ask: &Ask, started: String) -> Self {
+        Self {
+            id,
+            name: build_name(ask),
+            status: "Running".to_owned(),
+            started,
+            completed: None,
+            context: ask.context_url.clone().unwrap_or_else(|| ask.context.to_string_lossy().into_owned()),
+            dockerfile: ask.dockerfile_name.clone(),
+            image_id: None,
+            waiting: None,
+            error: None,
+            steps: Vec::new(),
+            warnings: Vec::new(),
+            partial: String::new(),
+            total_log_bytes: 0,
+        }
+    }
+
+    fn append_step_log(step: &mut ForgeStep, total_log_bytes: &mut usize, text: &str) {
+        let step_rem = MAX_STEP_LOG.saturating_sub(step.log.len());
+        let build_rem = MAX_BUILD_LOG.saturating_sub(*total_log_bytes);
+        let limit = step.log.len() + step_rem.min(build_rem);
+        let before = step.log.len();
+        append_log_line(&mut step.log, text, limit);
+        *total_log_bytes += step.log.len() - before;
+    }
+
+    fn counts(&self) -> (usize, usize, usize) {
+        let total = self.steps.len();
+        let done = self.steps.iter().filter(|s| s.completed.is_some() || s.cached).count();
+        let cached = self.steps.iter().filter(|s| s.cached).count();
+        (total, done, cached)
+    }
+
+    fn detail_json(&self) -> Value {
+        let (total, done, cached) = self.counts();
+        json!({
+            "builder": crate::builds::FORGE_BUILDER,
+            "source": crate::builds::FORGE_SOURCE,
+            "id": self.id,
+            "name": self.name,
+            "status": self.status,
+            "started": self.started,
+            "completed": self.completed,
+            "context": self.context,
+            "dockerfile": self.dockerfile,
+            "waiting": self.waiting,
+            "total": total,
+            "done": done,
+            "cached": cached,
+            "error": self.error,
+            "steps": self.steps,
+            "warnings": self.warnings,
+        })
+    }
+
+    fn feed_stream(&mut self, chunk: &str, now: &str) {
+        const MAX_PARTIAL: usize = MAX_STEP_LOG + 1024;
+        for piece in chunk.split_inclusive('\n') {
+            if self.partial.is_empty() && piece.ends_with('\n') {
+                self.feed_line(piece, now);
+                continue;
+            }
+            if self.partial.len() < MAX_PARTIAL {
+                let rem = MAX_PARTIAL - self.partial.len();
+                let take = floor_char_boundary(piece, rem);
+                self.partial.push_str(&piece[..take]);
+            }
+            if piece.ends_with('\n') {
+                let line = std::mem::take(&mut self.partial);
+                self.feed_line(&line, now);
+            }
+        }
+    }
+
+    fn flush_partial(&mut self, now: &str) {
+        if !self.partial.is_empty() {
+            let tail = std::mem::take(&mut self.partial);
+            self.feed_line(&tail, now);
+        }
+    }
+
+    fn feed_line(&mut self, raw_line: &str, now: &str) {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let Some(after_hash) = line.strip_prefix('#') else {
+            if line.starts_with("waiting for a build slot") {
+                self.waiting = Some(line.to_owned());
+            }
+            return;
+        };
+        let Some((num_str, rest)) = after_hash.split_once(' ') else {
+            return;
+        };
+        let Ok(vertex) = num_str.parse::<usize>() else {
+            return;
+        };
+        self.waiting = None;
+        if let Some(step) = self.steps.iter_mut().find(|s| s.vertex == vertex) {
+            if rest == "CACHED" {
+                // `Plain::flush` in kiri-forge emits `#{n} CACHED` for an unterminated
+                // `printf CACHED` line right before `DONE`/`ERROR:`. If timed logs already
+                // ran for this vertex, treat it as stdout; otherwise tentatively mark cached
+                // and revert if a terminal or timed event follows on the same vertex.
+                if step.saw_timed_log {
+                    Self::append_step_log(step, &mut self.total_log_bytes, rest);
+                } else {
+                    step.cached = true;
+                    if step.completed.is_none() {
+                        step.completed = Some(now.to_owned());
+                    }
+                }
+            } else if rest.strip_prefix("DONE ").is_some_and(|t| t.ends_with('s')) {
+                if step.cached {
+                    step.cached = false;
+                    Self::append_step_log(step, &mut self.total_log_bytes, "CACHED");
+                }
+                if let Some(prev) = step.terminal_raw.take() {
+                    step.error = None;
+                    Self::append_step_log(step, &mut self.total_log_bytes, &prev);
+                }
+                step.terminal_raw = Some(rest.to_owned());
+                step.completed = Some(now.to_owned());
+            } else if let Some(msg) = rest.strip_prefix("ERROR: ") {
+                if step.cached {
+                    step.cached = false;
+                    Self::append_step_log(step, &mut self.total_log_bytes, "CACHED");
+                }
+                if let Some(prev) = step.terminal_raw.take() {
+                    Self::append_step_log(step, &mut self.total_log_bytes, &prev);
+                }
+                step.terminal_raw = Some(rest.to_owned());
+                step.error = Some(msg.to_owned());
+                step.completed = Some(now.to_owned());
+            } else {
+                if step.cached {
+                    step.cached = false;
+                    Self::append_step_log(step, &mut self.total_log_bytes, "CACHED");
+                }
+                if let Some(prev) = step.terminal_raw.take() {
+                    step.error = None;
+                    step.completed = None;
+                    Self::append_step_log(step, &mut self.total_log_bytes, &prev);
+                }
+                let (text, timed) = strip_log_time(rest);
+                if timed {
+                    step.saw_timed_log = true;
+                }
+                Self::append_step_log(step, &mut self.total_log_bytes, text);
+            }
+            return;
+        }
+        if rest == "CACHED" || rest.starts_with("DONE ") || rest.starts_with("ERROR:") {
+            return;
+        }
+        if self.steps.len() >= MAX_BUILD_STEPS {
+            return;
+        }
+        self.steps.push(ForgeStep {
+            vertex,
+            saw_timed_log: false,
+            terminal_raw: None,
+            name: rest.to_owned(),
+            started: Some(now.to_owned()),
+            completed: None,
+            cached: false,
+            error: None,
+            log: String::new(),
+        });
+    }
+
+    fn feed_warnings(&mut self, arr: &[Value]) {
+        for item in arr {
+            if self.warnings.len() >= MAX_BUILD_WARNINGS {
+                break;
+            }
+            let Some(raw) = item.as_str() else { continue };
+            let (text, line) = parse_warning_line(raw);
+            self.warnings.push(ForgeWarning {
+                text: text.to_owned(),
+                detail: String::new(),
+                url: None,
+                line,
+            });
+        }
+    }
+}
+
+fn floor_char_boundary(s: &str, max: usize) -> usize {
+    if max >= s.len() {
+        return s.len();
+    }
+    let mut idx = max;
+    while !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn append_log_line(log: &mut String, text: &str, max_bytes: usize) {
+    if log.len() >= max_bytes {
+        return;
+    }
+    let rem = max_bytes - log.len();
+    let take = floor_char_boundary(text, rem);
+    if take == 0 && !text.is_empty() {
+        return;
+    }
+    log.push_str(&text[..take]);
+    if log.len() < max_bytes {
+        log.push('\n');
+    }
+}
+
+fn build_name(ask: &Ask) -> String {
+    if let Some(tag) = ask.raw["tags"].as_array().into_iter().flatten().filter_map(|t| t.as_str()).find(|s| !s.is_empty()) {
+        return tag.to_owned();
+    }
+    if let Some(tag) = ask.tags.first().filter(|s| !s.is_empty()) {
+        return tag.to_owned();
+    }
+    ask.context
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("forge")
+        .to_owned()
+}
+
+fn strip_log_time(rest: &str) -> (&str, bool) {
+    if let Some((first, tail)) = rest.split_once(' ')
+        && first.contains('.')
+        && !first.is_empty()
+        && first.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return (tail, true);
+    }
+    (rest, false)
+}
+
+fn parse_warning_line(raw: &str) -> (&str, Option<u64>) {
+    if let Some((head, tail)) = raw.rsplit_once(" (line ")
+        && let Some(num) = tail.strip_suffix(')')
+        && let Ok(line) = num.parse::<u64>()
+    {
+        return (head, Some(line));
+    }
+    (raw, None)
+}
+
+struct ActiveBuild {
+    id: String,
+    build_dir: PathBuf,
+    finished: bool,
+}
+
+impl ActiveBuild {
+    fn start(ask: &Ask, build_dir: PathBuf) -> Self {
+        let id = format!("f{}", super::engine::random_hex(12));
+        let started = super::time::rfc3339(SystemTime::now());
+        let rec = ForgeBuild::new(id.clone(), ask, started);
+        BUILD_TRACKER.lock().unwrap_or_else(|e| e.into_inner()).active.insert(id.clone(), rec);
+        Self { id, build_dir, finished: false }
+    }
+
+    fn feed_stream(&self, chunk: &str) {
+        let now = super::time::rfc3339(SystemTime::now());
+        if let Some(rec) = BUILD_TRACKER.lock().unwrap_or_else(|e| e.into_inner()).active.get_mut(&self.id) {
+            rec.feed_stream(chunk, &now);
+        }
+    }
+
+    fn feed_warnings(&self, arr: &[Value]) {
+        if let Some(rec) = BUILD_TRACKER.lock().unwrap_or_else(|e| e.into_inner()).active.get_mut(&self.id) {
+            rec.feed_warnings(arr);
+        }
+    }
+
+    fn finish_built(self, image_id: &str) {
+        let _ = self.finish_built_result(image_id);
+    }
+
+    fn finish_built_result(mut self, image_id: &str) -> io::Result<()> {
+        self.finished = true;
+        finish_terminal(&self.build_dir, &self.id, |rec, now| {
+            for step in &mut rec.steps {
+                if step.started.is_some() && step.completed.is_none() && step.error.is_none() {
+                    step.completed = Some(now.to_owned());
+                }
+            }
+            rec.status = "Completed".to_owned();
+            rec.completed = Some(now.to_owned());
+            rec.image_id = (!image_id.is_empty()).then(|| image_id.to_owned());
+        })
+    }
+
+    fn finish_failed(self, message: &str, source: &str) {
+        let _ = self.finish_failed_result(message, source);
+    }
+
+    fn finish_failed_result(mut self, message: &str, source: &str) -> io::Result<()> {
+        self.finished = true;
+        finish_terminal(&self.build_dir, &self.id, |rec, now| {
+            rec.status = "Failed".to_owned();
+            rec.completed = Some(now.to_owned());
+            rec.error = Some(ForgeError {
+                message: message.to_owned(),
+                step: rec.steps.iter().rev().find(|s| s.error.is_some()).map(|s| s.name.clone()),
+                source: source.to_owned(),
+            });
+        })
+    }
+
+    fn discard(mut self) {
+        self.finished = true;
+        BUILD_TRACKER.lock().unwrap_or_else(|e| e.into_inner()).active.remove(&self.id);
+    }
+}
+
+impl Drop for ActiveBuild {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = finish_terminal(&self.build_dir, &self.id, |rec, now| {
+                rec.status = "Failed".to_owned();
+                rec.completed = Some(now.to_owned());
+                rec.error = Some(ForgeError {
+                    message: "build interrupted".to_owned(),
+                    step: rec.steps.iter().rev().find(|s| s.error.is_some()).map(|s| s.name.clone()),
+                    source: String::new(),
+                });
+            });
+        }
+    }
+}
+
+fn finish_terminal(
+    build_dir: &Path,
+    id: &str,
+    finalize: impl FnOnce(&mut ForgeBuild, &str),
+) -> io::Result<()> {
+    let now = super::time::rfc3339(SystemTime::now());
+    let rec = {
+        let mut st = BUILD_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut rec) = st.active.remove(id) else {
+            return Ok(());
+        };
+        rec.flush_partial(&now);
+        rec.waiting = None;
+        finalize(&mut rec, &now);
+        st.persisting.insert(id.to_owned(), rec.clone());
+        rec
+    };
+
+    let res = save_history(build_dir, &rec);
+
+    let mut st = BUILD_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+    st.persisting.remove(id);
+    if let Err(ref e) = res {
+        crate::diag::warn!("failed to persist Forge build history", id = id, error = e);
+        st.fallback.retain(|f| f.id != id);
+        st.fallback.push(rec);
+        st.fallback.sort_by(|a, b| b.started.cmp(&a.started).then_with(|| b.id.cmp(&a.id)));
+        st.fallback.truncate(MAX_HISTORY);
+    }
+    res
+}
+
+fn history_dir(build_dir: &Path) -> PathBuf {
+    build_dir.join("history")
+}
+
+fn history_file(build_dir: &Path, id: &str) -> io::Result<PathBuf> {
+    if !valid_build_id(id) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid build id"));
+    }
+    Ok(history_dir(build_dir).join(format!("{id}.json")))
+}
+
+fn history_index_file(build_dir: &Path) -> PathBuf {
+    history_dir(build_dir).join("_index.json")
+}
+
+fn sort_summaries(items: &mut [ForgeSummary]) {
+    items.sort_by(|a, b| b.started.cmp(&a.started).then_with(|| b.id.cmp(&a.id)));
+}
+
+fn write_index(build_dir: &Path, entries: &[ForgeSummary]) -> io::Result<()> {
+    let path = history_index_file(build_dir);
+    let tmp = history_dir(build_dir).join("_index.json.tmp");
+    let data = serde_json::to_vec(entries).map_err(io::Error::other)?;
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, &path)
+}
+
+fn save_history(build_dir: &Path, rec: &ForgeBuild) -> io::Result<()> {
+    let path = history_file(build_dir, &rec.id)?;
+    let _io_guard = HISTORY_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let tmp = path.with_extension("json.tmp");
+    let data = serde_json::to_vec(rec).map_err(io::Error::other)?;
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, &path)?;
+
+    let mut entries = load_or_scan_index(build_dir);
+    entries.retain(|s| s.id != rec.id);
+    entries.push(ForgeSummary::from_build(rec));
+    sort_summaries(&mut entries);
+    for old in entries.drain(entries.len().min(MAX_HISTORY)..) {
+        if let Ok(p) = history_file(build_dir, &old.id) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    write_index(build_dir, &entries)
+}
+
+fn load_or_scan_index(build_dir: &Path) -> Vec<ForgeSummary> {
+    let index_path = history_index_file(build_dir);
+    if let Ok(bytes) = std::fs::read(&index_path)
+        && let Ok(entries) = serde_json::from_slice::<Vec<ForgeSummary>>(&bytes)
+    {
+        return entries;
+    }
+    scan_history_summaries(build_dir)
+}
+
+fn scan_history_summaries(build_dir: &Path) -> Vec<ForgeSummary> {
+    let dir = history_dir(build_dir);
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !valid_build_id(stem) {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(&p)
+            && let Ok(rec) = serde_json::from_slice::<ForgeBuild>(&bytes)
+        {
+            out.push(ForgeSummary::from_build(&rec));
+        }
+    }
+    sort_summaries(&mut out);
+    out
+}
+
+fn read_history_summaries(build_dir: &Path) -> Vec<ForgeSummary> {
+    let index_path = history_index_file(build_dir);
+    if let Ok(bytes) = std::fs::read(&index_path)
+        && let Ok(entries) = serde_json::from_slice::<Vec<ForgeSummary>>(&bytes)
+    {
+        return entries;
+    }
+    // One-time migration when `<id>.json` files predate `_index.json`; empty/non-existent dirs do nothing.
+    let dir = history_dir(build_dir);
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    let _io_guard = HISTORY_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(bytes) = std::fs::read(&index_path)
+        && let Ok(entries) = serde_json::from_slice::<Vec<ForgeSummary>>(&bytes)
+    {
+        return entries;
+    }
+    let mut entries = scan_history_summaries(build_dir);
+    for old in entries.drain(entries.len().min(MAX_HISTORY)..) {
+        if let Ok(p) = history_file(build_dir, &old.id) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    let _ = write_index(build_dir, &entries);
+    entries
+}
+
+fn find_build(build_dir: &Path, id: &str) -> Result<Option<ForgeBuild>, Error> {
+    if !valid_build_id(id) {
+        return Err(Error::BadRequest(format!("invalid build id {id}")));
+    }
+    {
+        let st = BUILD_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rec) = st.active.get(id).or_else(|| st.persisting.get(id)) {
+            return Ok(Some(rec.clone()));
+        }
+        if let Some(rec) = st.fallback.iter().find(|r| r.id == id) {
+            return Ok(Some(rec.clone()));
+        }
+    }
+    let path = history_file(build_dir, id).map_err(Error::Io)?;
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice::<ForgeBuild>(&bytes).map(Some).map_err(|e| Error::Io(io::Error::other(e))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::Io(e)),
+    }
+}
+
+pub fn valid_build_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+pub fn list_builds() -> Result<Value, Error> {
+    Ok(Value::Array(list_builds_in(&build_dir().map_err(Error::Io)?)))
+}
+
+fn list_builds_in(build_dir: &Path) -> Vec<Value> {
+    list_builds_with_before_disk_hook(build_dir, || {})
+}
+
+fn list_builds_with_before_disk_hook(build_dir: &Path, before_disk: impl FnOnce()) -> Vec<Value> {
+    // Snapshot in-memory tracker first, then read disk index: if a build transitions
+    // from `active` to `persisting`/disk between those two reads, the terminal entry on
+    // disk (or in `persisting`/`fallback`) preserves it with zero missing window.
+    let (active, persisting, fallback) = {
+        let st = BUILD_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+        let active: Vec<ForgeSummary> = st.active.values().map(ForgeSummary::from_build).collect();
+        let persisting: Vec<ForgeSummary> = st.persisting.values().map(ForgeSummary::from_build).collect();
+        let fallback: Vec<ForgeSummary> = st.fallback.iter().map(ForgeSummary::from_build).collect();
+        (active, persisting, fallback)
+    };
+
+    before_disk();
+
+    let mut by_id: HashMap<String, ForgeSummary> = HashMap::new();
+    for s in active {
+        by_id.insert(s.id.clone(), s);
+    }
+    for s in fallback {
+        by_id.insert(s.id.clone(), s);
+    }
+    for s in read_history_summaries(build_dir) {
+        by_id.insert(s.id.clone(), s);
+    }
+    for s in persisting {
+        by_id.insert(s.id.clone(), s);
+    }
+
+    let (mut running, mut finished): (Vec<ForgeSummary>, Vec<ForgeSummary>) =
+        by_id.into_values().partition(|s| s.status.eq_ignore_ascii_case("running"));
+    sort_summaries(&mut finished);
+    finished.truncate(MAX_HISTORY);
+    running.extend(finished);
+    sort_summaries(&mut running);
+    running.into_iter().map(|s| s.to_json()).collect()
+}
+
+pub fn build_detail(id: &str) -> Result<Value, Error> {
+    build_detail_in(&build_dir().map_err(Error::Io)?, id)
+}
+
+fn build_detail_in(build_dir: &Path, id: &str) -> Result<Value, Error> {
+    let rec = find_build(build_dir, id)?.ok_or_else(|| Error::NotFound(format!("no build {id}")))?;
+    Ok(rec.detail_json())
+}
+
+pub fn build_layers(engine: &Engine, id: &str) -> Result<Value, Error> {
+    build_layers_in(&build_dir().map_err(Error::Io)?, engine, id)
+}
+
+fn build_layers_in(build_dir: &Path, engine: &Engine, id: &str) -> Result<Value, Error> {
+    let rec = find_build(build_dir, id)?.ok_or_else(|| Error::NotFound(format!("no build {id}")))?;
+    let mut images = Vec::new();
+    let mut unavailable = None;
+    if let Some(ref image_id) = rec.image_id {
+        match crate::builds::stored(&engine.store, image_id) {
+            Ok((img, manifest, config)) => {
+                images.push(crate::builds::image(&manifest, &config, Some(&img.platform)));
+            }
+            Err(_) => {
+                unavailable = Some(format!("Image {image_id} is no longer in Kiri's local store."));
+            }
+        }
+    }
+    Ok(json!({
+        "builder": crate::builds::FORGE_BUILDER,
+        "source": crate::builds::FORGE_SOURCE,
+        "id": id,
+        "status": rec.status,
+        "image_id": rec.image_id,
+        "unavailable": unavailable,
+        "images": images,
+        "materials": [],
+    }))
+}
+
+pub fn remove_build(id: &str) -> Result<Value, Error> {
+    remove_build_in(&build_dir().map_err(Error::Io)?, id)
+}
+
+fn remove_build_in(build_dir: &Path, id: &str) -> Result<Value, Error> {
+    if !valid_build_id(id) {
+        return Err(Error::BadRequest(format!("invalid build id {id}")));
+    }
+    let mut removed = false;
+    {
+        let mut st = BUILD_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+        if st.active.contains_key(id) || st.persisting.contains_key(id) {
+            return Err(Error::Conflict(format!("build {id} is still running")));
+        }
+        let before = st.fallback.len();
+        st.fallback.retain(|r| r.id != id);
+        if st.fallback.len() != before {
+            removed = true;
+        }
+    }
+    let path = history_file(build_dir, id).map_err(Error::Io)?;
+    let _io_guard = HISTORY_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    match std::fs::remove_file(path) {
+        Ok(()) => removed = true,
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {}
+        Err(e) => return Err(Error::Io(e)),
+    }
+    let index_path = history_index_file(build_dir);
+    if let Ok(bytes) = std::fs::read(&index_path)
+        && let Ok(mut entries) = serde_json::from_slice::<Vec<ForgeSummary>>(&bytes)
+    {
+        let before = entries.len();
+        entries.retain(|s| s.id != id);
+        if entries.len() != before {
+            removed = true;
+            write_index(build_dir, &entries).map_err(Error::Io)?;
+        }
+    }
+    if !removed {
+        return Err(Error::NotFound(format!("no build {id}")));
+    }
     Ok(Value::Null)
 }
 
@@ -1164,6 +1942,104 @@ mod tests {
         assert_eq!(deleted.len(), 3, "expected cache prune to delete all 3 step records");
         assert!(reclaimed > 0, "expected cache prune to reclaim unshared stage1 layer bytes");
 
+        // Real-worker check for `RUN printf CACHED` (#5): connect to the live kiri-forge worker
+        // and answer its `run_step` RPC with unterminated `CACHED` stdout ("Q0FDSEVE") so the
+        // real worker binary runs Plain::flush and emits `#N CACHED` right before `#N DONE ...`.
+        std::fs::write(
+            ctx.join("Dockerfile.cached_stdout"),
+            b"FROM scratch\nCOPY hello.txt /hello.txt\nRUN printf CACHED\n",
+        )
+        .unwrap();
+        let real_worker = forge_mgr::connect_worker(&state_dir).unwrap();
+        let (kiri_sock, proxy_kiri_sock) = UnixStream::pair().unwrap();
+        let worker_tx = Arc::new(Mutex::new(real_worker.try_clone().unwrap()));
+        let proxy_kiri_r = proxy_kiri_sock.try_clone().unwrap();
+        let worker_tx_fwd = Arc::clone(&worker_tx);
+        let fwd_to_worker = std::thread::spawn(move || {
+            while let Ok(Some((frame, fds))) = forge_rpc::recv_frame(&proxy_kiri_r) {
+                let raw: Vec<_> = fds.iter().map(|f| f.as_raw_fd()).collect();
+                let g = worker_tx_fwd.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = forge_rpc::send_frame(&g, &frame, &raw);
+            }
+        });
+        let fwd_to_kiri = std::thread::spawn(move || {
+            while let Ok(Some((frame, fds))) = forge_rpc::recv_frame(&real_worker) {
+                if frame.get("run_step").is_some()
+                    && let Some(req_id) = frame["id"].as_u64()
+                {
+                    let g = worker_tx.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = forge_rpc::send_frame(
+                        &g,
+                        &json!({"step_output": req_id, "stream": "stdout", "data_b64": "Q0FDSEVE"}),
+                        &[],
+                    );
+                    let _ = forge_rpc::send_frame(
+                        &g,
+                        &json!({"id": req_id, "ok": {"exit_code": 0, "changes": "kiri-step:proxy", "failure": Value::Null}}),
+                        &[],
+                    );
+                    continue;
+                }
+                if let Some(take) = frame.get("take_step_layer")
+                    && let Some(req_id) = frame["id"].as_u64()
+                {
+                    let layer = take["lower"].as_array().and_then(|a| a.last()).cloned().unwrap_or(Value::Null);
+                    let g = worker_tx.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = forge_rpc::send_frame(
+                        &g,
+                        &json!({"id": req_id, "ok": {"layer": layer, "folder_times": []}}),
+                        &[],
+                    );
+                    continue;
+                }
+                let raw: Vec<_> = fds.iter().map(|f| f.as_raw_fd()).collect();
+                let _ = forge_rpc::send_frame(&proxy_kiri_sock, &frame, &raw);
+            }
+        });
+
+        let cached_out_ask = parse(
+            &serde_json::to_vec(&json!({
+                "context": ctx,
+                "dockerfile": "Dockerfile.cached_stdout",
+                "tags": ["forge-cached-stdout:1"],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut ports = Ports::new(Arc::clone(&engine));
+        ports.state_dir = Some(state_dir.clone());
+        let (cr, _cw) = UnixStream::pair().unwrap();
+        let (mut hw, _hr) = UnixStream::pair().unwrap();
+        let mut hout = Lines { w: &mut hw, broken: true };
+        match run_on_worker(&cached_out_ask, &state_dir, None, None, &ports, kiri_sock, cr, &mut hout) {
+            Ok(Done::Built(_)) => {}
+            other => panic!("expected Built from live worker printf CACHED run, got {}", match other {
+                Ok(Done::Fallback(r)) => format!("Fallback({r})"),
+                Err(f) => format!("Err({})", f.message),
+                _ => unreachable!(),
+            }),
+        }
+        fwd_to_kiri.join().unwrap();
+        fwd_to_worker.join().unwrap();
+
+        let build_hist = state_dir.join("build");
+        let rec = list_builds_in(&build_hist)
+            .into_iter()
+            .find(|b| b["name"] == "forge-cached-stdout:1")
+            .expect("persisted forge-cached-stdout build");
+        assert_eq!(rec["cached"], 0, "unterminated stdout 'CACHED' counted as cached: {rec:?}");
+        let rec_id = rec["id"].as_str().unwrap();
+        let detail = build_detail_in(&build_hist, rec_id).unwrap();
+        let run_step = detail["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"].as_str().is_some_and(|n| n.contains("printf CACHED")))
+            .unwrap_or_else(|| panic!("missing RUN printf CACHED step in {detail:?}"));
+        assert_eq!(run_step["cached"], false, "{run_step:?}");
+        assert_eq!(run_step["log"], "CACHED\n", "{run_step:?}");
+        let _ = remove_build_in(&build_hist, rec_id);
+
         forge_mgr::shutdown_worker_in(&state_dir);
         drop(engine);
         // SAFETY: restoring test env var under TEST_ENV_LOCK.
@@ -1248,5 +2124,572 @@ mod tests {
             Done::Fallback(r) => panic!("unexpected fallback {r}"),
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn forge_build_tracks_live_progress_steps_logs_warnings_and_persists_history() {
+        use std::io::Write as _;
+
+        let base = std::env::temp_dir().join(format!(
+            "kiri-forge-history-{}",
+            super::super::engine::random_hex(6)
+        ));
+        let state_dir = base.join("state");
+        let build_dir = state_dir.join("build");
+        let engine_root = base.join("engine");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let engine = super::super::engine::boot_without_vm(&engine_root);
+
+        let mut w = engine.store.ingest().unwrap();
+        w.write_all(b"\x1f\x8bnot really gzip").unwrap();
+        let (layer_digest, layer_size) = w.finish().unwrap();
+        let cfg = json!({
+            "os": "linux",
+            "architecture": "amd64",
+            "config": {"Cmd": ["/bin/sh"]},
+            "history": [{"created": "2026-12-01T00:00:00Z", "created_by": "RUN echo hi"}],
+        });
+        let mut cw = engine.store.ingest().unwrap();
+        cw.write_all(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let (cfg_digest, _) = cw.finish().unwrap();
+        let image = kiri_image::archive::from_config(
+            "forge-live:1".into(),
+            &cfg_digest,
+            &cfg,
+            vec![kiri_image::Layer {
+                digest: layer_digest,
+                size: layer_size,
+                media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into(),
+            }],
+        );
+        engine.store.put_image(image).unwrap();
+
+        let mut ports = Ports::new(Arc::clone(&engine));
+        ports.state_dir = Some(state_dir.clone());
+        let ask = parse(br#"{"context":"/tmp/forge-live","tags":["forge-live:1"]}"#).unwrap();
+
+        let (worker_client, worker_server) = UnixStream::pair().unwrap();
+        let (cancel_r, _cancel_w) = UnixStream::pair().unwrap();
+        let (wait_tx, wait_rx) = std::sync::mpsc::channel();
+        let (wait_go_tx, wait_go_rx) = std::sync::mpsc::channel();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let img_id = cfg_digest.clone();
+
+        let peer = std::thread::spawn(move || {
+            let (_frame, _fds) = forge_rpc::recv_frame(&worker_server).unwrap().unwrap();
+            forge_rpc::send_frame(
+                &worker_server,
+                &json!({
+                    "event": "stream",
+                    "text": "waiting for a build slot: 4 builds running\n",
+                }),
+                &[],
+            )
+            .unwrap();
+            let _ = wait_tx.send(());
+            let _ = wait_go_rx.recv();
+            forge_rpc::send_frame(
+                &worker_server,
+                &json!({
+                    "event": "stream",
+                    "text": "#1 [internal] load build definition from Dockerfile\n#2 [1/2] FROM alpine:latest\n#2 CACHED\n#3 [2/2] RUN echo hi\n#3 0.012 hi\n",
+                }),
+                &[],
+            )
+            .unwrap();
+            let _ = ready_tx.send(());
+            let _ = go_rx.recv();
+            forge_rpc::send_frame(
+                &worker_server,
+                &json!({"event": "stream", "text": "#1 DONE 0.0s\n#3 DONE 0.1s\n"}),
+                &[],
+            )
+            .unwrap();
+            forge_rpc::send_frame(
+                &worker_server,
+                &json!({"event": "warnings", "warnings": ["FromAsCasing: use uppercase AS (line 2)"]}),
+                &[],
+            )
+            .unwrap();
+            forge_rpc::send_frame(&worker_server, &json!({"done": "built", "id": img_id}), &[]).unwrap();
+        });
+
+        let eng_clone = Arc::clone(&engine);
+        let st_clone = state_dir.clone();
+        let worker_handle = std::thread::spawn(move || {
+            let mut ports = ports;
+            ports.state_dir = Some(st_clone.clone());
+            let (mut http_w, _http_r) = UnixStream::pair().unwrap();
+            let mut out = Lines { w: &mut http_w, broken: true };
+            run_on_worker(&ask, &st_clone, None, None, &ports, worker_client, cancel_r, &mut out)
+                .unwrap_or_else(|e| panic!("run_on_worker failed: {}", e.message))
+        });
+
+        wait_rx.recv().unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let live_id = loop {
+            let last = list_builds_in(&build_dir);
+            if let Some(found) = last.iter().find(|b| b["name"] == "forge-live:1" && b["status"] == "Running") {
+                let candidate = found["id"].as_str().unwrap().to_owned();
+                if let Ok(d) = build_detail_in(&build_dir, &candidate)
+                    && d["waiting"] == "waiting for a build slot: 4 builds running"
+                {
+                    break candidate;
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for queued forge build; last list={last:?}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        wait_go_tx.send(()).unwrap();
+
+        ready_rx.recv().unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let last = list_builds_in(&build_dir);
+            if let Some(found) = last.iter().find(|b| b["id"] == live_id)
+                && found["steps"].as_u64() == Some(3)
+                && found["status"] == "Running"
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for 3 live steps; last list={last:?}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let live = build_detail_in(&build_dir, &live_id).unwrap();
+        assert_eq!(live["status"], "Running");
+        assert_eq!(live["builder"], crate::builds::FORGE_BUILDER);
+        assert_eq!(live["source"], crate::builds::FORGE_SOURCE);
+        assert!(live["waiting"].is_null(), "waiting banner should clear once step 1 begins: {live:?}");
+        assert_eq!(live["done"], 1);
+        assert_eq!(live["cached"], 1);
+        assert_eq!(live["steps"][2]["log"], "hi\n");
+        assert!(matches!(remove_build_in(&build_dir, &live_id), Err(Error::Conflict(_))));
+
+        go_tx.send(()).unwrap();
+        peer.join().unwrap();
+        match worker_handle.join().unwrap() {
+            Done::Built(id) => assert_eq!(id, cfg_digest),
+            Done::Fallback(r) => panic!("unexpected fallback {r}"),
+        }
+
+        let after = list_builds_in(&build_dir);
+        let item = after.iter().find(|b| b["id"] == live_id).expect("persisted forge build");
+        assert_eq!(item["source"], crate::builds::FORGE_SOURCE);
+        assert_eq!(item["status"], "Completed");
+        assert_eq!(item["steps"], 3);
+        assert_eq!(item["done"], 3);
+        assert_eq!(item["cached"], 1);
+
+        let detail = build_detail_in(&build_dir, &live_id).unwrap();
+        assert_eq!(detail["source"], crate::builds::FORGE_SOURCE);
+        assert_eq!(detail["warnings"][0]["text"], "FromAsCasing: use uppercase AS");
+        assert_eq!(detail["warnings"][0]["line"], 2);
+
+        let layers = build_layers_in(&build_dir, &eng_clone, &live_id).unwrap();
+        assert_eq!(layers["source"], crate::builds::FORGE_SOURCE);
+        assert_eq!(layers["status"], "Completed");
+        assert_eq!(layers["image_id"], cfg_digest);
+        assert!(layers["unavailable"].is_null());
+        assert_eq!(layers["images"].as_array().map(Vec::len), Some(1));
+        assert_eq!(layers["images"][0]["config_digest"], cfg_digest);
+
+        remove_build_in(&build_dir, &live_id).unwrap();
+        assert!(matches!(build_detail_in(&build_dir, &live_id), Err(Error::NotFound(_))));
+
+        // Fallback builds must not leave Forge history records behind, while errors persist Failed.
+        let mut fb_ports = Ports::new(Arc::clone(&eng_clone));
+        fb_ports.state_dir = Some(state_dir.clone());
+        let fb_ask = parse(br#"{"context":"/tmp/forge-fb","tags":["forge-fb:1"]}"#).unwrap();
+        let (wc, ws) = UnixStream::pair().unwrap();
+        let (cr, _cw) = UnixStream::pair().unwrap();
+        let (mut hw, _hr) = UnixStream::pair().unwrap();
+        let mut hout = Lines { w: &mut hw, broken: true };
+        let fb_peer = std::thread::spawn(move || {
+            let _ = forge_rpc::recv_frame(&ws).unwrap();
+            forge_rpc::send_frame(&ws, &json!({"done": "fallback", "reason": "--add-host"}), &[]).unwrap();
+        });
+        assert!(matches!(run_on_worker(&fb_ask, &state_dir, None, None, &fb_ports, wc, cr, &mut hout), Ok(Done::Fallback(_))));
+        fb_peer.join().unwrap();
+        assert!(!list_builds_in(&build_dir).iter().any(|b| b["name"] == "forge-fb:1"));
+
+        let err_ask = parse(br#"{"context":"/tmp/forge-err","tags":["forge-err:1"]}"#).unwrap();
+        let (wc2, ws2) = UnixStream::pair().unwrap();
+        let (cr2, _cw2) = UnixStream::pair().unwrap();
+        let (mut hw2, _hr2) = UnixStream::pair().unwrap();
+        let mut hout2 = Lines { w: &mut hw2, broken: true };
+        let err_peer = std::thread::spawn(move || {
+            let _ = forge_rpc::recv_frame(&ws2).unwrap();
+            forge_rpc::send_frame(&ws2, &json!({"event": "stream", "text": "#1 [1/1] RUN false\n#1 ERROR: exit code 1\n"}), &[]).unwrap();
+            forge_rpc::send_frame(&ws2, &json!({"done": "error", "message": "exit code 1", "source": "Dockerfile:2\n"}), &[]).unwrap();
+        });
+        assert!(run_on_worker(&err_ask, &state_dir, None, None, &fb_ports, wc2, cr2, &mut hout2).is_err());
+        err_peer.join().unwrap();
+        let err_item = list_builds_in(&build_dir).into_iter().find(|b| b["name"] == "forge-err:1").unwrap();
+        assert_eq!(err_item["status"], "Failed");
+        let err_detail = build_detail_in(&build_dir, err_item["id"].as_str().unwrap()).unwrap();
+        assert_eq!(err_detail["error"]["step"], "[1/1] RUN false");
+        assert_eq!(err_detail["error"]["source"], "Dockerfile:2\n");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn forge_step_log_budget_truncates_at_utf8_boundary_live_and_persisted() {
+        let base = std::env::temp_dir().join(format!(
+            "kiri-forge-logcap-{}",
+            super::super::engine::random_hex(6)
+        ));
+        let build_dir = base.join("build");
+        let ask = parse(br#"{"context":"/tmp/logcap","tags":["logcap:1"]}"#).unwrap();
+        let b = ActiveBuild::start(&ask, build_dir.clone());
+        let id = b.id.clone();
+
+        // Near-limit prefix (250 KiB) followed by a 16 KiB line containing 4-byte UTF-8 chars,
+        // plus a second step receiving one single >256 KiB line on the first append.
+        b.feed_stream("#1 [1/2] RUN chunked\n#2 [2/2] RUN huge\n");
+        let chunk_250k = "a".repeat(250 * 1024);
+        b.feed_stream(&format!("#1 0.001 {chunk_250k}\n"));
+        let mut crossing = "b".repeat(6 * 1024 - 2);
+        crossing.push('🦀');
+        crossing.push_str(&"c".repeat(10 * 1024));
+        b.feed_stream(&format!("#1 0.002 {crossing}\n"));
+
+        let huge_single = format!("{}{}", "x".repeat(MAX_STEP_LOG - 1), "🦀tail");
+        b.feed_stream(&format!("#2 0.001 {huge_single}\n"));
+
+        let live = build_detail_in(&build_dir, &id).unwrap();
+        let live_l1 = live["steps"][0]["log"].as_str().unwrap();
+        let live_l2 = live["steps"][1]["log"].as_str().unwrap();
+        assert!(live_l1.len() <= MAX_STEP_LOG, "live step 1 exceeded cap: {}", live_l1.len());
+        assert!(live_l2.len() <= MAX_STEP_LOG, "live step 2 exceeded cap: {}", live_l2.len());
+        assert!(!live_l1.contains('🦀') && !live_l2.contains('🦀'));
+        assert!(live_l1.trim_end_matches('\n').ends_with(&"b".repeat(10)));
+        assert!(live_l2.trim_end_matches('\n').ends_with(&"x".repeat(10)));
+
+        b.finish_built("");
+        let persisted = build_detail_in(&build_dir, &id).unwrap();
+        assert_eq!(persisted["steps"][0]["log"].as_str().unwrap().len(), live_l1.len());
+        assert_eq!(persisted["steps"][1]["log"].as_str().unwrap().len(), live_l2.len());
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Newline-less huge stream keeps `partial` bounded and still parses subsequent `\n` lines,
+        // and multi-byte chars past `rem` do not emit spurious trailing blank newlines.
+        let mut rec = ForgeBuild::new("fpart01".into(), &ask, "2026-12-03T00:00:00Z".into());
+        rec.feed_stream("#1 [1/2] RUN blob\n", "2026-12-03T00:00:00Z");
+        rec.feed_stream(&"z".repeat(MAX_STEP_LOG * 2), "2026-12-03T00:00:00Z");
+        assert!(rec.partial.len() <= MAX_STEP_LOG + 1024);
+        rec.feed_stream("tail\n#2 [2/2] RUN ok\n#2 0.001 after\n", "2026-12-03T00:00:01Z");
+        assert_eq!(rec.steps.len(), 2);
+        assert!(rec.steps[0].log.len() <= MAX_STEP_LOG);
+        assert_eq!(rec.steps[1].log, "after\n");
+
+        let mut capped = "a".repeat(MAX_STEP_LOG - 2);
+        append_log_line(&mut capped, "🦀", MAX_STEP_LOG);
+        assert_eq!(capped.len(), MAX_STEP_LOG - 2);
+    }
+
+    #[test]
+    fn forge_unterminated_printf_cached_is_not_counted_as_cache_hit() {
+        let ask = parse(br#"{"context":"/tmp/cached-out","tags":["cached-out:1"]}"#).unwrap();
+        let mut rec = ForgeBuild::new("ftest01".into(), &ask, "2026-12-03T00:00:00Z".into());
+        rec.feed_stream(
+            concat!(
+                "#1 [1/6] RUN printf CACHED\n",
+                "#1 CACHED\n",
+                "#1 DONE 0.1s\n",
+                "#2 [2/6] RUN sh -c 'echo hi; printf CACHED'\n",
+                "#2 0.010 hi\n",
+                "#2 CACHED\n",
+                "#2 DONE 0.1s\n",
+                "#3 [3/6] FROM alpine:latest\n",
+                "#3 CACHED\n",
+                "#4 [4/6] RUN sh -c 'printf CACHED; exit 1'\n",
+                "#4 CACHED\n",
+                "#4 ERROR: exit code 1\n",
+                "#5 [5/6] RUN printf 'ERROR: nope'\n",
+                "#5 ERROR: nope\n",
+                "#5 DONE 0.1s\n",
+                "#6 [6/6] RUN sh -c 'printf \"DONE 0.0s\"; exit 1'\n",
+                "#6 DONE 0.0s\n",
+                "#6 ERROR: exit code 1\n",
+            ),
+            "2026-12-03T00:00:01Z",
+        );
+
+        assert_eq!(rec.counts(), (6, 6, 1));
+        assert!(!rec.steps[0].cached);
+        assert_eq!(rec.steps[0].log, "CACHED\n");
+        assert!(!rec.steps[1].cached);
+        assert_eq!(rec.steps[1].log, "hi\nCACHED\n");
+        assert!(rec.steps[2].cached);
+        assert_eq!(rec.steps[2].log, "");
+        assert!(!rec.steps[3].cached);
+        assert_eq!(rec.steps[3].log, "CACHED\n");
+        assert_eq!(rec.steps[3].error.as_deref(), Some("exit code 1"));
+        assert_eq!(rec.steps[4].error, None);
+        assert_eq!(rec.steps[4].log, "ERROR: nope\n");
+        assert_eq!(rec.steps[5].error.as_deref(), Some("exit code 1"));
+        assert_eq!(rec.steps[5].log, "DONE 0.0s\n");
+    }
+
+    #[test]
+    fn forge_history_index_reads_summaries_without_step_logs_and_keeps_running_builds() {
+        let base = std::env::temp_dir().join(format!(
+            "kiri-forge-index-{}",
+            super::super::engine::random_hex(6)
+        ));
+        let build_dir = base.join("build");
+        let ask = parse(br#"{"context":"/tmp/hist","tags":["hist:1"]}"#).unwrap();
+
+        let mut latest_id = String::new();
+        for i in 0..=MAX_HISTORY + 4 {
+            let id = format!("fhist{i:04}");
+            let mut rec = ForgeBuild::new(id.clone(), &ask, format!("2026-12-03T00:{:02}:{:02}Z", i / 60, i % 60));
+            rec.name = format!("hist-{i:04}");
+            rec.status = "Completed".to_owned();
+            rec.completed = Some(rec.started.clone());
+            rec.steps.push(ForgeStep {
+                vertex: 1,
+                saw_timed_log: false,
+                terminal_raw: None,
+                name: "RUN big".into(),
+                started: Some(rec.started.clone()),
+                completed: Some(rec.started.clone()),
+                cached: false,
+                error: None,
+                log: "big log line\n".into(),
+            });
+            save_history(&build_dir, &rec).unwrap();
+            latest_id = id;
+        }
+
+        // Corrupt the full per-build JSON for the newest entry after _index.json was updated:
+        // list_builds_in must read _index.json cleanly without reading any `<id>.json` step logs.
+        std::fs::write(history_file(&build_dir, &latest_id).unwrap(), b"{not json").unwrap();
+        assert!(build_detail_in(&build_dir, &latest_id).is_err());
+
+        // Start a running build whose `started` is older than all 200 completed records.
+        let running = ActiveBuild::start(&ask, build_dir.clone());
+        let running_id = running.id.clone();
+        {
+            let mut st = BUILD_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(r) = st.active.get_mut(&running_id) {
+                r.started = "2020-01-01T00:00:00Z".to_owned();
+            }
+        }
+
+        let listed = list_builds_in(&build_dir);
+        assert!(listed.iter().any(|b| b["id"] == latest_id));
+        assert!(
+            listed.iter().any(|b| b["id"] == running_id && b["status"] == "Running"),
+            "older running build dropped by MAX_HISTORY truncation"
+        );
+        let completed_hist = listed
+            .iter()
+            .filter(|b| b["status"] != "Running" && b["name"].as_str().is_some_and(|n| n.starts_with("hist-")))
+            .count();
+        assert_eq!(completed_hist, MAX_HISTORY);
+
+        running.discard();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn forge_list_snapshot_keeps_build_completing_between_active_and_disk_reads() {
+        let base = std::env::temp_dir().join(format!(
+            "kiri-forge-snap-{}",
+            super::super::engine::random_hex(6)
+        ));
+        let build_dir = base.join("build");
+        let ask = parse(br#"{"context":"/tmp/snap","tags":["snap:1"]}"#).unwrap();
+
+        let b = ActiveBuild::start(&ask, build_dir.clone());
+        let id = b.id.clone();
+        b.feed_stream("#1 [1/1] FROM scratch\n");
+
+        let mut b_opt = Some(b);
+        let listed = list_builds_with_before_disk_hook(&build_dir, || {
+            b_opt.take().unwrap().finish_built("");
+        });
+        let found = listed.iter().find(|x| x["id"] == id).expect("build missing across completion snapshot");
+        assert_eq!(found["status"], "Completed");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn forge_active_lock_is_released_before_history_disk_io() {
+        let base = std::env::temp_dir().join(format!(
+            "kiri-forge-lock-{}",
+            super::super::engine::random_hex(6)
+        ));
+        let build_dir = base.join("build");
+        let ask1 = parse(br#"{"context":"/tmp/l1","tags":["lock1:1"]}"#).unwrap();
+        let ask2 = parse(br#"{"context":"/tmp/l2","tags":["lock2:1"]}"#).unwrap();
+
+        let b_fin = ActiveBuild::start(&ask1, build_dir.clone());
+        let b_fin_id = b_fin.id.clone();
+        let b_live = ActiveBuild::start(&ask2, build_dir.clone());
+        let b_live_id = b_live.id.clone();
+
+        // Hold HISTORY_IO_LOCK on this thread so `save_history` waits for us after releasing BUILD_TRACKER.
+        let io_guard = HISTORY_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let finisher = std::thread::spawn(move || {
+            b_fin.finish_built("");
+        });
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let in_persisting = {
+                let st = BUILD_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+                !st.active.contains_key(&b_fin_id) && st.persisting.contains_key(&b_fin_id)
+            };
+            if in_persisting {
+                break;
+            }
+            assert!(Instant::now() < deadline, "finisher never released BUILD_TRACKER before disk I/O");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // Concurrent stream feed, detail lookup, and listing must not block while `b_fin` waits on disk I/O.
+        b_live.feed_stream("#1 [1/1] RUN echo fast\n#1 0.001 fast\n");
+        let d_live = build_detail_in(&build_dir, &b_live_id).unwrap();
+        assert_eq!(d_live["steps"][0]["log"], "fast\n");
+        let d_fin = build_detail_in(&build_dir, &b_fin_id).unwrap();
+        assert_eq!(d_fin["status"], "Completed");
+        assert!(list_builds_in(&build_dir).iter().any(|b| b["id"] == b_fin_id));
+
+        drop(io_guard);
+        finisher.join().unwrap();
+        b_live.discard();
+        assert_eq!(build_detail_in(&build_dir, &b_fin_id).unwrap()["status"], "Completed");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn forge_persistence_failure_logs_retains_fallback_and_reports_unavailable_image() {
+        let base = std::env::temp_dir().join(format!(
+            "kiri-forge-failio-{}",
+            super::super::engine::random_hex(6)
+        ));
+        let build_dir = base.join("build");
+        let engine_root = base.join("engine");
+        std::fs::create_dir_all(&build_dir).unwrap();
+        // Blocking `build/history` with a regular file makes persistence fail deterministically on any uid.
+        std::fs::write(build_dir.join("history"), b"not a directory").unwrap();
+        let engine = super::super::engine::boot_without_vm(&engine_root);
+
+        let ask_ok = parse(br#"{"context":"/tmp/fok","tags":["failio-ok:1"]}"#).unwrap();
+        let b_ok = ActiveBuild::start(&ask_ok, build_dir.clone());
+        let id_ok = b_ok.id.clone();
+        let missing_img = format!("sha256:{}", "ab".repeat(32));
+        assert!(b_ok.finish_built_result(&missing_img).is_err());
+
+        let ask_err = parse(br#"{"context":"/tmp/ferr","tags":["failio-err:1"]}"#).unwrap();
+        let b_err = ActiveBuild::start(&ask_err, build_dir.clone());
+        let id_err = b_err.id.clone();
+        assert!(b_err.finish_failed_result("boom", "Dockerfile:1").is_err());
+
+        let listed = list_builds_in(&build_dir);
+        assert!(listed.iter().any(|b| b["id"] == id_ok && b["status"] == "Completed"));
+        assert!(listed.iter().any(|b| b["id"] == id_err && b["status"] == "Failed"));
+        assert_eq!(build_detail_in(&build_dir, &id_err).unwrap()["error"]["message"], "boom");
+
+        let layers = build_layers_in(&build_dir, &engine, &id_ok).unwrap();
+        assert_eq!(layers["status"], "Completed");
+        assert_eq!(layers["image_id"], missing_img);
+        assert_eq!(layers["images"].as_array().map(Vec::len), Some(0));
+        assert!(
+            layers["unavailable"]
+                .as_str()
+                .is_some_and(|s| s.contains("no longer in Kiri's local store")),
+            "{layers:?}"
+        );
+
+        remove_build_in(&build_dir, &id_ok).unwrap();
+        remove_build_in(&build_dir, &id_err).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn forge_history_index_file_cannot_collide_with_build_id_endpoints() {
+        let base = std::env::temp_dir().join(format!(
+            "kiri-forge-idxcol-{}",
+            super::super::engine::random_hex(6)
+        ));
+        let build_dir = base.join("build");
+        let engine_root = base.join("engine");
+        let engine = super::super::engine::boot_without_vm(&engine_root);
+        let ask = parse(br#"{"context":"/tmp/idxcol","tags":["idxcol:1"]}"#).unwrap();
+
+        let b = ActiveBuild::start(&ask, build_dir.clone());
+        let id = b.id.clone();
+        b.feed_stream("#1 [1/1] FROM scratch\n#1 DONE 0.1s\n");
+        b.finish_built("");
+
+        let hdir = history_dir(&build_dir);
+        let idx_path = hdir.join("_index.json");
+        assert!(idx_path.is_file(), "_index.json should exist");
+        assert!(!hdir.join("index.json").exists(), "legacy index.json must not be created");
+        assert!(!valid_build_id("_index"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&hdir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "history dir should be 0o700, got {mode:o}");
+        }
+
+        // Write a stray non-build-id JSON file; scan_history_summaries must skip both it and _index.json.
+        std::fs::write(hdir.join("not_a_build.json"), b"{\"corrupt\":true}").unwrap();
+        let scanned = scan_history_summaries(&build_dir);
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].id, id);
+
+        let before_index = std::fs::read(&idx_path).unwrap();
+
+        assert!(matches!(build_detail_in(&build_dir, "index"), Err(Error::NotFound(_))));
+        assert!(matches!(build_layers_in(&build_dir, &engine, "index"), Err(Error::NotFound(_))));
+        assert!(matches!(remove_build_in(&build_dir, "index"), Err(Error::NotFound(_))));
+
+        let after_index = std::fs::read(&idx_path).unwrap();
+        assert_eq!(before_index, after_index, "_index.json must not be deleted or modified");
+        assert!(list_builds_in(&build_dir).iter().any(|x| x["id"] == id));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn forge_build_caps_total_logs_steps_and_warnings() {
+        let ask = parse(br#"{"context":"/tmp/caps","tags":["caps:1"]}"#).unwrap();
+
+        // Step cap and warning cap.
+        let mut rec = ForgeBuild::new("fcaps01".into(), &ask, "2026-12-03T00:00:00Z".into());
+        for i in 1..=(MAX_BUILD_STEPS + 50) {
+            rec.feed_stream(&format!("#{i} [{i}/{}] RUN step\n", MAX_BUILD_STEPS + 50), "2026-12-03T00:00:01Z");
+        }
+        assert_eq!(rec.steps.len(), MAX_BUILD_STEPS);
+
+        let many_warnings: Vec<Value> = (0..(MAX_BUILD_WARNINGS + 40))
+            .map(|i| json!(format!("warning {i} (line {i})")))
+            .collect();
+        rec.feed_warnings(&many_warnings);
+        assert_eq!(rec.warnings.len(), MAX_BUILD_WARNINGS);
+
+        // Total per-build log cap across many noisy steps (20 x 256 KiB = 5 MiB > 4 MiB).
+        let mut noisy = ForgeBuild::new("fcaps02".into(), &ask, "2026-12-03T00:00:00Z".into());
+        let big_line = "x".repeat(64 * 1024);
+        for s in 1..=20 {
+            noisy.feed_stream(&format!("#{s} [{s}/20] RUN loud\n"), "2026-12-03T00:00:01Z");
+            for _ in 0..5 {
+                noisy.feed_stream(&format!("#{s} 0.001 {big_line}\n"), "2026-12-03T00:00:01Z");
+            }
+        }
+        let total: usize = noisy.steps.iter().map(|s| s.log.len()).sum();
+        assert_eq!(total, MAX_BUILD_LOG);
+        assert!(noisy.steps.iter().all(|s| s.log.len() <= MAX_STEP_LOG));
+        // Later steps past the 4 MiB budget receive empty logs rather than growing unboundedly.
+        assert!(noisy.steps.last().unwrap().log.is_empty());
     }
 }

@@ -66,9 +66,10 @@ pub fn kiri_rules() -> [Vec<&'static str>; 3] {
     ]
 }
 
-/// Kiri's rules in iptables' `INPUT` chain when the host's `INPUT` policy is
-/// `DROP` (e.g. ufw): allow only DNS (UDP/TCP port 53) from `kiri+` so
-/// containers reach the gateway's embedded DNS without opening host services.
+/// Kiri's rules in iptables' `INPUT` chain when the host's `INPUT` chain drops
+/// incoming traffic (e.g. ufw or a trailing `-j REJECT`): allow DNS (UDP/TCP
+/// port 53) from `kiri+` so containers reach the gateway's embedded DNS without
+/// opening host services.
 pub fn dns_input_rules() -> [Vec<&'static str>; 2] {
     [
         vec!["-i", "kiri+", "-p", "udp", "-m", "udp", "--dport", "53", "-m", "comment", "--comment", "kiri", "-j", "ACCEPT"],
@@ -76,10 +77,97 @@ pub fn dns_input_rules() -> [Vec<&'static str>; 2] {
     ]
 }
 
+/// Default TCP port of Kiri's build image mirror (`daemon/mirror.rs`).
+pub const DEFAULT_MIRROR_PORT: u16 = 47_391;
+/// File in `KIRI_AGENT_DIR` recording the daemon's bound build-mirror TCP port.
+pub const MIRROR_PORT_FILE: &str = "mirror-port";
+
+/// What `INPUT` rules Kiri installs in `filter` when `INPUT` drops incoming
+/// traffic from `kiri+` (#1069).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InputAllow {
+    #[default]
+    None,
+    /// IPv6: embedded DNS (UDP/TCP port 53) on `kiri+`.
+    DnsOnly,
+    /// IPv4: embedded DNS (UDP/TCP port 53) and Kiri's build image mirror (`port`) on `kiri+`.
+    DnsAndMirror(u16),
+}
+
+impl InputAllow {
+    pub fn expected_count(self) -> usize {
+        match self {
+            InputAllow::None => 0,
+            InputAllow::DnsOnly => 2,
+            InputAllow::DnsAndMirror(_) => 3,
+        }
+    }
+
+    pub fn is_some(self) -> bool {
+        !matches!(self, InputAllow::None)
+    }
+
+    pub fn mirror_port(self) -> Option<u16> {
+        match self {
+            InputAllow::DnsAndMirror(p) => Some(p),
+            InputAllow::None | InputAllow::DnsOnly => None,
+        }
+    }
+}
+
+/// `INPUT` rules for `allow`, as iptables arguments after `-A INPUT` / `-I INPUT`.
+pub fn input_rules_for(allow: InputAllow) -> Vec<Vec<String>> {
+    match allow {
+        InputAllow::None => Vec::new(),
+        InputAllow::DnsOnly => dns_input_rules().into_iter().map(|r| r.into_iter().map(str::to_owned).collect()).collect(),
+        InputAllow::DnsAndMirror(port) => {
+            let mut rules: Vec<Vec<String>> = dns_input_rules().into_iter().map(|r| r.into_iter().map(str::to_owned).collect()).collect();
+            rules.push(vec![
+                "-i".into(),
+                "kiri+".into(),
+                "-p".into(),
+                "tcp".into(),
+                "-m".into(),
+                "tcp".into(),
+                "--dport".into(),
+                port.to_string(),
+                "-m".into(),
+                "comment".into(),
+                "--comment".into(),
+                "kiri".into(),
+                "-j".into(),
+                "ACCEPT".into(),
+            ]);
+            rules
+        }
+    }
+}
+
+#[cfg(test)]
+static TEST_HOST_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Reads the daemon's build-mirror TCP port from `dir/mirror-port`, falling
+/// back to [`DEFAULT_MIRROR_PORT`] when absent or invalid.
+pub fn mirror_port_in(dir: Option<&Path>) -> u16 {
+    dir.and_then(|d| std::fs::read_to_string(d.join(MIRROR_PORT_FILE)).ok())
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(DEFAULT_MIRROR_PORT)
+}
+
+fn mirror_port() -> u16 {
+    #[cfg(test)]
+    if let Some(dir) = TEST_HOST_DIR.lock().unwrap_or_else(|e| e.into_inner()).as_deref() {
+        return mirror_port_in(Some(dir));
+    }
+    mirror_port_in(super::transport::host_dir().map(PathBuf::as_path))
+}
+
 /// Docker's chain for other software's rules in iptables' `filter` table.
 const DOCKER_USER: &str = "DOCKER-USER";
 const FORWARD: &str = "FORWARD";
 const INPUT: &str = "INPUT";
+const POSTROUTING: &str = "POSTROUTING";
 
 /// Where Kiri's rules go in iptables' filter table of one family: Docker's
 /// DOCKER-USER when it is there (Docker jumps to it first and never empties
@@ -161,11 +249,11 @@ pub fn kiri_lines(listing: &str) -> Vec<(String, Vec<String>)> {
 }
 
 /// Whether an `iptables -S` listing contains an unconditional `DROP` or
-/// `REJECT` rule in `FORWARD` (ignoring any rule commented with `kiri`).
-fn listed_forward_unconditional_drop(listing: &str) -> bool {
+/// `REJECT` rule in `chain` (ignoring any rule commented with `kiri`).
+fn listed_chain_unconditional_drop(listing: &str, chain: &str) -> bool {
     listing.lines().any(|l| {
         let words: Vec<&str> = l.split_whitespace().collect();
-        if words.len() < 4 || words[0] != "-A" || words[1] != FORWARD {
+        if words.len() < 4 || words[0] != "-A" || words[1] != chain {
             return false;
         }
         if words.windows(2).any(|w| w[0] == "--comment" && w[1].trim_matches('"') == "kiri") {
@@ -195,32 +283,31 @@ fn listed_forward_unconditional_drop(listing: &str) -> bool {
     })
 }
 
-/// Whether an `iptables -S` listing has `INPUT` policy `DROP`.
+/// Whether an `iptables -S` listing has `INPUT` policy `DROP` or an
+/// unconditional trailing `DROP`/`REJECT` rule in `INPUT`.
 pub fn listed_input_drop(listing: &str) -> bool {
-    listing.lines().any(|l| l.trim_end() == format!("-P {INPUT} DROP"))
+    listing.lines().any(|l| l.trim_end() == format!("-P {INPUT} DROP")) || listed_chain_unconditional_drop(listing, INPUT)
 }
 
 /// Where Kiri's rules go, from an `iptables -S` listing of the filter
 /// table (iptables-legacy, which only the program reads).
 pub fn listed_target(listing: &str) -> Option<&'static str> {
     let docker_user = listing.lines().any(|l| l.trim_end() == format!("-N {DOCKER_USER}"));
-    let forward_drop = listing.lines().any(|l| l.trim_end() == format!("-P {FORWARD} DROP")) || listed_forward_unconditional_drop(listing);
+    let forward_drop = listing.lines().any(|l| l.trim_end() == format!("-P {FORWARD} DROP")) || listed_chain_unconditional_drop(listing, FORWARD);
     iptables_target(docker_user, forward_drop)
 }
 
 /// The changes that bring Kiri's rules in `listing` in line: `kiri_rules()` in
-/// `target` (None: nowhere, the engine stopping) and `dns_input_rules()` in
-/// `INPUT` when `allow_dns_input` is true, as iptables arguments (`-D chain …`,
-/// then `-I chain …`). Rules an engine that crashed left behind are kept where
-/// they belong, and taken out of a chain they no longer belong in. Inserted
-/// last rule first, so each chain keeps its rules in order at the top.
-pub fn iptables_changes(listing: &str, target: Option<&str>, allow_dns_input: bool) -> Vec<Vec<String>> {
+/// `target` (None: nowhere, the engine stopping) and `input_rules_for(input)`
+/// in `INPUT`, as iptables arguments (`-D chain …`, then `-I chain …`). Rules
+/// an engine that crashed left behind are kept where they belong, and taken out
+/// of a chain they no longer belong in. Inserted last rule first, so each chain
+/// keeps its rules in order at the top.
+pub fn iptables_changes(listing: &str, target: Option<&str>, input: InputAllow) -> Vec<Vec<String>> {
     let have = kiri_lines(listing);
     let mut want: Vec<(String, Vec<String>)> = target
         .map_or_else(Vec::new, |t| kiri_rules().iter().map(|r| (t.to_owned(), r.iter().map(|w| (*w).to_owned()).collect())).collect());
-    if allow_dns_input {
-        want.extend(dns_input_rules().iter().map(|r| (INPUT.to_owned(), r.iter().map(|w| (*w).to_owned()).collect())));
-    }
+    want.extend(input_rules_for(input).into_iter().map(|r| (INPUT.to_owned(), r)));
     let mut out = Vec::new();
     for (chain, args) in &have {
         if !want.contains(&(chain.clone(), args.clone())) {
@@ -276,8 +363,8 @@ impl Rules {
 struct State {
     /// iptables-nft and iptables-legacy, each for IPv4 and IPv6.
     iptables: [[Rules; 2]; 2],
-    /// Whether Kiri installed INPUT DNS port 53 rules (nft/legacy x v4/v6).
-    input_dns: [[bool; 2]; 2],
+    /// What `INPUT` rules Kiri installed (nft/legacy x v4/v6).
+    input_rules: [[InputAllow; 2]; 2],
     /// Whether Kiri touched `nf_tables`'s `filter` table (IPv4, IPv6) during
     /// this run, so `Why::Stop` removes any remaining Kiri rules by handle.
     nft_touched: [bool; 2],
@@ -333,23 +420,32 @@ pub fn sync(why: Why, rebuild: impl Fn([bool; 2])) {
     };
     let hook = read_hook(&chains);
     let mut warnings = Vec::new();
+    let mirror_p = mirror_port();
     let families = [(NFPROTO_IPV4, "iptables", "/proc/net/ip_tables_names"), (NFPROTO_IPV6, "ip6tables", "/proc/net/ip6_tables_names")];
     for (i, (family, tool, legacy_names)) in families.into_iter().enumerate() {
-        // Detect unconditional trailing DROP/REJECT in FORWARD even when policy is ACCEPT (#649).
+        // Detect unconditional trailing DROP/REJECT in FORWARD and INPUT even when policy is ACCEPT (#649, #1069).
         let nft_target = hook.iptables[i].or_else(|| netlink::has_unconditional_forward_drop(family).ok().filter(|&d| d).map(|_| FORWARD));
-        let want_dns = hook.input_drop[i];
+        let nft_input_drop = hook.input_drop[i] || netlink::has_unconditional_input_drop(family).unwrap_or(false);
+        let want_input = match (nft_input_drop, family) {
+            (false, _) => InputAllow::None,
+            (true, NFPROTO_IPV4) => InputAllow::DnsAndMirror(mirror_p),
+            (true, _) => InputAllow::DnsOnly,
+        };
         // iptables-nft: its filter table is in nf_tables, read above.
         let rules = &mut st.iptables[0][i];
         let had_nft_fwd = matches!(*rules, Rules::In(_));
-        let had_nft_dns = st.input_dns[0][i];
+        let had_nft_input = st.input_rules[0][i];
         if let Rules::In(chain) = *rules {
             // Gone with a flush, `iptables -F`, a restore of saved rules, or Docker appearing (FORWARD -> DOCKER-USER).
             if nft_target != Some(chain) || netlink::rules_with(family, "filter", chain, b"kiri\0").unwrap_or(0) < 3 {
                 *rules = Rules::None;
             }
         }
-        if st.input_dns[0][i] && (!want_dns || netlink::rules_with(family, "filter", INPUT, b"kiri\0").unwrap_or(0) < 2) {
-            st.input_dns[0][i] = false;
+        if st.input_rules[0][i].is_some()
+            && (st.input_rules[0][i] != want_input
+                || netlink::rules_with(family, "filter", INPUT, b"kiri\0").unwrap_or(0) < want_input.expected_count())
+        {
+            st.input_rules[0][i] = InputAllow::None;
         }
         // Tried again when the engine starts or makes a bridge, or when
         // the place changed (the chain it failed in went, Docker came).
@@ -358,30 +454,30 @@ pub fn sync(why: Why, rebuild: impl Fn([bool; 2])) {
         {
             *rules = Rules::None;
         }
-        let stale_nft = (had_nft_fwd && nft_target.is_none()) || (had_nft_dns && !want_dns);
-        let need_nft = (matches!(*rules, Rules::None) && nft_target.is_some()) || (want_dns && !st.input_dns[0][i]) || stale_nft;
+        let stale_nft = (had_nft_fwd && nft_target.is_none()) || (had_nft_input.is_some() && !want_input.is_some());
+        let need_nft = (matches!(*rules, Rules::None) && nft_target.is_some()) || (want_input != st.input_rules[0][i]) || stale_nft;
         if need_nft {
             let mut synced = false;
             if let Some(path) = sbin(&format!("{tool}-nft")).or_else(|| sbin(tool)) {
-                let (r, dns_ok) = iptables_sync(&path, None, nft_target, want_dns);
+                let (r, in_ok) = iptables_sync(&path, None, nft_target, want_input);
                 let fwd_in_nft = nft_target.is_none_or(|t| netlink::rules_with(family, "filter", t, b"kiri\0").unwrap_or(0) >= 3);
-                let dns_in_nft = !want_dns || netlink::rules_with(family, "filter", INPUT, b"kiri\0").unwrap_or(0) >= 2;
-                if !r.failed() && (!want_dns || dns_ok) && fwd_in_nft && dns_in_nft {
+                let input_in_nft = netlink::rules_with(family, "filter", INPUT, b"kiri\0").unwrap_or(0) >= want_input.expected_count();
+                if !r.failed() && (!want_input.is_some() || in_ok) && fwd_in_nft && input_in_nft {
                     if nft_target.is_some() || had_nft_fwd {
                         *rules = r;
                     }
-                    st.input_dns[0][i] = want_dns && dns_ok;
-                    st.nft_touched[i] |= nft_target.is_some() || want_dns;
+                    st.input_rules[0][i] = if in_ok { want_input } else { InputAllow::None };
+                    st.nft_touched[i] |= nft_target.is_some() || want_input.is_some();
                     synced = true;
                 }
             }
             if !synced {
-                let (r, ok) = nft_filter_sync(family, tool, nft_target, want_dns);
+                let (r, ok) = nft_filter_sync(family, tool, nft_target, want_input);
                 if nft_target.is_some() || had_nft_fwd {
                     *rules = r;
                 }
-                st.input_dns[0][i] = want_dns && ok;
-                st.nft_touched[i] |= !r.failed() && (nft_target.is_some() || want_dns);
+                st.input_rules[0][i] = if ok { want_input } else { InputAllow::None };
+                st.nft_touched[i] |= !r.failed() && (nft_target.is_some() || want_input.is_some());
             }
         }
         if rules.failed() {
@@ -400,13 +496,17 @@ pub fn sync(why: Why, rebuild: impl Fn([bool; 2])) {
                 (Rules::In(c), None) => Some(c),
                 (_, target) => target,
             };
-            let legacy_dns = listed_input_drop(&listing);
-            if keep.is_some() || legacy_dns || st.input_dns[1][i] {
-                let (r, dns_ok) = iptables_sync(&path, Some(&listing), keep, legacy_dns);
+            let legacy_input = match (listed_input_drop(&listing), family) {
+                (false, _) => InputAllow::None,
+                (true, NFPROTO_IPV4) => InputAllow::DnsAndMirror(mirror_p),
+                (true, _) => InputAllow::DnsOnly,
+            };
+            if keep.is_some() || legacy_input != st.input_rules[1][i] || st.input_rules[1][i].is_some() {
+                let (r, in_ok) = iptables_sync(&path, Some(&listing), keep, legacy_input);
                 if keep.is_some() || matches!(*rules, Rules::In(_)) {
                     *rules = r;
                 }
-                st.input_dns[1][i] = legacy_dns && dns_ok;
+                st.input_rules[1][i] = if in_ok { legacy_input } else { InputAllow::None };
             }
         }
         if rules.failed() {
@@ -449,9 +549,9 @@ pub fn sync(why: Why, rebuild: impl Fn([bool; 2])) {
 }
 
 /// Brings Kiri's rules in iptables' filter table (`listing`, or listed
-/// now) in line with `target` and `allow_dns_input`; see `iptables_changes`.
+/// now) in line with `target` and `input`; see `iptables_changes`.
 /// Returns `(forward_rules, all_succeeded)`.
-fn iptables_sync(tool: &Path, listing: Option<&str>, target: Option<&'static str>, allow_dns_input: bool) -> (Rules, bool) {
+fn iptables_sync(tool: &Path, listing: Option<&str>, target: Option<&'static str>, input: InputAllow) -> (Rules, bool) {
     let listed;
     let listing = match listing {
         Some(l) => l,
@@ -467,7 +567,7 @@ fn iptables_sync(tool: &Path, listing: Option<&str>, target: Option<&'static str
         },
     };
     let mut ok = true;
-    for change in iptables_changes(listing, target, allow_dns_input) {
+    for change in iptables_changes(listing, target, input) {
         let args: Vec<&str> = change.iter().map(String::as_str).collect();
         ok &= run(tool, &args).is_some();
     }
@@ -493,8 +593,8 @@ fn iptables_sync(tool: &Path, listing: Option<&str>, target: Option<&'static str
 /// Brings Kiri's rules in `iptables-nft`'s `filter` table of `family` in line
 /// directly over `NETLINK_NETFILTER` when no `iptables` binary is installed
 /// (such as Kiri Linux on WSL 2) or when `iptables` cannot update `nf_tables`.
-fn nft_filter_sync(family: u8, tool: &str, target: Option<&'static str>, allow_dns_input: bool) -> (Rules, bool) {
-    match netlink::sync_filter_rules(family, target, allow_dns_input) {
+fn nft_filter_sync(family: u8, tool: &str, target: Option<&'static str>, input: InputAllow) -> (Rules, bool) {
+    match netlink::sync_filter_rules(family, target, input.is_some(), input.mirror_port()) {
         Ok(()) => {
             let r = match target {
                 Some(t) => {
@@ -508,8 +608,8 @@ fn nft_filter_sync(family: u8, tool: &str, target: Option<&'static str>, allow_d
         Err(e) => {
             if let Some(t) = target {
                 eprintln!("kiri-init: rules for Kiri's containers could not be added to {tool}' {t} chain via nf_tables: {e}");
-            } else if allow_dns_input {
-                eprintln!("kiri-init: DNS rules for Kiri's containers could not be added to {tool}' INPUT chain via nf_tables: {e}");
+            } else if input.is_some() {
+                eprintln!("kiri-init: INPUT rules for Kiri's containers could not be added to {tool}' INPUT chain via nf_tables: {e}");
             }
             (target.map_or(Rules::None, Rules::Failed), false)
         }
@@ -632,24 +732,24 @@ fn firewalld(st: &mut State, seen: Option<u64>, policies_hook: bool, why: Why, w
 /// them there for good (the permanent configuration).
 fn stop(st: &mut State) {
     for (i, (family, tool)) in [(NFPROTO_IPV4, "iptables"), (NFPROTO_IPV6, "ip6tables")].into_iter().enumerate() {
-        if matches!(st.iptables[0][i], Rules::In(_)) || st.input_dns[0][i] || st.nft_touched[i] {
+        if matches!(st.iptables[0][i], Rules::In(_)) || st.input_rules[0][i].is_some() || st.nft_touched[i] {
             if let Some(path) = sbin(&format!("{tool}-nft")).or_else(|| sbin(tool)) {
-                iptables_sync(&path, None, None, false);
+                iptables_sync(&path, None, None, InputAllow::None);
             }
-            if let Err(e) = netlink::sync_filter_rules(family, None, false) {
+            if let Err(e) = netlink::sync_filter_rules(family, None, false, None) {
                 eprintln!("kiri-init: {tool} rules for Kiri's containers could not all be removed via nf_tables: {e}");
             }
         }
         st.iptables[0][i] = Rules::None;
-        st.input_dns[0][i] = false;
+        st.input_rules[0][i] = InputAllow::None;
         st.nft_touched[i] = false;
-        if (matches!(st.iptables[1][i], Rules::In(_)) || st.input_dns[1][i])
+        if (matches!(st.iptables[1][i], Rules::In(_)) || st.input_rules[1][i].is_some())
             && let Some(path) = sbin(&format!("{tool}-legacy")).or_else(|| sbin(tool))
         {
-            iptables_sync(&path, None, None, false);
+            iptables_sync(&path, None, None, InputAllow::None);
         }
         st.iptables[1][i] = Rules::None;
-        st.input_dns[1][i] = false;
+        st.input_rules[1][i] = InputAllow::None;
     }
     if let Rules::In(zone) = st.firewalld
         && let Some(cmd) = sbin("firewall-cmd")
@@ -700,6 +800,83 @@ fn write_warnings(st: &mut State, text: String) {
 
 #[cfg(test)]
 static FORCE_NO_IPTABLES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Best-effort `modprobe -q <module>`, returning `true` when it exited 0.
+pub fn try_modprobe(module: &str) -> bool {
+    let Some(tool) = sbin("modprobe") else { return false };
+    std::process::Command::new(tool)
+        .args(["-q", module])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Fallback `iptables -t nat` `POSTROUTING` masquerade rules when the kernel
+/// lacks `nft_masq` (#1155), matching `netlink::masq4_rule` per bridge subnet.
+pub fn nat_masq_rules_for(subnets: &[([u8; 4], u8)]) -> Vec<Vec<String>> {
+    subnets
+        .iter()
+        .map(|&(s, p)| {
+            vec![
+                "-s".into(),
+                format!("{}.{}.{}.{}/{p}", s[0], s[1], s[2], s[3]),
+                "!".into(),
+                "-o".into(),
+                "kiri+".into(),
+                "-m".into(),
+                "comment".into(),
+                "--comment".into(),
+                "kiri".into(),
+                "-j".into(),
+                "MASQUERADE".into(),
+            ]
+        })
+        .collect()
+}
+
+/// Idempotent diff bringing Kiri's `--comment kiri` rules in `POSTROUTING` of
+/// `iptables -t nat -S POSTROUTING` in line with `subnets`.
+pub fn nat_masq_changes(listing: &str, subnets: &[([u8; 4], u8)]) -> Vec<Vec<String>> {
+    let have: Vec<Vec<String>> = kiri_lines(listing)
+        .into_iter()
+        .filter_map(|(chain, args)| (chain == POSTROUTING).then_some(args))
+        .collect();
+    let want = nat_masq_rules_for(subnets);
+    let mut out = Vec::new();
+    for args in &have {
+        if !want.contains(args) {
+            out.push([vec!["-D".to_owned(), POSTROUTING.to_owned()], args.clone()].concat());
+        }
+    }
+    for args in &want {
+        if !have.contains(args) {
+            out.push([vec!["-A".to_owned(), POSTROUTING.to_owned()], args.clone()].concat());
+        }
+    }
+    out
+}
+
+/// Syncs fallback `iptables -t nat` `POSTROUTING` masquerade rules when
+/// `nft_masq` is unavailable (#1155). Returns `true` if `iptables` listed and
+/// applied all requested rules cleanly.
+pub fn sync_nat_masquerade(subnets: &[([u8; 4], u8)]) -> bool {
+    let Some(tool) = sbin("iptables").or_else(|| sbin("iptables-legacy")) else {
+        return false;
+    };
+    let Some(listing) = run(&tool, &["-t", "nat", "-S", POSTROUTING]) else {
+        return false;
+    };
+    let mut ok = true;
+    for change in nat_masq_changes(&listing, subnets) {
+        let mut args = Vec::with_capacity(2 + change.len());
+        args.extend(["-t", "nat"]);
+        args.extend(change.iter().map(String::as_str));
+        ok &= run(&tool, &args).is_some();
+    }
+    ok
+}
 
 /// An administrator's program (iptables) by name, wherever the host keeps
 /// it: the agent's PATH may lack the sbin folders.
@@ -791,6 +968,10 @@ mod tests {
         );
         assert_eq!(listed_target(listing), Some("FORWARD"));
         assert!(listed_input_drop(listing));
+        assert!(!listed_input_drop("-P INPUT ACCEPT\n"));
+        assert!(listed_input_drop("-P INPUT ACCEPT\n-A INPUT -j REJECT --reject-with icmp-host-prohibited\n"));
+        assert!(listed_input_drop("-P INPUT ACCEPT\n-A INPUT -j DROP\n"));
+        assert!(!listed_input_drop("-P INPUT ACCEPT\n-A INPUT -s 10.0.0.1 -j DROP\n"));
         assert_eq!(listed_target("-P FORWARD DROP\n-N DOCKER-USER\n"), Some("DOCKER-USER"));
         assert_eq!(listed_target("-P FORWARD ACCEPT\n"), None);
         assert_eq!(listed_target("-P FORWARD ACCEPT\n-A FORWARD -j REJECT --reject-with icmp-host-prohibited\n"), Some("FORWARD"));
@@ -802,15 +983,15 @@ mod tests {
     fn rules_left_by_a_crashed_engine_are_reused_not_doubled() {
         let all = |chain: &str| kiri_rules().iter().map(|r| format!("-A {chain} {}\n", r.join(" "))).collect::<String>();
         let listing = format!("-P FORWARD DROP\n{}", all("FORWARD"));
-        assert!(iptables_changes(&listing, Some("FORWARD"), false).is_empty());
+        assert!(iptables_changes(&listing, Some("FORWARD"), InputAllow::None).is_empty());
         // One missing: only it is added.
         let partial: String = listing.lines().filter(|l| !l.contains("RELATED")).map(|l| format!("{l}\n")).collect();
-        let changes = iptables_changes(&partial, Some("FORWARD"), false);
+        let changes = iptables_changes(&partial, Some("FORWARD"), InputAllow::None);
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0][..3], ["-I", "FORWARD", "-i"]);
         assert!(changes[0].contains(&"RELATED,ESTABLISHED".to_owned()));
         // Stopping: all three out.
-        let out = iptables_changes(&listing, None, false);
+        let out = iptables_changes(&listing, None, InputAllow::None);
         assert_eq!(out.len(), 3);
         assert!(out.iter().all(|c| c[0] == "-D" && c[1] == "FORWARD"));
     }
@@ -819,19 +1000,19 @@ mod tests {
     fn rules_in_the_wrong_chain_move_and_input_dns_tracks_drop_policy() {
         let all = |chain: &str| kiri_rules().iter().map(|r| format!("-A {chain} {}\n", r.join(" "))).collect::<String>();
         // Left in FORWARD; Docker came since: move to DOCKER-USER.
-        let changes = iptables_changes(&all("FORWARD"), Some("DOCKER-USER"), false);
+        let changes = iptables_changes(&all("FORWARD"), Some("DOCKER-USER"), InputAllow::None);
         assert_eq!(changes.iter().filter(|c| c[0] == "-D" && c[1] == "FORWARD").count(), 3);
         assert_eq!(changes.iter().filter(|c| c[0] == "-I" && c[1] == "DOCKER-USER").count(), 3);
         // Inserted last first, so they end up in order at the top.
-        let changes = iptables_changes("-P FORWARD DROP\n", Some("FORWARD"), false);
+        let changes = iptables_changes("-P FORWARD DROP\n", Some("FORWARD"), InputAllow::None);
         assert_eq!(changes.iter().map(|c| c[2].as_str()).collect::<Vec<_>>(), ["-o", "-i", "-i"]);
         // Old single-uplink rule left behind is replaced by `-i kiri+ ! -o kiri+`.
         let old = "-P FORWARD DROP\n-A FORWARD -i kiri+ -o eth0 -m comment --comment kiri -j ACCEPT\n";
-        let changes = iptables_changes(old, Some("FORWARD"), false);
+        let changes = iptables_changes(old, Some("FORWARD"), InputAllow::None);
         assert!(changes.iter().any(|c| c[0] == "-D" && c.contains(&"eth0".to_owned())));
         assert!(changes.iter().any(|c| c[0] == "-I" && c.windows(3).any(|w| w == ["!", "-o", "kiri+"])));
-        // Under ufw / INPUT DROP, DNS port 53 UDP/TCP rules are added in INPUT only and removed on stop.
-        let dns_changes = iptables_changes("-P INPUT DROP\n-P FORWARD DROP\n", Some("FORWARD"), true);
+        // Under ufw / INPUT DROP on IPv6 (`DnsOnly`), DNS port 53 UDP/TCP rules are added in INPUT and removed on stop.
+        let dns_changes = iptables_changes("-P INPUT DROP\n-P FORWARD DROP\n", Some("FORWARD"), InputAllow::DnsOnly);
         assert_eq!(dns_changes.iter().filter(|c| c[0] == "-I" && c[1] == "INPUT").count(), 2);
         assert!(dns_changes.iter().any(|c| c[1] == "INPUT" && c.contains(&"udp".to_owned()) && c.contains(&"53".to_owned())));
         assert!(dns_changes.iter().any(|c| c[1] == "INPUT" && c.contains(&"tcp".to_owned()) && c.contains(&"53".to_owned())));
@@ -841,8 +1022,57 @@ mod tests {
             all("FORWARD"),
             dns_input_rules().iter().map(|r| format!("-A INPUT {}\n", r.join(" "))).collect::<String>()
         );
-        assert!(iptables_changes(&existing, Some("FORWARD"), true).is_empty());
-        assert_eq!(iptables_changes(&existing, None, false).len(), 5);
+        assert!(iptables_changes(&existing, Some("FORWARD"), InputAllow::DnsOnly).is_empty());
+        assert_eq!(iptables_changes(&existing, None, InputAllow::None).len(), 5);
+    }
+
+    /// Under `INPUT` `DROP` (e.g. UFW on CachyOS/Ubuntu, #1069), IPv4 `INPUT`
+    /// allows Kiri's build image mirror (`tcp --dport <mirror_port>` from `kiri+`)
+    /// alongside DNS (UDP/TCP 53) so BuildKit inside `kiri-build` receives fast
+    /// `404` responses instead of hitting 30 s `net.Dialer` timeouts per request,
+    /// rotates cleanly if `mirror-port` changes, and cleans up on stop.
+    #[test]
+    fn input_drop_allows_dns_and_ipv4_build_mirror_port_and_tracks_port_changes() {
+        let dir = std::env::temp_dir().join(format!("kiri-fw-mirror-port-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(mirror_port_in(None), DEFAULT_MIRROR_PORT);
+        assert_eq!(mirror_port_in(Some(&dir)), DEFAULT_MIRROR_PORT);
+        std::fs::write(dir.join(MIRROR_PORT_FILE), "47392\n").unwrap();
+        assert_eq!(mirror_port_in(Some(&dir)), 47_392);
+        std::fs::write(dir.join(MIRROR_PORT_FILE), "0\n").unwrap();
+        assert_eq!(mirror_port_in(Some(&dir)), DEFAULT_MIRROR_PORT);
+        std::fs::write(dir.join(MIRROR_PORT_FILE), "garbage\n").unwrap();
+        assert_eq!(mirror_port_in(Some(&dir)), DEFAULT_MIRROR_PORT);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let all_fwd = kiri_rules().iter().map(|r| format!("-A FORWARD {}\n", r.join(" "))).collect::<String>();
+        let v4_changes = iptables_changes("-P INPUT DROP\n-P FORWARD DROP\n", Some("FORWARD"), InputAllow::DnsAndMirror(47_391));
+        let input_inserts: Vec<&Vec<String>> = v4_changes.iter().filter(|c| c[0] == "-I" && c[1] == "INPUT").collect();
+        assert_eq!(input_inserts.len(), 3);
+        // Inserted in reverse order (`[tcp 47391, tcp 53, udp 53]`) so final order at head is `[udp 53, tcp 53, tcp 47391]`.
+        assert!(input_inserts[0].windows(2).any(|w| w == ["--dport", "47391"]));
+        assert!(input_inserts[1].windows(4).any(|w| w == ["-p", "tcp", "-m", "tcp"]) && input_inserts[1].windows(2).any(|w| w == ["--dport", "53"]));
+        assert!(input_inserts[2].windows(4).any(|w| w == ["-p", "udp", "-m", "udp"]) && input_inserts[2].windows(2).any(|w| w == ["--dport", "53"]));
+        for c in &input_inserts {
+            assert!(c.windows(2).any(|w| w == ["-i", "kiri+"]), "every INPUT rule must scope to -i kiri+");
+        }
+
+        let with_47391 = format!(
+            "-P INPUT DROP\n-P FORWARD DROP\n{}{}",
+            all_fwd,
+            input_rules_for(InputAllow::DnsAndMirror(47_391)).iter().map(|r| format!("-A INPUT {}\n", r.join(" "))).collect::<String>()
+        );
+        assert!(iptables_changes(&with_47391, Some("FORWARD"), InputAllow::DnsAndMirror(47_391)).is_empty());
+
+        // Rotating mirror port from 47391 to 51234 deletes only 47391 and inserts 51234.
+        let rotated = iptables_changes(&with_47391, Some("FORWARD"), InputAllow::DnsAndMirror(51_234));
+        assert_eq!(rotated.len(), 2, "{rotated:?}");
+        assert!(rotated[0][0] == "-D" && rotated[0][1] == "INPUT" && rotated[0].contains(&"47391".to_owned()));
+        assert!(rotated[1][0] == "-I" && rotated[1][1] == "INPUT" && rotated[1].contains(&"51234".to_owned()));
+
+        // Stop removes all 3 FORWARD + 3 INPUT rules.
+        assert_eq!(iptables_changes(&with_47391, None, InputAllow::None).len(), 6);
     }
 
     #[test]
@@ -862,17 +1092,46 @@ mod tests {
         assert!(compute_forwarding_blocked(false, false, true));
     }
 
-    /// Real Linux network-namespace packet-forwarding test (#761, #1100):
-    /// reproduces WSL 2 `kiri-linux` sharing `init_net` with Docker Desktop's
-    /// `iptables-nft` `ip filter` (`FORWARD` policy `DROP`, `DOCKER-USER`,
-    /// `INPUT` policy `DROP`, `bridge-nf-call-iptables = 1`) and `ip nat`,
-    /// with no `/sbin/iptables` binary installed.
+    #[test]
+    fn nat_masq_changes_syncs_and_cleans_postrouting_idempotently() {
+        let s1 = [([172, 17, 0, 0], 16)];
+        let s2 = [([172, 17, 0, 0], 16), ([172, 18, 0, 0], 16)];
+        let empty = "-P POSTROUTING ACCEPT\n-A POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE\n";
+        let add = nat_masq_changes(empty, &s1);
+        assert_eq!(
+            add,
+            vec![vec![
+                "-A", "POSTROUTING", "-s", "172.17.0.0/16", "!", "-o", "kiri+", "-m", "comment", "--comment", "kiri", "-j", "MASQUERADE"
+            ]]
+        );
+
+        let with_s1 = format!("{empty}-A POSTROUTING -s 172.17.0.0/16 ! -o kiri+ -m comment --comment \"kiri\" -j MASQUERADE\n");
+        assert!(nat_masq_changes(&with_s1, &s1).is_empty(), "already synced listing must produce zero mutations");
+
+        let grow = nat_masq_changes(&with_s1, &s2);
+        assert_eq!(grow.len(), 1);
+        assert_eq!(grow[0][0], "-A");
+        assert_eq!(grow[0][3], "172.18.0.0/16");
+
+        let stop = nat_masq_changes(&with_s1, &[]);
+        assert_eq!(
+            stop,
+            vec![vec![
+                "-D", "POSTROUTING", "-s", "172.17.0.0/16", "!", "-o", "kiri+", "-m", "comment", "--comment", "kiri", "-j", "MASQUERADE"
+            ]]
+        );
+    }
+
+    /// Real Linux network-namespace packet-forwarding test (#761, #1100, #1069):
+    /// reproduces WSL 2 `kiri-linux` and UFW hosts (`FORWARD` policy `DROP`,
+    /// `DOCKER-USER`, `INPUT` policy `DROP`, `bridge-nf-call-iptables = 1`) and
+    /// `ip nat`, with no `/sbin/iptables` binary installed.
     #[test]
     fn wsl_nft_docker_user_and_input_drop_forwarding_without_iptables_binary() {
         use std::io::{Read, Write};
         use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
         use std::sync::atomic::Ordering;
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
         use super::super::{net, sys};
 
         if unsafe { libc::geteuid() } != 0 {
@@ -917,6 +1176,10 @@ mod tests {
             netlink::reset_own_netns_cache();
             *STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
             FORCE_NO_IPTABLES.store(true, Ordering::SeqCst);
+            let agent_dir = std::env::temp_dir().join(format!("kiri-netns-agent-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&agent_dir);
+            std::fs::create_dir_all(&agent_dir).unwrap();
+            *TEST_HOST_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(agent_dir.clone());
 
             let _ = std::process::Command::new("modprobe").arg("br_netfilter").status();
             sys::write_file("/proc/sys/net/ipv4/ip_forward", "1").unwrap();
@@ -968,7 +1231,7 @@ mod tests {
             )
             .unwrap();
 
-            // Install Docker Desktop's `ip filter` (FORWARD DROP -> DOCKER-USER, INPUT DROP) + `ip nat`.
+            // Install Docker Desktop / UFW's `ip filter` (FORWARD DROP -> DOCKER-USER, INPUT DROP) + `ip nat`.
             netlink::install_test_docker_filter(true, true, true).unwrap();
 
             let up_listener = netlink::in_netns(&up_ns, || TcpListener::bind("192.0.2.2:18080")).unwrap();
@@ -979,17 +1242,30 @@ mod tests {
             gw_dns_udp.set_read_timeout(Some(Duration::from_millis(150))).unwrap();
             let gw_dns_tcp = TcpListener::bind("10.89.7.1:53").unwrap();
             gw_dns_tcp.set_nonblocking(true).unwrap();
+            let gw_mirror_tcp = TcpListener::bind(("10.89.7.1", DEFAULT_MIRROR_PORT)).unwrap();
+            gw_mirror_tcp.set_nonblocking(true).unwrap();
+            let gw_mirror_alt = TcpListener::bind("10.89.7.1:47399").unwrap();
+            gw_mirror_alt.set_nonblocking(true).unwrap();
             let gw_other_udp = UdpSocket::bind("10.89.7.1:19999").unwrap();
             gw_other_udp.set_read_timeout(Some(Duration::from_millis(120))).unwrap();
+            let gw_other_tcp = TcpListener::bind("10.89.7.1:19999").unwrap();
+            gw_other_tcp.set_nonblocking(true).unwrap();
 
             let up_addr = SocketAddr::from(([192, 0, 2, 2], 18080));
             let c2_addr = SocketAddr::from(([10, 89, 7, 3], 16379));
             let gw_dns_addr = SocketAddr::from(([10, 89, 7, 1], 53));
+            let gw_mirror_addr = SocketAddr::from(([10, 89, 7, 1], DEFAULT_MIRROR_PORT));
+            let gw_mirror_alt_addr = SocketAddr::from(([10, 89, 7, 1], 47_399));
+            let gw_other_addr = SocketAddr::from(([10, 89, 7, 1], 19_999));
 
-            // Before `firewall::sync`: egress (and same-bridge under br_netfilter, plus gateway DNS) are dropped!
+            // Before `firewall::sync`: egress, gateway DNS, and Kiri's build mirror port are all dropped!
             assert!(
                 netlink::in_netns(&c1_ns, || TcpStream::connect_timeout(&up_addr, Duration::from_millis(150))).is_err(),
                 "egress must be dropped before firewall::sync"
+            );
+            assert!(
+                netlink::in_netns(&c1_ns, || TcpStream::connect_timeout(&gw_mirror_addr, Duration::from_millis(150))).is_err(),
+                "build mirror port 47391 must be dropped under INPUT DROP before firewall::sync"
             );
             if bridge_nf_active {
                 assert!(
@@ -1007,7 +1283,7 @@ mod tests {
             sync(Why::Start, |_| {});
             assert!(!forwarding_blocked(), "forwarding must not be marked blocked after netlink filter sync");
             assert_eq!(netlink::rules_with(NFPROTO_IPV4, "filter", DOCKER_USER, b"kiri\0").unwrap(), 3);
-            assert_eq!(netlink::rules_with(NFPROTO_IPV4, "filter", INPUT, b"kiri\0").unwrap(), 2);
+            assert_eq!(netlink::rules_with(NFPROTO_IPV4, "filter", INPUT, b"kiri\0").unwrap(), 3);
 
             // 1) Same-bridge Container A (10.89.7.2) -> Container B (10.89.7.3) TCP echo succeeds.
             let mut c1_to_c2 = netlink::in_netns(&c1_ns, || TcpStream::connect_timeout(&c2_addr, Duration::from_secs(2))).expect("container-to-container TCP");
@@ -1038,7 +1314,8 @@ mod tests {
             c1_to_up.read_exact(&mut buf9).unwrap();
             assert_eq!(&buf9, b"pong-wan!");
 
-            // 3) Container A -> Gateway (10.89.7.1:53) UDP and TCP DNS succeed under INPUT DROP, while port 19999 stays dropped.
+            // 3) Container A -> Gateway DNS (UDP/TCP 53) and build mirror (TCP 47391) succeed immediately under INPUT DROP (#1069),
+            // while arbitrary host ports (19999 UDP/TCP and 47399 TCP) remain blocked.
             gw_dns_udp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             c1_udp.send_to(b"dns-q", gw_dns_addr).unwrap();
             let (n, dns_from) = gw_dns_udp.recv_from(&mut dbuf).expect("gateway UDP 53 recv");
@@ -1056,14 +1333,53 @@ mod tests {
             gw_tcp_peer.read_exact(&mut buf5).unwrap();
             assert_eq!(&buf5, b"tcp53");
 
-            c1_udp.send_to(b"nope", SocketAddr::from(([10, 89, 7, 1], 19999))).unwrap();
-            assert!(gw_other_udp.recv_from(&mut dbuf).is_err(), "non-DNS host ports must remain blocked under INPUT DROP");
+            let t_mirror = Instant::now();
+            let mut c1_mirror = netlink::in_netns(&c1_ns, || TcpStream::connect_timeout(&gw_mirror_addr, Duration::from_secs(1))).expect("gateway TCP 47391 mirror");
+            c1_mirror.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            c1_mirror.write_all(b"HEAD /v2/ HTTP/1.1\r\n\r\n").unwrap();
+            let (mut gw_mirror_peer, _) = gw_mirror_tcp.accept().expect("gateway TCP 47391 accept");
+            gw_mirror_peer.set_nonblocking(false).unwrap();
+            gw_mirror_peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut req_buf = [0u8; 22];
+            gw_mirror_peer.read_exact(&mut req_buf).unwrap();
+            gw_mirror_peer.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").unwrap();
+            drop(gw_mirror_peer);
+            let mut mresp = String::new();
+            c1_mirror.read_to_string(&mut mresp).unwrap();
+            assert!(mresp.starts_with("HTTP/1.1 404 Not Found"), "{mresp}");
+            assert!(t_mirror.elapsed() < Duration::from_millis(500), "mirror probe must finish sub-second, took {:?}", t_mirror.elapsed());
+
+            c1_udp.send_to(b"nope", gw_other_addr).unwrap();
+            assert!(gw_other_udp.recv_from(&mut dbuf).is_err(), "non-DNS UDP host ports must remain blocked under INPUT DROP");
+            assert!(
+                netlink::in_netns(&c1_ns, || TcpStream::connect_timeout(&gw_other_addr, Duration::from_millis(120))).is_err(),
+                "non-mirror TCP host ports must remain blocked under INPUT DROP"
+            );
+            let _ = gw_other_tcp.accept();
+            assert!(
+                netlink::in_netns(&c1_ns, || TcpStream::connect_timeout(&gw_mirror_alt_addr, Duration::from_millis(120))).is_err(),
+                "unconfigured port 47399 must be blocked before mirror-port rotation"
+            );
+
+            // 3b) Dynamic mirror-port rotation (`mirror-port` -> 47399): 47399 opens and 47391 closes again.
+            std::fs::write(agent_dir.join(MIRROR_PORT_FILE), "47399\n").unwrap();
+            sync(Why::Bridge, |_| {});
+            assert_eq!(netlink::rules_with(NFPROTO_IPV4, "filter", INPUT, b"kiri\0").unwrap(), 3);
+            assert!(
+                netlink::in_netns(&c1_ns, || TcpStream::connect_timeout(&gw_mirror_alt_addr, Duration::from_secs(1))).is_ok(),
+                "rotated mirror port 47399 must open after Why::Bridge"
+            );
+            let _ = gw_mirror_alt.accept();
+            assert!(
+                netlink::in_netns(&c1_ns, || TcpStream::connect_timeout(&gw_mirror_addr, Duration::from_millis(120))).is_err(),
+                "old mirror port 47391 must close after mirror-port rotation"
+            );
 
             // 4) Re-sync on Event and Bridge is idempotent (never doubles rules).
             sync(Why::Event, |_| {});
             sync(Why::Bridge, |_| {});
             assert_eq!(netlink::rules_with(NFPROTO_IPV4, "filter", DOCKER_USER, b"kiri\0").unwrap(), 3);
-            assert_eq!(netlink::rules_with(NFPROTO_IPV4, "filter", INPUT, b"kiri\0").unwrap(), 2);
+            assert_eq!(netlink::rules_with(NFPROTO_IPV4, "filter", INPUT, b"kiri\0").unwrap(), 3);
 
             // 5) `Why::Stop` removes every Kiri rule from DOCKER-USER and INPUT, and forwarding is dropped again.
             drop(c1_to_c2);
@@ -1087,7 +1403,7 @@ mod tests {
 
             netlink::install_test_docker_filter(true, false, false).unwrap();
             // Simulate a crashed engine having left rules in FORWARD while DOCKER-USER also exists.
-            netlink::sync_filter_rules(NFPROTO_IPV4, Some(FORWARD), false).unwrap();
+            netlink::sync_filter_rules(NFPROTO_IPV4, Some(FORWARD), false, None).unwrap();
             assert_eq!(netlink::rules_with(NFPROTO_IPV4, "filter", FORWARD, b"kiri\0").unwrap(), 3);
             sync(Why::Start, |_| {});
             assert_eq!(netlink::rules_with(NFPROTO_IPV4, "filter", FORWARD, b"kiri").unwrap(), 0, "stale FORWARD rules removed when moving to DOCKER-USER");
@@ -1096,6 +1412,7 @@ mod tests {
 
             sync(Why::Stop, |_| {});
             assert_eq!(netlink::rules_with(NFPROTO_IPV4, "filter", DOCKER_USER, b"kiri").unwrap(), 0);
+            let _ = std::fs::remove_dir_all(&agent_dir);
 
             unsafe {
                 libc::kill(up_pid, libc::SIGKILL);

@@ -364,15 +364,26 @@ pub fn remove_all(path: &Path) -> io::Result<()> {
     remove_tree(path)
 }
 
+/// Free-space threshold (`2 GiB`) below which layer and archive unpackers
+/// synchronously drain pending `.trash/reap-*` trees before allocating blocks.
+pub const LOW_SPACE_TRASH_THRESHOLD: u64 = 2 << 30;
+
+/// Resolves `<data_root>/.trash` for a store directory such as
+/// `/var/lib/kiri/layers` or `/var/lib/kiri/containers`. Only activates when
+/// `<data_root>` is `/var/lib/kiri` or already contains a `.trash` directory.
+pub fn trash_for_store(store_dir: &Path) -> Option<PathBuf> {
+    let root = store_dir.parent()?;
+    let trash = root.join(".trash");
+    (root == Path::new(super::DATA) || trash.is_dir()).then_some(trash)
+}
+
 /// Resolves `<data_root>/.trash` for a store member path such as
 /// `/var/lib/kiri/containers/<id>`, `/var/lib/kiri/volumes/<name>`, or
 /// `/var/lib/kiri/layers/<hex>`. Only activates when `<data_root>` is
 /// `/var/lib/kiri` or already contains a `.trash` directory, so isolated unit
 /// tests under `/tmp` without `.trash` continue using synchronous removal.
 fn trash_for_member(path: &Path) -> Option<PathBuf> {
-    let root = path.parent()?.parent()?;
-    let trash = root.join(".trash");
-    (root == Path::new(super::DATA) || trash.is_dir()).then_some(trash)
+    trash_for_store(path.parent()?)
 }
 
 /// Removes a named or anonymous volume directory (`volumes/<name>`): stages it
@@ -695,6 +706,97 @@ pub fn drain_trash(trash_dir: &Path) {
     reap_trash_loop(trash_dir);
 }
 
+/// Whether `e` or any nested `io::Error` / `Error::source()` is `ENOSPC` (`os error 28`).
+pub fn is_enospc(e: &io::Error) -> bool {
+    use std::error::Error as StdError;
+    if e.raw_os_error() == Some(libc::ENOSPC) || e.kind() == io::ErrorKind::StorageFull {
+        return true;
+    }
+    let mut cur: Option<&(dyn StdError + 'static)> = e
+        .get_ref()
+        .map(|r| r as &(dyn StdError + 'static))
+        .or_else(|| e.source());
+    while let Some(src) = cur {
+        if let Some(ioe) = src.downcast_ref::<io::Error>() {
+            if ioe.raw_os_error() == Some(libc::ENOSPC)
+                || ioe.kind() == io::ErrorKind::StorageFull
+            {
+                return true;
+            }
+            if let Some(inner) = ioe.get_ref() {
+                cur = Some(inner);
+                continue;
+            }
+        }
+        cur = src.source();
+    }
+    false
+}
+
+/// Available unprivileged bytes on `path`'s filesystem from `statvfs(2)`.
+fn avail_bytes_on(path: &Path) -> Option<u64> {
+    let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `st` is plain zero-initialised data; `c` is a valid C string.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `statvfs` populates `st`.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let unit = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
+    Some((st.f_bavail as u64).saturating_mul(unit))
+}
+
+#[cfg(test)]
+pub fn avail_bytes_on_for_test(path: &Path) -> Option<u64> {
+    avail_bytes_on(path)
+}
+
+/// Stops `REAPER` only when it is a direct child of the current process (the
+/// main `kiri-init` agent). In a forked `copy` child `waitpid` returns `ECHILD`,
+/// so we clear the inherited thread-local slot without signalling the parent's
+/// `kiri-trash` worker and cooperate with it on draining `reap-*` trees.
+fn stop_trash_reaper_if_owned() -> bool {
+    let owned = REAPER.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some((pid, _)) = *guard else { return false };
+        let mut status = 0;
+        // SAFETY: non-blocking waitpid probes whether `pid` is our direct child.
+        let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if r == pid || (r < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)) {
+            *guard = None;
+            false
+        } else {
+            true
+        }
+    });
+    if owned {
+        stop_trash_reaper();
+    }
+    owned
+}
+
+/// Synchronously drains pending `.trash/reap-*` entries for `store_dir` (e.g.
+/// `/var/lib/kiri/layers`) when `force` is true (an `ENOSPC` retry) or when
+/// free disk space on `store_dir` is below `min_avail_bytes` (`#1129` follow-up).
+/// Returns `true` if any pending trash was drained. Fast-paths in a single
+/// `readdir` when `.trash` is absent or empty.
+pub fn drain_trash_for_space(store_dir: &Path, min_avail_bytes: u64, force: bool) -> bool {
+    let Some(trash_dir) = trash_for_store(store_dir) else {
+        return false;
+    };
+    if !has_reap_entries(&trash_dir) {
+        return false;
+    }
+    if !force && avail_bytes_on(store_dir).is_some_and(|avail| avail >= min_avail_bytes) {
+        return false;
+    }
+    if stop_trash_reaper_if_owned() {
+        promote_inline_entries(&trash_dir);
+    }
+    reap_trash_loop(&trash_dir);
+    true
+}
+
 #[cfg(test)]
 fn active_reaper_pid() -> Option<libc::pid_t> {
     REAPER.with(|slot| slot.borrow().as_ref().map(|(pid, _)| *pid))
@@ -886,7 +988,11 @@ fn empty(
                 let fd = cur.fd();
                 let is_dir = match kind {
                     libc::DT_DIR => true,
-                    libc::DT_UNKNOWN => is_dir_in_tree(fd, &name)?,
+                    libc::DT_UNKNOWN => match is_dir_in_tree(fd, &name) {
+                        Ok(d) => d,
+                        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
+                        Err(e) => return Err(e),
+                    },
                     _ => false,
                 };
                 if !is_dir {
@@ -901,13 +1007,20 @@ fn empty(
                     Ok(()) => continue,
                     Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
                     Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => {
-                        unlink_in_tree(fd, &name, 0)?;
-                        continue;
+                        match unlink_in_tree(fd, &name, 0) {
+                            Ok(()) => continue,
+                            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
+                            Err(e) => return Err(e),
+                        }
                     }
                     Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST)) => {}
                     Err(e) => return Err(e),
                 }
-                let (sub, st) = open_dir_checked(fd, &name, root_mnt, true)?;
+                let (sub, st) = match open_dir_checked(fd, &name, root_mnt, true) {
+                    Ok(v) => v,
+                    Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
+                    Err(e) => return Err(e),
+                };
                 names.truncate(depth);
                 inos.truncate(depth);
                 names.push(name);
@@ -1431,6 +1544,49 @@ mod tests {
             // SAFETY: non-lazy `umount2(..., 0)` must succeed with zero `EBUSY`.
             assert_eq!(unsafe { libc::umount2(mc.as_ptr(), 0) }, 0, "umount2 failed with EBUSY");
         }
+
+        remove_tree(&d).unwrap();
+    }
+
+    #[test]
+    fn drain_trash_for_space_skips_ample_disk_and_drains_when_low_or_forced() {
+        let d = scratch("drain-space");
+        let trash = d.join(".trash");
+        let layers = d.join("layers");
+        fs::create_dir_all(&layers).unwrap();
+
+        // No `.trash` yet: fast-path returns false.
+        assert!(!drain_trash_for_space(&layers, u64::MAX, false));
+
+        init_trash(&trash);
+        assert!(!drain_trash_for_space(&layers, u64::MAX, false));
+
+        // Stage a directory containing a `0000` subdirectory into `.trash/reap-*`.
+        let pending = trash.join("reap-space-test");
+        fs::create_dir_all(pending.join("locked")).unwrap();
+        fs::write(pending.join("locked/payload"), vec![b'x'; 4096]).unwrap();
+        fs::set_permissions(pending.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Ample free space (`min_avail_bytes = 1`, `force = false`) leaves background trash untouched.
+        assert!(!drain_trash_for_space(&layers, 1, false));
+        assert!(pending.exists(), "ample disk must not block synchronously on .trash");
+
+        // Low free space (`min_avail_bytes = u64::MAX`) drains synchronously.
+        assert!(drain_trash_for_space(&layers, u64::MAX, false));
+        assert!(!pending.exists(), "low disk threshold must drain pending reap-* tree");
+
+        // Forced `ENOSPC` drain (`force = true`) drains even when `min_avail_bytes = 0`.
+        let forced = trash.join("reap-force-test");
+        fs::create_dir_all(&forced).unwrap();
+        fs::write(forced.join("f"), "data").unwrap();
+        assert!(drain_trash_for_space(&layers, 0, true));
+        assert!(!forced.exists());
+
+        // `is_enospc` unwraps nested `tar`-style `io::Error` chains.
+        let inner = io::Error::from_raw_os_error(libc::ENOSPC);
+        let wrapped = io::Error::other(inner);
+        assert!(is_enospc(&wrapped));
+        assert!(!is_enospc(&io::Error::from_raw_os_error(libc::EACCES)));
 
         remove_tree(&d).unwrap();
     }

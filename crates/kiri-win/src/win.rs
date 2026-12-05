@@ -138,6 +138,56 @@ pub fn tool(name: &str) -> Command {
     Command::new(resolve(name))
 }
 
+/// Whether this process holds an enabled, elevated Administrator token.
+///
+/// Checks both `TokenElevation` and `CheckTokenMembership` against
+/// `WinBuiltinAdministratorsSid` (`S-1-5-32-544`) so UAC filtered tokens,
+/// standard non-admin accounts, and restricted tokens (`runas /trustlevel:0x20000`
+/// where `BUILTIN\Administrators` is `SE_GROUP_USE_FOR_DENY_ONLY`) all report `false`.
+#[cfg(windows)]
+pub fn is_process_elevated() -> bool {
+    use windows_sys::Win32::Foundation::{BOOL, HANDLE};
+    use windows_sys::Win32::Security::{
+        CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, TokenElevation,
+        WinBuiltinAdministratorsSid, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::OpenProcessToken;
+    // SAFETY: `GetCurrentProcess()` is a pseudo-handle; `token` is closed before returning,
+    // and `sid` is stack-allocated with capacity 68 (`SECURITY_MAX_SID_SIZE`).
+    unsafe {
+        let mut token: HANDLE = 0;
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut ret_len = 0u32;
+        let elev_ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        );
+        CloseHandle(token);
+        if elev_ok == 0 || elevation.TokenIsElevated == 0 {
+            return false;
+        }
+        let mut sid = [0u8; 68];
+        let mut sid_size = sid.len() as u32;
+        if CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            std::ptr::null_mut(),
+            sid.as_mut_ptr().cast(),
+            &mut sid_size,
+        ) == 0
+        {
+            return false;
+        }
+        let mut is_member: BOOL = 0;
+        CheckTokenMembership(0, sid.as_mut_ptr().cast(), &mut is_member) != 0 && is_member != 0
+    }
+}
+
 /// Runs a script file (contrib/windows/kiri-admin.ps1) in an elevated
 /// PowerShell and waits for it: ShellExecuteEx's "runas", so Windows asks
 /// for an administrator's approval first. Its exit code, or an error if it
@@ -359,5 +409,39 @@ mod tests {
         assert_eq!(res.unwrap_err().raw_os_error(), Some(1455));
         assert!(logged.starts_with("WARN thread kiri-pipe-conn could not start:"), "{logged}");
         assert!(logged.contains("1455"), "{logged}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn elevation_query_matches_token_and_diskpart_manifest() {
+        use std::os::windows::process::CommandExt;
+        let elevated = super::is_process_elevated();
+        match std::env::var("KIRI_EXPECT_ELEVATED").ok().as_deref() {
+            Some("1") => assert!(elevated, "expected elevated token"),
+            Some("0") => assert!(!elevated, "expected un-elevated Medium-integrity token"),
+            _ => {}
+        }
+        if !elevated && std::env::var("KIRI_PROBE_DISKPART_UNELEVATED").ok().as_deref() == Some("1") {
+            let res = super::tool("diskpart.exe")
+                .creation_flags(0x0800_0000)
+                .stdin(std::process::Stdio::null())
+                .arg("/?")
+                .output();
+            match res {
+                Err(err) => {
+                    assert_eq!(err.raw_os_error(), Some(740), "unexpected spawn error: {err}");
+                    assert_eq!(
+                        crate::storage::classify_compact_result(Err(err), "").unwrap_err().to_string(),
+                        crate::storage::UAC_COMPACT_REQUIRED
+                    );
+                }
+                Ok(out) => {
+                    // Under `runas /trustlevel:0x20000` from an elevated SSH service session,
+                    // `TokenIsElevated` stays 1 while `Administrators` is DENY_ONLY, so
+                    // `diskpart.exe` spawns and immediately fails COM initialization.
+                    assert!(!out.status.success(), "un-elevated diskpart.exe must not succeed");
+                }
+            }
+        }
     }
 }

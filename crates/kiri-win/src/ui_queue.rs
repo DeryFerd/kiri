@@ -49,6 +49,7 @@ pub fn coalesce_key_for_type(ty: &str) -> Option<&'static str> {
         "k8s" => Some("k8s"),
         "builds" => Some("builds"),
         "volumesizes" => Some("volumesizes"),
+        "diskusage" => Some("diskusage"),
         "updatestate" => Some("updatestate"),
         _ => None,
     }

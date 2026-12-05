@@ -192,7 +192,7 @@
               ];
               serviceConfig = {
                 ExecStart = "${cfg.package}/bin/kiri daemon";
-                ExecStartPost = "-${pkgs.runtimeShell} -c '[ \"$(readlink /run/docker.sock)\" = /run/kiri/docker.sock ] || [ -e /run/docker.sock ] || [ -L /run/docker.sock ] || ln -s /run/kiri/docker.sock /run/docker.sock'";
+                ExecStartPost = "-${pkgs.runtimeShell} -c '[ -e /etc/kiri/no-docker-sock ] || [ \"$(readlink /run/docker.sock)\" = /run/kiri/docker.sock ] || [ -e /run/docker.sock ] || [ -L /run/docker.sock ] || ln -s /run/kiri/docker.sock /run/docker.sock'";
                 ExecStopPost = "-${pkgs.runtimeShell} -c '[ \"$(readlink /run/docker.sock)\" != /run/kiri/docker.sock ] || rm -f /run/docker.sock'";
                 Environment = [
                   "KIRI_SOCKET=/run/kiri/docker.sock"
