@@ -9,13 +9,19 @@
 #   docker run --rm --privileged -v "$PWD/tests/kernel-features.sh:/k.sh" alpine:3.22 sh /k.sh
 timeout 120 apk add -q nftables iptables ip6tables ebtables iproute2 iproute2-ss ipset ipvsadm >/dev/null 2>&1 || { echo "setup FAIL: apk add"; exit 1; }
 
-say() { if [ "$2" = 0 ]; then echo "$1 ok"; else echo "$1 FAIL: $(head -c 200 /tmp/e | tr '\n' ' ')"; fi; }
+# Each run gets a directory of its own: two runs on one machine must not
+# read each other's probe output, and a file left behind by an earlier run
+# would be read as this run's answer.
+work=$(mktemp -d) || { echo "setup FAIL: mktemp"; exit 1; }
+trap 'rm -rf "$work"' EXIT
+
+say() { if [ "$2" = 0 ]; then echo "$1 ok"; else echo "$1 FAIL: $(head -c 200 "$work"/e | tr '\n' ' ')"; fi; }
 # run NAME COMMAND...: one check, ok when the command succeeds.
-run() { n=$1; shift; "$@" >/tmp/e 2>&1; say "$n" $?; }
+run() { n=$1; shift; "$@" >"$work"/e 2>&1; say "$n" $?; }
 # nft NAME FAMILY HOOK RULE: a chain with RULE in it loads.
 nftr() {
-  printf 'table %s probe {\n chain c {\n  type filter hook %s priority 0;\n  %s\n }\n}\n' "$2" "$3" "$4" > /tmp/r
-  nft -f /tmp/r >/tmp/e 2>&1; say "nft-$1" $?
+  printf 'table %s probe {\n chain c {\n  type filter hook %s priority 0;\n  %s\n }\n}\n' "$2" "$3" "$4" > "$work"/r
+  nft -f "$work"/r >"$work"/e 2>&1; say "nft-$1" $?
   nft delete table "$2" probe 2>/dev/null
 }
 
@@ -37,17 +43,17 @@ nftr osf inet input "osf name \"Linux\" accept"
 nftr dup ip prerouting "dup to 127.0.0.1"
 nftr xfrm inet input "meta secpath exists accept"
 # families and flowtables
-printf 'table netdev probe {\n chain c {\n  type filter hook ingress device lo priority 0;\n  accept\n }\n}\n' > /tmp/r
-run nft-netdev nft -f /tmp/r; nft delete table netdev probe 2>/dev/null
-printf 'table arp probe {\n chain c {\n  type filter hook input priority 0;\n  accept\n }\n}\n' > /tmp/r
-run nft-arp nft -f /tmp/r; nft delete table arp probe 2>/dev/null
-printf 'table bridge probe {\n chain c {\n  type filter hook input priority 0;\n  meta ibrname "x" reject\n }\n}\n' > /tmp/r
-run nft-bridge nft -f /tmp/r; nft delete table bridge probe 2>/dev/null
-printf 'table inet probe {\n flowtable f {\n  hook ingress priority 0; devices = { lo };\n }\n chain c {\n  type filter hook forward priority 0;\n  meta l4proto tcp flow add @f\n }\n}\n' > /tmp/r
-run nft-flowtable nft -f /tmp/r; nft delete table inet probe 2>/dev/null
+printf 'table netdev probe {\n chain c {\n  type filter hook ingress device lo priority 0;\n  accept\n }\n}\n' > "$work"/r
+run nft-netdev nft -f "$work"/r; nft delete table netdev probe 2>/dev/null
+printf 'table arp probe {\n chain c {\n  type filter hook input priority 0;\n  accept\n }\n}\n' > "$work"/r
+run nft-arp nft -f "$work"/r; nft delete table arp probe 2>/dev/null
+printf 'table bridge probe {\n chain c {\n  type filter hook input priority 0;\n  meta ibrname "x" reject\n }\n}\n' > "$work"/r
+run nft-bridge nft -f "$work"/r; nft delete table bridge probe 2>/dev/null
+printf 'table inet probe {\n flowtable f {\n  hook ingress priority 0; devices = { lo };\n }\n chain c {\n  type filter hook forward priority 0;\n  meta l4proto tcp flow add @f\n }\n}\n' > "$work"/r
+run nft-flowtable nft -f "$work"/r; nft delete table inet probe 2>/dev/null
 
 # iptables (iptables-nft, so through xtables)
-ipt() { n=$1; shift; iptables -A INPUT "$@" >/tmp/e 2>&1; r=$?; [ $r = 0 ] && iptables -D INPUT "$@" 2>/dev/null; say "ipt-$n" $r; }
+ipt() { n=$1; shift; iptables -A INPUT "$@" >"$work"/e 2>&1; r=$?; [ $r = 0 ] && iptables -D INPUT "$@" 2>/dev/null; say "ipt-$n" $r; }
 ipt nfqueue -p tcp --dport 9 -j NFQUEUE --queue-num 0 --queue-bypass
 ipt nflog -j NFLOG --nflog-group 1
 ipt recent -m recent --name probe --rcheck --seconds 60 -j DROP
@@ -79,11 +85,11 @@ tc qdisc del dev lo clsact 2>/dev/null
 
 # socket diagnostics
 run ss ss -tan
-ss -K dst 192.0.2.1 >/tmp/e 2>&1; if grep -qi "not supported" /tmp/e; then say ss-kill 1; else say ss-kill 0; fi
+ss -K dst 192.0.2.1 >"$work"/e 2>&1; if grep -qi "not supported" "$work"/e; then say ss-kill 1; else say ss-kill 0; fi
 
 # interfaces and tunnels
 # link NAME ARGS...: `ip link add ARGS` makes probe0, which goes again after.
-link() { n=$1; shift; ip link add "$@" >/tmp/e 2>&1; say "link-$n" $?; ip link del probe0 2>/dev/null; }
+link() { n=$1; shift; ip link add "$@" >"$work"/e 2>&1; say "link-$n" $?; ip link del probe0 2>/dev/null; }
 link macvlan link eth0 probe0 type macvlan mode bridge
 link ipvlan link eth0 probe0 type ipvlan mode l2
 link vlan link eth0 probe0 type vlan id 10
