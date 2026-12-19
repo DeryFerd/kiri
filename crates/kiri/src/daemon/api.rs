@@ -1903,6 +1903,11 @@ fn save_resources(
     } else if let Some(prev) = existing_shared_nat {
         out["shared_nat"] = json!(prev);
     }
+    // Left out, the saved userspace NAT setting stays (#1467).
+    if let Some(val) = body.get("userspace_nat").filter(|v| !v.is_null()) {
+        let enabled = val.as_bool().ok_or_else(|| Error::BadRequest("userspace_nat must be a boolean".into()))?;
+        out["userspace_nat"] = json!(enabled);
+    }
     if let Some(val) = body.get("nested_virtualization").filter(|v| !v.is_null()) {
         let enabled = val.as_bool().ok_or_else(|| Error::BadRequest("nested_virtualization must be a boolean".into()))?;
         if enabled && nested_virt_supported == Some(false) {

@@ -5447,16 +5447,20 @@ function dockerSockRows() {
 function vmNetRow() {
   const v = ui.vmnet;
   if (!v || v.supported === false) return "";
-  const nat = v.shared_nat !== false, on = v.awake || engineShown().on;
-  if (v.awake && v.running_shared_nat === nat) ui.vmNetSaved = false;
-  const pending = on && ((v.awake && v.running_shared_nat != null && v.running_shared_nat !== nat) || (!v.awake && ui.vmNetSaved));
-  const desc = nat
-    ? tr("macOS NAT: fastest. Switch to Host relay if Cloudflare WARP or a corporate firewall blocks container HTTPS. Applies on VM restart.")
-    : tr("Host relay: connections leave from Kiri on macOS instead of Virtualization.framework NAT. Applies on VM restart.");
-  const envNote = v.env ? ` ${tr("KIRI_SHARED_NAT is set in the environment and takes precedence.")}` : "";
+  const nat = v.shared_nat !== false, us = !!v.userspace_nat, runUs = !!v.running_userspace_nat;
+  const on = v.awake || engineShown().on;
+  if (v.awake && runUs === us && (us || v.running_shared_nat === nat)) ui.vmNetSaved = false;
+  const pending = on && ((v.awake && (runUs !== us || (!us && v.running_shared_nat != null && v.running_shared_nat !== nat))) || (!v.awake && ui.vmNetSaved));
+  const desc = us
+    ? tr("Userspace NAT is enabled ({source}). Turn it off to choose macOS NAT or Host relay.", { source: `<span class="mono">${v.userspace_env ? "KIRI_USERSPACE_NAT" : "kiri vm set --userspace-nat off"}</span>` })
+    : nat
+      ? tr("macOS NAT: fastest. Switch to Host relay if Cloudflare WARP or a corporate firewall blocks container HTTPS. Applies on VM restart.")
+      : tr("Host relay: connections leave from Kiri on macOS instead of Virtualization.framework NAT. Applies on VM restart.");
+  const envNote = !us && v.env ? ` ${tr("KIRI_SHARED_NAT is set in the environment and takes precedence.")}` : "";
+  const locked = !!(v.env || us);
   return `<div class="pref"><span class="t">${tr("Outbound VM traffic")}</span>
     <span class="d">${desc}${envNote}</span>
-    <div class="pact">${pending ? `<button class="btn" data-restartvm>${tr("Restart VM to apply")}</button>` : ""}<div class="seg" role="group" aria-label="${tr("Outbound VM traffic")}"><button data-vmnat="1" aria-pressed="${nat}"${v.env ? " disabled" : ""}>${tr("macOS NAT")}</button><button data-vmnat="0" aria-pressed="${!nat}"${v.env ? " disabled" : ""}>${tr("Host relay")}</button></div></div></div>`;
+    <div class="pact">${pending ? `<button class="btn" data-restartvm>${tr("Restart VM to apply")}</button>` : ""}<div class="seg" role="group" aria-label="${tr("Outbound VM traffic")}"><button data-vmnat="1" aria-pressed="${!us && nat}"${locked ? " disabled" : ""}>${tr("macOS NAT")}</button><button data-vmnat="0" aria-pressed="${!us && !nat}"${locked ? " disabled" : ""}>${tr("Host relay")}</button></div></div></div>`;
 }
 
 function networkPane() {
@@ -11095,7 +11099,7 @@ $("content").addEventListener("click", (ev) => {
   else if ((el = t("[data-forgeupd]"))) forgeAction(el.dataset.forgeupd);
   else if ((el = t("[data-vmnat]"))) {
     const shared_nat = el.dataset.vmnat === "1";
-    if (ui.vmnet && !ui.vmnet.env && !!ui.vmnet.shared_nat !== shared_nat) {
+    if (ui.vmnet && !ui.vmnet.env && !ui.vmnet.userspace_nat && !!ui.vmnet.shared_nat !== shared_nat) {
       if (engineShown().on) ui.vmNetSaved = true;
       ui.vmnet = { ...ui.vmnet, shared_nat };
       send("setvmnet", { value: { shared_nat } });

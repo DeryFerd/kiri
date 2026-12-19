@@ -690,6 +690,25 @@ pub fn shared_nat() -> bool {
     shared_nat_for(env.as_deref(), vm_shared_nat_config())
 }
 
+/// Configured `userspace_nat` from `vm.json`, if present (#1467).
+pub fn vm_userspace_nat_config() -> Option<bool> {
+    resources()["userspace_nat"].as_bool()
+}
+
+/// Explicit `KIRI_USERSPACE_NAT` override from the environment, if valid.
+pub fn userspace_nat_env() -> Option<bool> {
+    std::env::var("KIRI_USERSPACE_NAT").ok().and_then(|v| parse_bool_env(&v))
+}
+
+/// Whether the macOS VM's network card sits behind Kiri's own userspace NAT
+/// rather than shared NAT (`KIRI_USERSPACE_NAT`, else `vm.json`'s
+/// `userspace_nat`, else `false`). The VM then has `eth0` without
+/// InternetSharing: nothing claims the Mac's port 53, and UDP gets out as TCP
+/// does (#1467). When on, it takes the place of shared NAT either way.
+pub fn userspace_nat() -> bool {
+    cfg!(target_os = "macos") && userspace_nat_env().or_else(vm_userspace_nat_config).unwrap_or(false)
+}
+
 /// Configured `nested_virtualization` from `vm.json`, if present (#1437).
 pub fn vm_nested_virtualization_config() -> Option<bool> {
     resources()["nested_virtualization"].as_bool()
@@ -3639,6 +3658,9 @@ impl Engine {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "VM recovery was canceled"));
         }
         let (ceiling, cpus, disk_cfg, shared_nat, balloon, swap) = (memory_ceiling(), vm_cpus(), vm_disk_gb_config(), shared_nat(), balloon_enabled(), vm_swap_mib());
+        // Kiri's userspace NAT replaces shared NAT (InternetSharing) when on.
+        let userspace_nat = userspace_nat();
+        let shared_nat = shared_nat && !userspace_nat;
         let want_nested = nested_virtualization();
         let active_nested = if want_nested && !nested_virtualization_supported() {
             crate::diag::warn!(
@@ -3658,6 +3680,7 @@ impl Engine {
         self.balloon_enabled.store(balloon, std::sync::atomic::Ordering::Relaxed);
         self.memory_min.store(memory_min, std::sync::atomic::Ordering::Relaxed);
         super::ports::set_shared_nat_active(Some(shared_nat));
+        super::ports::set_userspace_nat_active(Some(userspace_nat));
         super::ports::set_internal_subnets(self.lock_networks().internal_subnets());
         let t0 = std::time::Instant::now();
         #[cfg(test)]
@@ -3669,6 +3692,7 @@ impl Engine {
             cpus: Some(cpus),
             disk_gb: disk_cfg,
             shared_nat: Some(shared_nat),
+            userspace_nat: Some(userspace_nat),
             swap_mib: Some(swap),
             nested_virtualization: Some(active_nested),
             ..Default::default()
@@ -3682,6 +3706,7 @@ impl Engine {
         })
         .inspect_err(|e| {
             super::ports::set_shared_nat_active(None);
+            super::ports::set_userspace_nat_active(None);
             crate::diag::error!("VM did not boot", error = e);
         })?;
         self.guest_storage_ro.store(false, std::sync::atomic::Ordering::Release);
@@ -3772,8 +3797,11 @@ impl Engine {
             seed_durable_unpacked_map(&mut st.durable_unpacked, &inv, retained.as_deref());
         }
         #[cfg(target_os = "macos")]
-        if shared_nat {
+        if shared_nat || userspace_nat {
             self.ensure_uplink(&vm);
+            if userspace_nat {
+                self.uplink.lock().unwrap_or_else(|e| e.into_inner())["nat"] = serde_json::json!("userspace");
+            }
         } else {
             *self.uplink.lock().unwrap_or_else(|e| e.into_inner()) = serde_json::json!({"mode": "host-egress"});
         }

@@ -1919,14 +1919,21 @@ fn builder_settings(save: Option<serde_json::Value>) {
 
 #[cfg(target_os = "macos")]
 fn vm_net(save: Option<serde_json::Value>) {
-    let saved = save.and_then(|body| body["shared_nat"].as_bool().map(crate::vm_cli::set_shared_nat));
+    let userspace_nat = crate::daemon::engine::userspace_nat();
+    let userspace_env = crate::daemon::engine::userspace_nat_env().is_some();
+    let saved = if userspace_nat {
+        None
+    } else {
+        save.and_then(|body| body["shared_nat"].as_bool().map(crate::vm_cli::set_shared_nat))
+    };
     let configured = crate::daemon::engine::vm_shared_nat_config();
     let env_override = crate::daemon::engine::shared_nat_env();
     let effective = env_override.or(configured).unwrap_or(true);
     let info = client::get_background("/info").ok();
     let awake = info.as_ref().is_some_and(|i| i["KiriVmAwake"] == true);
     let running = info.as_ref().is_some_and(|i| awake || i["KiriStopped"] != true);
-    let running_shared_nat = awake.then(|| info.as_ref().and_then(|i| i["KiriVmUplink"]["mode"].as_str()).is_none_or(|m| m != "host-egress"));
+    let running_userspace_nat = awake && info.as_ref().and_then(|i| i["KiriVmUplink"]["nat"].as_str()) == Some("userspace");
+    let running_shared_nat = awake.then(|| !running_userspace_nat && info.as_ref().and_then(|i| i["KiriVmUplink"]["mode"].as_str()).is_none_or(|m| m != "host-egress"));
     match saved {
         Some(Ok(())) => emit(serde_json::json!({"type": "notice", "kind": "ok", "text": tr("Outbound VM traffic setting saved. Restart the VM to apply."), "act": if running { "restartvm" } else { "" }}).to_string()),
         Some(Err(e)) => emit(notice("error", &trf("Could not save VM networking setting: {error}", &[("error", &e)]))),
@@ -1939,8 +1946,11 @@ fn vm_net(save: Option<serde_json::Value>) {
             "shared_nat": effective,
             "configured": configured,
             "env": env_override.is_some(),
+            "userspace_nat": userspace_nat,
+            "userspace_env": userspace_env,
             "awake": awake,
             "running_shared_nat": running_shared_nat,
+            "running_userspace_nat": running_userspace_nat,
         })
         .to_string(),
     );

@@ -157,6 +157,34 @@ pub fn shared_nat_active() -> bool {
     }
 }
 
+/// Running VM's userspace NAT state on macOS, encoded as `SHARED_NAT_STATE`.
+/// With it the VM has `eth0` but no InternetSharing: no `vmnet` bridge the Mac
+/// can dial the guest on, so published ports stay relayed over vsock (#1467).
+static USERSPACE_NAT_STATE: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_userspace_nat_active(active: Option<bool>) {
+    let val = match active {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    USERSPACE_NAT_STATE.store(val, Ordering::Relaxed);
+}
+
+pub fn userspace_nat_active() -> bool {
+    match USERSPACE_NAT_STATE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => super::engine::userspace_nat(),
+    }
+}
+
+/// Whether the VM has a network card of its own (`eth0`), behind shared NAT
+/// or Kiri's userspace NAT, rather than host egress over vsock.
+pub fn vm_has_uplink() -> bool {
+    shared_nat_active() || userspace_nat_active()
+}
+
 static HOST_PORT_53_BINDS: AtomicUsize = AtomicUsize::new(0);
 
 struct HostPort53Guard;
@@ -3258,7 +3286,7 @@ pub fn current_egress_routes() -> Vec<String> {
     let (has_ext, plan) = (false, MacosEgressPlan::default());
     host_egress_routes_with_bypass(
         env_mode.as_deref(),
-        shared_nat_active(),
+        vm_has_uplink(),
         has_ext,
         &plan.tunnel_routes,
         &plan.bypass_routes,
@@ -6000,6 +6028,17 @@ Wireless LAN adapter Wi-Fi:\r\n\
         assert!(!super::shared_nat_active());
         super::set_shared_nat_active(Some(true));
         assert!(super::shared_nat_active());
+
+        // Userspace NAT (#1467): the VM has eth0, so egress goes out through
+        // it, but there is no InternetSharing bridge for the Mac to dial the
+        // guest's address on, so published ports stay relayed over vsock.
+        super::set_shared_nat_active(Some(false));
+        super::set_userspace_nat_active(Some(true));
+        assert!(!super::shared_nat_active());
+        assert!(super::vm_has_uplink());
+        super::set_userspace_nat_active(Some(false));
+        assert!(!super::vm_has_uplink());
+        super::set_userspace_nat_active(None);
         super::set_shared_nat_active(None);
     }
 
