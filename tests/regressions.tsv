@@ -118,6 +118,8 @@ image-labels-api-empty	#596	an image without labels did not show Docker's empty 
 container-labels-inherited	#596	a container did not inherit its image's labels
 container-labels-override	#596	a container's own --label did not win over its image's
 commit-keeps-labels	#596	docker commit dropped the image's labels
+crates/kiri/src/ui/mod.rs::page_commands_need_a_real_link_number	#1396	sharelock, unshare and shareopen parsed the page link id with unwrap_or(0) instead of refusing missing, zero, or malformed link numbers
+crates/kiri-win/src/engine.rs::windows_share_commands_need_a_real_link_number	#1396	Windows sharelock, unshare and shareopen parsed the page link id with unwrap_or(0) instead of refusing missing, zero, or malformed link numbers
 link-missing	#600	a missing --link container was a 404, so the docker CLI pulled the image first
 netns-missing	#600	a missing --network container: was a 404, so the docker CLI pulled the image first
 limit-shares-default	#612	--cpu-shares 1024, Docker's default, gave less CPU weight than setting nothing
