@@ -350,6 +350,7 @@ clone3-seccomp-fallback	#529	when an outer seccomp filter blocks clone3 with ENO
 finder-symlink-is-link	#648	the Finder NFS mount reported container symlinks as their targets instead of symlinks, so directory symlink loops (/usr/bin/X11 -> .) caused infinite Finder and Spotlight recursion
 finder-no-proc-sys	#648	the Finder NFS mount exposed the kernel's /proc and /sys filesystems, whose symlink cycles and pseudo-files kept Spotlight and the VM at 100% CPU
 container-marker	#131	containers lacked /.dockerenv (empty regular file, 0755, root:root), breaking SDK container detection under cgroup v2 namespaces
+tests/ui/ports-dialog-scroll.js	#1494	the Ports dialog grew past the window height without scrolling when a container had many ports, pushing the header and Save/Cancel buttons off-screen
 container-marker-nonroot	#131	/.dockerenv must exist and be readable by non-root container users
 container-marker-readonly	#131	/.dockerenv must be created before a --read-only rootfs is remounted read-only
 container-marker-readonly-nonroot	#131	/.dockerenv must exist and be readable on a --read-only rootfs for non-root users

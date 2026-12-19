@@ -1517,6 +1517,9 @@ button.st-chip { cursor: pointer; } button.st-chip:hover { border-color: color-m
 @media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .dialog.alert > .ico.info { --ink: var(--blue); } }
 :root[data-theme="light"] .dialog.alert > .ico.info { --ink: var(--blue); }
 /* Removing: a red tint, not a block of red. */
+.scrim.ports-scrim { grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
+#ports-form { max-height: calc(100% - 32px); grid-template-rows: auto auto auto minmax(0, 1fr) auto; overflow: hidden; }
+.port-list { display: grid; gap: 10px; align-content: start; overflow-y: auto; min-height: 0; padding: 2px; margin: -2px; }
 .port-row { display: grid; grid-template-columns: 1fr 18px 1fr 74px 30px; gap: 8px; align-items: center; }
 .port-row input, .port-row select { height: 30px; padding: 0 9px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--text); font: var(--fs) ui-monospace, "SF Mono", Menlo, monospace; min-width: 0; }
 .port-row .arrow { color: var(--faint); text-align: center; }
@@ -7669,16 +7672,18 @@ function openPorts(id) {
       <select id="pp-${i}" aria-label="${tr("Protocol")}"><option${r.proto === "tcp" ? " selected" : ""}>tcp</option><option${r.proto === "udp" ? " selected" : ""}>udp</option></select>
       <button class="btn sm" data-del="${i}" aria-label="${tr("Remove this port")}">×</button></div>`;
   const scrim = document.createElement("div");
-  scrim.className = "scrim";
+  scrim.className = "scrim ports-scrim";
   const draw = () => {
+    const prevTop = $("port-list")?.scrollTop || 0;
     scrim.innerHTML = html`<form class="dialog" id="ports-form">
       <h3>${tr("Ports for {name}", { name })}</h3>
       <p>${tr("Port on your {host} (localhost) → port inside the container. Leave the {host} side empty to pick a free one.", { host: tr(HOST) })}${c.State === "running" ? " " + tr("The container keeps running.") : ""}</p>
       <div class="port-head"><span>${tr(HOST)}</span><span></span><span>${tr("Container")}</span><span>${tr("Protocol")}</span><span></span></div>
-      ${raw(rows.map(row).join(""))}
+      <div class="port-list" id="port-list">${raw(rows.map(row).join(""))}</div>
       <div class="row-end"><button class="btn sm" type="button" id="ports-add">${tr("Add port")}</button>
         <span><button class="btn" type="button" id="ports-cancel">${tr("Cancel")}</button> <button class="btn primary" type="submit">${tr("Save")}</button></span></div>
     </form>`;
+    if (prevTop) $("port-list").scrollTop = prevTop;
   };
   const read = () => rows.forEach((r, i) => { r.host = $(`ph-${i}`)?.value.trim() ?? r.host; r.container = $(`pc-${i}`)?.value.trim() ?? r.container; r.proto = $(`pp-${i}`)?.value ?? r.proto; });
   draw();
@@ -7686,7 +7691,15 @@ function openPorts(id) {
   const close = () => scrim.remove();
   scrim.addEventListener("click", (ev) => {
     if (ev.target === scrim || ev.target.id === "ports-cancel") return close();
-    if (ev.target.id === "ports-add") { read(); rows.push({ host: "", container: "", proto: "tcp" }); draw(); return; }
+    if (ev.target.id === "ports-add") {
+      read();
+      rows.push({ host: "", container: "", proto: "tcp" });
+      draw();
+      const list = $("port-list");
+      if (list) list.scrollTop = list.scrollHeight;
+      $(`ph-${rows.length - 1}`)?.focus();
+      return;
+    }
     const del = ev.target.closest("[data-del]");
     if (del) { read(); rows.splice(+del.dataset.del, 1); draw(); }
   });
