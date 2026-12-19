@@ -278,7 +278,7 @@ as_plain() { $D tag "$KIRI_REG/$1" "$1" >/dev/null 2>&1 && $D rmi "$KIRI_REG/$1"
 
 section "engine"
 t version-server "Kiri" $D version
-t version-api "1.47" $D version --format '{{.Server.APIVersion}}'
+t version-api "1.48" $D version --format '{{.Server.APIVersion}}'
 # What Testcontainers needs (#222, #121), asked as docker-java asks: a Docker
 # Engine version (Kiri's own beside it), the image's CMD for "Cmd": [], the
 # connection kept after a copy, log follow, one timestamp a line.
@@ -2211,6 +2211,8 @@ t load-oci-native "Loaded image: kiri-test/oci-multi:1" $D load -i "$IMD/oci-mul
 t load-oci-platform "linux/amd64" bash -c "curl -s -X POST --unix-socket '$SOCK' 'http://localhost/v1.47/images/load?platform=linux%2Famd64' --data-binary @'$IMD/oci-multi.tar' | grep -q 'Loaded image: kiri-test/oci-multi:1' && $D image inspect -f '{{.Os}}/{{.Architecture}}' kiri-test/oci-multi:1"
 t load-oci-platform-json "linux/arm64" bash -c "curl -s -X POST --unix-socket '$SOCK' 'http://localhost/v1.47/images/load?platform=%7B%22architecture%22%3A%22arm64%22%2C%22os%22%3A%22linux%22%7D' --data-binary @'$IMD/oci-multi.tar' | grep -q 'Loaded image: kiri-test/oci-multi:1' && $D image inspect -f '{{.Os}}/{{.Architecture}}' kiri-test/oci-multi:1"
 t load-oci-no-platform "not found" curl -s -X POST --unix-socket "$SOCK" 'http://localhost/v1.47/images/load?platform=linux%2Fs390x' --data-binary @"$IMD/oci-multi.tar"
+t save-platform "ok" bash -c "curl -sf -X POST --unix-socket '$SOCK' 'http://localhost/v1.48/images/load?platform=linux%2Famd64' --data-binary @'$IMD/oci-multi.tar' >/dev/null && $D save --platform linux/amd64 kiri-test/oci-multi:1 | tar -t >/dev/null && echo ok"
+code save-platform-mismatch 1 $D save --platform linux/s390x -o /dev/null kiri-test/oci-multi:1
 printf 'FROM %s/alpine:latest\nRUN echo oci-works > /msg\nCMD ["cat","/msg"]\n' "$KIRI_REG" > "$IMD/Dockerfile"
 needs buildx t load-oci-buildx "Loaded image: kiri-test/oci-bx:1" bash -c "cd '$IMD' && BUILDX_BUILDER='$BX' perl -e 'alarm 300; exec @ARGV' docker buildx build --output type=oci,dest='$IMD/bx.tar' -t kiri-test/oci-bx:1 . >/dev/null 2>&1 && $D load -i '$IMD/bx.tar'"
 needs buildx t load-oci-buildx-runs "oci-works" $D run --rm kiri-test/oci-bx:1

@@ -1424,7 +1424,12 @@ impl Ports {
             let found = images
                 .iter()
                 .find(|i| i.name == name || i.digest == name || r.as_ref().is_some_and(|r| i.matches(r)))
-                .filter(|i| platforms.contains(&i.platform.as_str()))
+                .filter(|i| {
+                    platforms.iter().any(|p| {
+                        kiri_image::Platform::parse_with_variant(p)
+                            .is_some_and(|spec| kiri_image::Platform::matches_spec(&i.platform, &spec))
+                    })
+                })
                 .cloned()?;
             self.pin(&found.config_digest);
             for l in &found.layers {

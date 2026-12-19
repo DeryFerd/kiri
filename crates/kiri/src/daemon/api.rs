@@ -431,7 +431,7 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         ("POST", "/images/load") => return image_load(req, engine, w, r),
         ("GET", "/images/get") => {
             let names: Vec<String> = req.queries("names").map(str::to_owned).collect();
-            return image_save(engine, &names, w);
+            return image_save(req, engine, &names, w);
         }
         ("POST", "/containers/create") => {
             if let Some(made) = super::builder::create_for_buildx(engine, req) {
@@ -460,7 +460,7 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
             }
         } else if let Some(name) = rest.strip_suffix("/get") {
             if m == "GET" {
-                return image_save(engine, &[name.to_owned()], w);
+                return image_save(req, engine, &[name.to_owned()], w);
             }
         } else if let Some(name) = rest.strip_suffix("/push") {
             if m == "POST" {
@@ -673,11 +673,11 @@ fn parse_release(raw: &str) -> Option<String> {
 }
 
 /// The Docker Engine release whose API Kiri serves (`http::API_VERSION`,
-/// 1.47: Docker 27.3 to 27.5), reported as the engine's `Version`. Clients
+/// 1.48: Docker 28.0), reported as the engine's `Version`. Clients
 /// gate on it as a Docker version (Testcontainers wants at least 1.6.0), so
 /// Kiri's own version there read as an ancient engine. Kiri's own version is
 /// `KiriVersion`, and a component named "Kiri". Moves with `API_VERSION`.
-pub const ENGINE_VERSION: &str = "27.5.1";
+pub const ENGINE_VERSION: &str = "28.0.0";
 
 pub(super) fn version() -> Value {
     let kiri = env!("CARGO_PKG_VERSION");
@@ -1137,17 +1137,25 @@ fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
     // Keep `image_inspect` scoped to the inspected record while ensuring bare
     // `sha256:` IDs and `@sha256:` digest pins never appear in `RepoTags`.
     let (repo_tags, repo_digests) = collect_image_refs([&i]);
-    Ok(json!({
+    let mut plat_parts = i.platform.split('/');
+    let os = plat_parts.next().filter(|s| !s.is_empty()).unwrap_or("linux");
+    let arch = plat_parts.next().filter(|s| !s.is_empty()).unwrap_or(go_arch());
+    let variant = plat_parts.next().filter(|s| !s.is_empty());
+    let mut out = json!({
         "Id": i.config_digest,
         "RepoTags": repo_tags,
         "RepoDigests": repo_digests,
         "Created": i.created,
         "Size": i.size,
-        "Architecture": i.platform.rsplit('/').next().unwrap_or(go_arch()),
-        "Os": "linux",
+        "Architecture": arch,
+        "Os": os,
         "Config": Value::Object(config),
         "RootFS": {"Type": kiri_image::diffid::config_rootfs_type(&cfg).unwrap_or("layers"), "Layers": rootfs_layers},
-    }))
+    });
+    if let Some(v) = variant {
+        out["Variant"] = json!(v);
+    }
+    Ok(out)
 }
 
 fn image_remove(engine: &Engine, name: &str, force: bool) -> Result<Value, Error> {
@@ -1237,6 +1245,9 @@ fn parse_load_platforms(req: &Request) -> Result<Vec<Platform>, Error> {
         let trimmed = raw.trim();
         if trimmed.starts_with('[') {
             let list: Vec<Value> = serde_json::from_str(trimmed).map_err(|_| Error::BadRequest(format!("invalid platform: {raw}")))?;
+            if list.is_empty() {
+                return Err(Error::BadRequest(format!("invalid platform: {raw}")));
+            }
             for item in list {
                 out.push(platform_value(&item).ok_or_else(|| Error::BadRequest(format!("invalid platform: {raw}")))?);
             }
@@ -1438,13 +1449,55 @@ fn tar_header(block: &[u8]) -> bool {
     want == Some(sum)
 }
 
+fn platform_spec_value(v: &Value) -> Option<(String, String, Option<String>)> {
+    if let Some(s) = v.as_str() {
+        return Platform::parse_with_variant(s);
+    }
+    let arch = v["architecture"].as_str().filter(|s| !s.is_empty())?;
+    let os = v["os"].as_str().filter(|s| !s.is_empty()).unwrap_or("linux");
+    let variant = v["variant"].as_str().filter(|s| !s.is_empty());
+    Some(kiri_image::registry::normalize_platform_spec(os, arch, variant))
+}
+
+/// Platform asked for by `GET /images/get?platform=...` (`docker save --platform`).
+/// Docker API v1.48 accepts at most a single platform (JSON `ocispec.Platform`
+/// object or `os/arch[/variant]` string) and rejects repeated `platform` query
+/// parameters or multi-platform arrays.
+fn parse_save_platform(req: &Request) -> Result<Option<(String, String, Option<String>)>, Error> {
+    let raw_params: Vec<&str> = req.queries("platform").filter(|p| !p.trim().is_empty()).collect();
+    if raw_params.is_empty() {
+        return Ok(None);
+    }
+    if raw_params.len() > 1 {
+        return Err(Error::BadRequest("invalid platform: multiple platform parameters are not supported".into()));
+    }
+    let raw = raw_params[0];
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[') {
+        let list: Vec<Value> = serde_json::from_str(trimmed).map_err(|_| Error::BadRequest(format!("invalid platform: {raw}")))?;
+        if list.len() != 1 {
+            return Err(Error::BadRequest(format!("invalid platform: {raw}")));
+        }
+        platform_spec_value(&list[0]).map(Some).ok_or_else(|| Error::BadRequest(format!("invalid platform: {raw}")))
+    } else if trimmed.starts_with('{') {
+        let v: Value = serde_json::from_str(trimmed).map_err(|_| Error::BadRequest(format!("invalid platform: {raw}")))?;
+        platform_spec_value(&v).map(Some).ok_or_else(|| Error::BadRequest(format!("invalid platform: {raw}")))
+    } else {
+        Platform::parse_with_variant(trimmed).map(Some).ok_or_else(|| Error::BadRequest(format!("invalid platform: {raw}")))
+    }
+}
+
 /// `docker save`: the named images as one archive.
-fn image_save(engine: &Engine, names: &[String], w: &mut UnixStream) -> io::Result<Next> {
+fn image_save(req: &Request, engine: &Engine, names: &[String], w: &mut UnixStream) -> io::Result<Next> {
+    let platform = match parse_save_platform(req) {
+        Ok(p) => p,
+        Err(e) => return reply(w, Err(e), 200),
+    };
     let mut images = Vec::new();
     let mut _lookup_pins = Vec::new();
     let mut _layer_pins = Vec::new();
     for n in names {
-        match engine.image_pinned_with_layers(n) {
+        match engine.image_pinned_with_layers_for_platform(n, platform.as_ref()) {
             Ok(Some((i, pins, layer_pin))) => {
                 images.push(i);
                 _lookup_pins.extend(pins);
@@ -4777,9 +4830,11 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
     }
     // A local image for another platform is not the one asked for: the CLI
     // pulls the right one when told there is none.
-    if let Some(p) = req.query("platform").filter(|p| !p.is_empty()).and_then(Platform::parse) {
-        if image.platform != p.to_string() {
-            return Err(Error::NotFound(format!("No such image: {image_name} for {p}")));
+    if let Some(raw_p) = req.query("platform").filter(|p| !p.is_empty())
+        && let Some(spec) = Platform::parse_with_variant(raw_p)
+    {
+        if !Platform::matches_spec(&image.platform, &spec) {
+            return Err(Error::NotFound(format!("No such image: {image_name} for {raw_p}")));
         }
     }
     // The image's own config, for what Kiri's image model does not keep.
@@ -9071,6 +9126,189 @@ mod tests {
         assert!(imgs.is_empty());
     }
 
+    #[test]
+    fn save_filters_by_platform_and_reports_api_1_48() {
+        use std::io::{Read, Write};
+        use crate::dockerctx::sha256_hex;
+
+        let mut ver_client = {
+            let (root, engine) = engine_in("save-ver", false);
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let served = std::thread::spawn({
+                let engine = engine.clone();
+                move || serve(server, engine, Caller::Host)
+            });
+            write!(client, "GET /version HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n").unwrap();
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).unwrap();
+            served.join().unwrap().unwrap();
+            drop(engine);
+            let _ = std::fs::remove_dir_all(root);
+            answer
+        };
+        assert!(ver_client.contains("\"ApiVersion\":\"1.48\""), "{ver_client}");
+        ver_client.clear();
+
+        let (root, engine) = engine_in("save-platform", false);
+        let make_oci = |tag: &str, arch: &str, variant: Option<&str>| {
+            let mut b = tar::Builder::new(Vec::new());
+            let mut add = |path: &str, bytes: &[u8]| {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(bytes.len() as u64);
+                h.set_mode(0o644);
+                h.set_cksum();
+                b.append_data(&mut h, path, bytes).unwrap();
+            };
+            let mut cfg_obj = json!({
+                "architecture": arch,
+                "os": "linux",
+                "config": {},
+                "rootfs": {"type": "layers", "diff_ids": []}
+            });
+            let mut plat_obj = json!({"architecture": arch, "os": "linux"});
+            if let Some(v) = variant {
+                cfg_obj["variant"] = json!(v);
+                plat_obj["variant"] = json!(v);
+            }
+            let config = serde_json::to_vec(&cfg_obj).unwrap();
+            let cfg_digest = format!("sha256:{}", sha256_hex(&config));
+            let manifest = serde_json::to_vec(&json!({
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "size": config.len(), "digest": cfg_digest},
+                "layers": []
+            }))
+            .unwrap();
+            let man_digest = format!("sha256:{}", sha256_hex(&manifest));
+            add(&format!("blobs/sha256/{}", cfg_digest.strip_prefix("sha256:").unwrap()), &config);
+            add(&format!("blobs/sha256/{}", man_digest.strip_prefix("sha256:").unwrap()), &manifest);
+            add(
+                "index.json",
+                &serde_json::to_vec(&json!({
+                    "schemaVersion": 2,
+                    "manifests": [{
+                        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                        "size": manifest.len(),
+                        "digest": man_digest,
+                        "platform": plat_obj,
+                        "annotations": {"org.opencontainers.image.ref.name": tag}
+                    }]
+                }))
+                .unwrap(),
+            );
+            b.into_inner().unwrap()
+        };
+
+        let load_tar = |query: &str, tar_bytes: &[u8]| {
+            let (mut c_load, s_load) = UnixStream::pair().unwrap();
+            let t_load = std::thread::spawn({
+                let engine = engine.clone();
+                move || serve(s_load, engine, Caller::Host)
+            });
+            write!(
+                c_load,
+                "POST /v1.48/images/load?{query} HTTP/1.1\r\nHost: docker\r\nConnection: close\r\nContent-Type: application/x-tar\r\nContent-Length: {}\r\n\r\n",
+                tar_bytes.len()
+            )
+            .unwrap();
+            c_load.write_all(tar_bytes).unwrap();
+            let mut load_ans = String::new();
+            c_load.read_to_string(&mut load_ans).unwrap();
+            t_load.join().unwrap().unwrap();
+            assert!(load_ans.starts_with("HTTP/1.1 200"), "{load_ans}");
+        };
+
+        let amd64_tar = make_oci("demo/save:1", "amd64", None);
+        let armv7_tar = make_oci("demo/save-arm:1", "arm", Some("v7"));
+        load_tar("platform=linux%2Famd64", &amd64_tar);
+        load_tar("platform=linux%2Farm", &armv7_tar);
+
+        let get_save_raw = |path: &str| -> (String, Vec<u8>) {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let served = std::thread::spawn({
+                let engine = engine.clone();
+                move || serve(server, engine, Caller::Host)
+            });
+            write!(client, "GET {path} HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n").unwrap();
+            let mut raw = Vec::new();
+            client.read_to_end(&mut raw).unwrap();
+            served.join().unwrap().unwrap();
+            let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+            let mut body = &raw[split + 4..];
+            let decoded = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+                let mut out = Vec::new();
+                while let Some(crlf) = body.windows(2).position(|w| w == b"\r\n") {
+                    let size = usize::from_str_radix(std::str::from_utf8(&body[..crlf]).unwrap().trim(), 16).unwrap();
+                    body = &body[crlf + 2..];
+                    if size == 0 {
+                        break;
+                    }
+                    out.extend_from_slice(&body[..size]);
+                    body = &body[size + 2..];
+                }
+                out
+            } else {
+                body.to_vec()
+            };
+            (head, decoded)
+        };
+
+        let exported_config = |tar_body: &[u8]| -> Value {
+            let mut entries = std::collections::HashMap::new();
+            let mut ar = tar::Archive::new(tar_body);
+            for e in ar.entries().unwrap() {
+                let mut e = e.unwrap();
+                let p = e.path().unwrap().to_string_lossy().into_owned();
+                let mut buf = Vec::new();
+                e.read_to_end(&mut buf).unwrap();
+                entries.insert(p, buf);
+            }
+            let manifest: Value = serde_json::from_slice(entries.get("manifest.json").expect("manifest.json")).unwrap();
+            let cfg_path = manifest[0]["Config"].as_str().expect("Config path");
+            serde_json::from_slice(entries.get(cfg_path).expect("config blob")).unwrap()
+        };
+
+        let (ok_str_head, ok_str_tar) = get_save_raw("/v1.48/images/get?names=demo%2Fsave%3A1&platform=linux%2Famd64");
+        assert!(ok_str_head.starts_with("HTTP/1.1 200"), "{ok_str_head}");
+        let cfg = exported_config(&ok_str_tar);
+        assert_eq!(cfg["os"], "linux");
+        assert_eq!(cfg["architecture"], "amd64");
+
+        let (ok_json_head, ok_json_tar) = get_save_raw("/v1.48/images/get?names=demo%2Fsave%3A1&platform=%7B%22architecture%22%3A%22amd64%22%2C%22os%22%3A%22linux%22%7D");
+        assert!(ok_json_head.starts_with("HTTP/1.1 200"), "{ok_json_head}");
+        assert_eq!(exported_config(&ok_json_tar)["architecture"], "amd64");
+
+        // Variant matching: arm/v7 matches linux/arm/v7 and rejects linux/arm/v6.
+        let (ok_v7_head, ok_v7_tar) = get_save_raw("/v1.48/images/get?names=demo%2Fsave-arm%3A1&platform=linux%2Farm%2Fv7");
+        assert!(ok_v7_head.starts_with("HTTP/1.1 200"), "{ok_v7_head}");
+        let arm_cfg = exported_config(&ok_v7_tar);
+        assert_eq!(arm_cfg["architecture"], "arm");
+        assert_eq!(arm_cfg["variant"], "v7");
+
+        let (miss_v6_head, _) = get_save_raw("/v1.48/images/get?names=demo%2Fsave-arm%3A1&platform=linux%2Farm%2Fv6");
+        assert!(miss_v6_head.starts_with("HTTP/1.1 404"), "{miss_v6_head}");
+
+        let (miss_head, _) = get_save_raw("/v1.48/images/get?names=demo%2Fsave%3A1&platform=linux%2Fs390x");
+        assert!(miss_head.starts_with("HTTP/1.1 404"), "{miss_head}");
+
+        let (bad_head, _) = get_save_raw("/v1.48/images/get?names=demo%2Fsave%3A1&platform=%2F");
+        assert!(bad_head.starts_with("HTTP/1.1 400"), "{bad_head}");
+
+        let (empty_arr_head, _) = get_save_raw("/v1.48/images/get?names=demo%2Fsave%3A1&platform=%5B%5D");
+        assert!(empty_arr_head.starts_with("HTTP/1.1 400"), "{empty_arr_head}");
+
+        // Repeated platform query parameters are rejected with 400.
+        let (multi_param_head, _) = get_save_raw("/v1.48/images/get?names=demo%2Fsave%3A1&platform=linux%2Famd64&platform=linux%2Farm64");
+        assert!(multi_param_head.starts_with("HTTP/1.1 400"), "{multi_param_head}");
+
+        let (multi_arr_head, _) = get_save_raw("/v1.48/images/get?names=demo%2Fsave%3A1&platform=%5B%22linux%2Famd64%22%2C%22linux%2Farm64%22%5D");
+        assert!(multi_arr_head.starts_with("HTTP/1.1 400"), "{multi_arr_head}");
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// Every damaged gzip is a 400, including the ones Docker 29 accepts
     /// with 200 because it never reads the trailer: a wrong CRC or length,
     /// no trailer at all, and a byte flipped mid-stream (Docker writes that
@@ -12817,5 +13055,55 @@ mod ps_port_filter_tests {
         let n = super::copy_bounded(std::io::Cursor::new(vec![1u8; 32 * 1024]), &mut exact, 32 * 1024).unwrap();
         assert_eq!(n, 32 * 1024);
         assert_eq!(exact.len(), 32 * 1024);
+    }
+
+    #[test]
+    fn image_inspect_splits_variant_and_normalizes_arm64_v8() {
+        let dir = std::env::temp_dir().join(format!("kiri-inspect-variant-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = super::super::engine::boot_without_vm(&dir);
+
+        let arm64_cfg = json!({
+            "os": "linux",
+            "architecture": "arm64",
+            "variant": "v8",
+            "config": { "Cmd": ["/bin/sh"] },
+            "rootfs": { "type": "layers", "diff_ids": [] }
+        });
+        let arm64_bytes = serde_json::to_vec(&arm64_cfg).unwrap();
+        let arm64_digest = engine.store.put_blob(&arm64_bytes).unwrap();
+        let arm64_img = kiri_image::archive::from_config("demo:arm64".into(), &arm64_digest, &arm64_cfg, Vec::new());
+        assert_eq!(arm64_img.platform, "linux/arm64", "arm64/v8 must normalize to linux/arm64");
+        engine.store.put_image(arm64_img).unwrap();
+
+        let arm_cfg = json!({
+            "os": "linux",
+            "architecture": "arm",
+            "variant": "v7",
+            "config": { "Cmd": ["/bin/sh"] },
+            "rootfs": { "type": "layers", "diff_ids": [] }
+        });
+        let arm_bytes = serde_json::to_vec(&arm_cfg).unwrap();
+        let arm_digest = engine.store.put_blob(&arm_bytes).unwrap();
+        let arm_img = kiri_image::archive::from_config("demo:armv7".into(), &arm_digest, &arm_cfg, Vec::new());
+        assert_eq!(arm_img.platform, "linux/arm/v7");
+        engine.store.put_image(arm_img).unwrap();
+
+        let inspected_arm64 = super::image_inspect(&engine, "demo:arm64").unwrap();
+        assert_eq!(inspected_arm64["Architecture"], "arm64");
+        assert_eq!(inspected_arm64["Os"], "linux");
+        assert!(inspected_arm64.get("Variant").is_none());
+
+        let inspected_arm = super::image_inspect(&engine, "demo:armv7").unwrap();
+        assert_eq!(inspected_arm["Architecture"], "arm", "Architecture must not become variant v7");
+        assert_eq!(inspected_arm["Variant"], "v7");
+        assert_eq!(inspected_arm["Os"], "linux");
+
+        assert!(kiri_image::Platform::matches_spec("linux/arm64", &kiri_image::Platform::parse_with_variant("linux/arm64/v8").unwrap()));
+        assert!(kiri_image::Platform::matches_spec("linux/arm/v7", &kiri_image::Platform::parse_with_variant("linux/arm").unwrap()));
+        assert!(!kiri_image::Platform::matches_spec("linux/arm/v7", &kiri_image::Platform::parse_with_variant("linux/arm/v6").unwrap()));
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

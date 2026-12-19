@@ -6103,8 +6103,26 @@ impl Engine {
         &self,
         name: &str,
     ) -> io::Result<Option<(Image, Vec<kiri_image::store::Pin>, LayerPin<'_>)>> {
+        self.image_pinned_with_layers_for_platform(name, None)
+    }
+
+    pub(super) fn image_pinned_with_layers_for_platform(
+        &self,
+        name: &str,
+        platform: Option<&(String, String, Option<String>)>,
+    ) -> io::Result<Option<(Image, Vec<kiri_image::store::Pin>, LayerPin<'_>)>> {
         self.store.with_images(|images| {
-            let image = image_named(images.to_vec(), name)?;
+            let image = match platform {
+                None => image_named(images.to_vec(), name)?,
+                Some(wanted) => {
+                    let matching: Vec<Image> = images
+                        .iter()
+                        .filter(|i| kiri_image::Platform::matches_spec(&i.platform, wanted))
+                        .cloned()
+                        .collect();
+                    image_named(matching, name)?
+                }
+            };
             let pins = self.store.hold_image(&image);
             let layer_pin = self.pin_layers(image.layers.iter().map(|l| l.digest.as_str()));
             Some((image, pins, layer_pin))
