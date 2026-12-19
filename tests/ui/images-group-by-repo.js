@@ -11,7 +11,10 @@ const now = Math.floor(Date.now() / 1000);
 ui.vm = "running";
 kiri.on({
   type: "lists",
-  containers: [],
+  containers: [
+    { Id: "c1", Names: ["/web-1"], Image: "nginx:alpine", ImageID: "sha256:" + "1".repeat(64), State: "running", Status: "Up 1 hour", Created: now - 100, Ports: [], Labels: {} },
+    { Id: "c2", Names: ["/web-2"], Image: "nginx:latest", ImageID: "sha256:" + "2".repeat(64), State: "exited", Status: "Exited (0)", Created: now - 200, Ports: [], Labels: {} },
+  ],
   images: [
     { Id: "sha256:" + "1".repeat(64), RepoTags: ["nginx:alpine"], Size: 40_000_000, Created: now - 300, Pulled: now - 10 },
     { Id: "sha256:" + "1".repeat(64), RepoTags: ["nginx:1.27-alpine"], Size: 40_000_000, Created: now - 300, Pulled: now - 20 },
@@ -33,6 +36,11 @@ t("multi-tag repository renders collapsible group row with deduplicated total si
   eq(grp().getAttribute("aria-expanded"), "true", "expanded by default");
   eq(grp().querySelector(".col-tag").textContent.trim(), "3 images", "image count");
   eq(grp().querySelector(".r.num").textContent.trim(), size(220_000_000), "deduplicated size");
+  eq(grp().querySelectorAll(".cube").length, 2, "group header shows combined used-by containers");
+  eq(grp().querySelector(".col-created").textContent.trim(), shortAgo(now - 300), "group header shows latest compact Created");
+  eq(grp().cells[7].textContent.trim(), shortAgo(now - 10), "group header shows latest compact Pulled");
+  eq(grp().querySelector(".col-created").textContent.includes("ago"), false, "Created omits ago");
+  eq(grp().cells[7].textContent.includes("ago"), false, "Pulled omits ago");
   eq(members().map((r) => r.dataset.key), ["nginx:alpine", "nginx:1.27-alpine", "nginx:latest"], "member rows");
   eq(members().at(-1).querySelector(".tree").classList.contains("last"), true, "last member has tree.last");
 });
@@ -64,6 +72,37 @@ t("active filter auto-expands a collapsed group when a tag matches", () => {
   ui.filter = "";
   render();
   eq(members().length, 0, "returns to collapsed after clearing filter");
+});
+
+t("sorting by Size and Used by orders repository groups by their aggregated values", () => {
+  kiri.on({
+    type: "lists",
+    containers: [
+      { Id: "ca1", Names: ["/a1"], Image: "app:v1", ImageID: "sha256:" + "a".repeat(64), State: "running", Status: "Up", Created: now - 10, Ports: [], Labels: {} },
+      { Id: "ca2", Names: ["/a2"], Image: "app:v2", ImageID: "sha256:" + "b".repeat(64), State: "running", Status: "Up", Created: now - 20, Ports: [], Labels: {} },
+      { Id: "cb1", Names: ["/b1"], Image: "big:1", ImageID: "sha256:" + "c".repeat(64), State: "running", Status: "Up", Created: now - 30, Ports: [], Labels: {} },
+    ],
+    images: [
+      { Id: "sha256:" + "a".repeat(64), RepoTags: ["app:v1"], Size: 100_000_000, Created: now - 500, Pulled: now - 50 },
+      { Id: "sha256:" + "b".repeat(64), RepoTags: ["app:v2"], Size: 100_000_000, Created: now - 400, Pulled: now - 40 },
+      { Id: "sha256:" + "c".repeat(64), RepoTags: ["big:1"], Size: 150_000_000, Created: now - 300, Pulled: now - 30 },
+    ],
+    volumes: [],
+    networks: [],
+  });
+  const topKeys = () => [...document.querySelectorAll("#content tbody tr:not(.member)")].map((r) => r.dataset.group || r.dataset.key);
+
+  ui.sort.images = { key: "size", desc: true };
+  render();
+  eq(topKeys(), ["img:app", "big:1"], "200 MB group sorts above 150 MB single image");
+
+  ui.sort.images = { key: "size", desc: false };
+  render();
+  eq(topKeys(), ["big:1", "img:app"], "150 MB single image sorts above 200 MB group ascending");
+
+  ui.sort.images = { key: "used", desc: true };
+  render();
+  eq(topKeys(), ["img:app", "big:1"], "2-container group sorts above 1-container single image");
 });
 
 report(R);

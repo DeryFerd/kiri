@@ -44,7 +44,7 @@
 
 请确认你的系统满足以下条件之一：
 
-- macOS 14 或更高版本，Apple 芯片或 Intel 均可
+- macOS 12.3 或更高版本，Apple 芯片或 Intel 均可
 - Windows 10 或 11，启用 WSL 2，x86-64 或 Arm 均可
 - Linux（Ubuntu、Fedora 等）
 
@@ -60,7 +60,7 @@ brew install --cask libracoder/kiri/kiri
 
 | 平台 | 获取方式 |
 |------|----------|
-| macOS 14+（Apple 芯片或 Intel） | 从 [runkiri.com/releases](https://runkiri.com/releases/) 下载 `.dmg`，或执行 `brew install --cask libracoder/kiri/kiri` |
+| macOS 12.3+（Apple 芯片或 Intel） | 从 [runkiri.com/releases](https://runkiri.com/releases/) 下载 `.dmg`，或（macOS 14+）执行 `brew install --cask libracoder/kiri/kiri` |
 | Windows 10 和 11（x86-64 或 Arm，通过 WSL 2） | 从 [runkiri.com/releases](https://runkiri.com/releases/) 下载 `.msi` |
 | Linux（Ubuntu、Fedora 等） | 从 [runkiri.com/releases](https://runkiri.com/releases/) 下载 `.deb` 或 `.rpm` |
 

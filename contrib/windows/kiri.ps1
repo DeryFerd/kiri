@@ -364,9 +364,57 @@ if ([IO.Path]::GetFullPath($Bundle).TrimEnd('\') -ne [IO.Path]::GetFullPath($dir
     }
   }
 }
+# kiri-forge.exe and kfg.exe are multicall copies of kiri.exe. `kiri setup`
+# (ensure_windows_forge_exe) makes them hard links of it, and Copy-Item onto a
+# hard link of its own source fails ("being used by another process" in
+# Windows PowerShell 5.1), which ended step 4 with "installing the Docker tools
+# failed" (#1293). Remove the destination first so the copy is always fresh.
+# BEGIN Copy-Multicall
+function Copy-Multicall([string]$Source, [string]$Destination) {
+  $srcFull = [IO.Path]::GetFullPath($Source)
+  $dstFull = [IO.Path]::GetFullPath($Destination)
+  if ($srcFull -ieq $dstFull) {
+    throw "Copy-Multicall source and destination are the same path: $dstFull"
+  }
+  $srcItem = Get-Item -LiteralPath $srcFull -Force
+  if ($srcItem.PSIsContainer -or ($srcItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw "Copy-Multicall source is not a regular file: $srcFull"
+  }
+  $dstItem = Get-Item -LiteralPath $dstFull -Force -ErrorAction SilentlyContinue
+  if ($null -ne $dstItem) {
+    if ($dstItem.PSIsContainer -or ($dstItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      throw "Copy-Multicall destination is not a regular file: $dstFull"
+    }
+  }
+  $parent = Split-Path -Parent $dstFull
+  $tmp = Join-Path $parent (".$([IO.Path]::GetFileName($dstFull)).tmp.$PID.$([guid]::NewGuid().ToString('N'))")
+  $clearedRo = $false
+  try {
+    Copy-Item -LiteralPath $srcFull -Destination $tmp -Force
+    if ($null -ne $dstItem) {
+      if ($dstItem.Attributes -band [IO.FileAttributes]::ReadOnly) {
+        $dstItem.Attributes = $dstItem.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly)
+        $clearedRo = $true
+      }
+      [IO.File]::Replace($tmp, $dstFull, [NullString]::Value, $true)
+      $clearedRo = $false
+    } else {
+      [IO.File]::Move($tmp, $dstFull)
+    }
+  } finally {
+    if ($clearedRo) {
+      $cur = Get-Item -LiteralPath $dstFull -Force -ErrorAction SilentlyContinue
+      if ($null -ne $cur) { $cur.Attributes = $cur.Attributes -bor [IO.FileAttributes]::ReadOnly }
+    }
+    if (Test-Path -LiteralPath $tmp) {
+      Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+# END Copy-Multicall
 Copy-Item (Join-Path $Bundle "bin\docker.exe"), (Join-Path $Bundle "bin\kiri.exe") $bin -Force
-Copy-Item (Join-Path $bin "kiri.exe") (Join-Path $bin "kiri-forge.exe") -Force
-Copy-Item (Join-Path $bin "kiri.exe") (Join-Path $bin "kfg.exe") -Force
+Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "kiri-forge.exe")
+Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "kfg.exe")
 Copy-Item (Join-Path $Bundle "bin\cli-plugins\*.exe") $plugins -Force
 Set-KiriPath $true
 Set-KiriPlugins $true

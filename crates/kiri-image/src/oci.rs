@@ -213,6 +213,7 @@ pub fn image_from_manifest(store: &Store, name: String, digest: &str, index: Opt
             media_type: l.media_type.clone(),
             diff_id: diff_ids.and_then(|d| d.get(i)).and_then(|v| v.as_str()).map(str::to_owned),
             unpacked_bytes: None,
+            source: None,
         })
         .collect();
     let c = &cfg["config"];

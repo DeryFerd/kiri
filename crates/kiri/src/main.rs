@@ -48,6 +48,8 @@ mod hostrelay;
 mod cli_pins;
 #[cfg(any(unix, windows))]
 mod client;
+#[cfg(any(target_os = "macos", test))]
+mod credhelper;
 #[cfg(unix)]
 mod daemon;
 #[cfg(windows)]
@@ -103,6 +105,8 @@ mod node;
 // `kiri keeper list | check | stop | restart`: per-pod keeper management (Pieces 3s-2, 3v-2).
 #[cfg(any(unix, windows))]
 mod keeper_cli;
+#[cfg(unix)]
+mod addresses_cli;
 #[cfg(unix)]
 mod proxy_cli;
 #[cfg(unix)]
@@ -177,6 +181,7 @@ const USAGE_LINES: &[&str] = &[
     "       kiri domains [set [--http N] [--https N] | reset]   the *.kiri.local routers' ports",
     "       kiri storage [status | reclaim]   storage location, disk usage, and reclaiming VM disk space",
     "       kiri proxy [status | set ... | system | off | import PATH | example]   proxy settings (proxy.json)",
+    "       kiri addresses [status | set CIDR | reset]   container network address pool (addresses.json)",
     "       kiri registry [insecure|mirror] [list | add X... | remove X...]   daemon.json's insecure registries and Docker Hub mirrors",
     "       kiri scan [--json] [--history] <image>   known vulnerabilities in an image, found by Grype",
     "       kiri plugin ls | install PATH | rm | on | off | show | set | activity | check | new | NAME CMD",
@@ -301,6 +306,8 @@ enum Command<'a> {
     #[cfg(unix)]
     Proxy(&'a [String]),
     #[cfg(unix)]
+    Addresses(&'a [String]),
+    #[cfg(unix)]
     Registry(&'a [String]),
     #[cfg(unix)]
     Scan(&'a [String]),
@@ -393,6 +400,8 @@ impl<'a> Command<'a> {
             #[cfg(unix)]
             Some("proxy") => Some(Command::Proxy(&args[1..])),
             #[cfg(unix)]
+            Some("addresses") => Some(Command::Addresses(&args[1..])),
+            #[cfg(unix)]
             Some("registry") => Some(Command::Registry(&args[1..])),
             #[cfg(unix)]
             Some("scan") => Some(Command::Scan(&args[1..])),
@@ -480,6 +489,11 @@ fn exit_cli(result: std::io::Result<()>, cmd_label: Option<&str>) -> ExitCode {
 fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().collect();
     flavor::init();
+    #[cfg(target_os = "macos")]
+    if credhelper::multicall_name(raw_args.first().map(String::as_str)).is_some() {
+        let helper_args = raw_args.get(1..).unwrap_or(&[]);
+        return credhelper::run_cli(helper_args);
+    }
     if let Some(prog) = forge_multicall_name(raw_args.first().map(String::as_str)) {
         let forge_args = raw_args.get(1..).unwrap_or(&[]);
         #[cfg(unix)]
@@ -605,7 +619,11 @@ fn main() -> ExitCode {
         Some(Command::Setup(rest)) => setup_win::run(rest),
         #[cfg(any(unix, windows))]
         // A plugin's way to share (`kiri share web --FLAG`), or Kiri Share.
-        Some(Command::Share(rest)) => plugins::share_cli::run_if_plugin(rest).unwrap_or_else(|| share::run(rest).map(|()| plugins::share_cli::help(rest))),
+        Some(Command::Share(rest)) => {
+            #[cfg(unix)]
+            daemon::raise_open_files();
+            plugins::share_cli::run_if_plugin(rest).unwrap_or_else(|| share::run(rest).map(|()| plugins::share_cli::help(rest)))
+        }
         #[cfg(unix)]
         Some(Command::Start(rest)) => {
             if !rest.is_empty() {
@@ -629,6 +647,8 @@ fn main() -> ExitCode {
         Some(Command::Storage(rest)) => storage_cli::run(rest),
         #[cfg(unix)]
         Some(Command::Proxy(rest)) => proxy_cli::run(rest),
+        #[cfg(unix)]
+        Some(Command::Addresses(rest)) => addresses_cli::run(rest),
         #[cfg(unix)]
         Some(Command::Registry(rest)) => registry_cli::run(rest),
         #[cfg(unix)]
@@ -658,7 +678,11 @@ fn main() -> ExitCode {
                 println!("{UI_USAGE}");
                 Ok(())
             }
-            Ok(Some((start, view))) => ui::run(start, view),
+            Ok(Some((start, view))) => {
+                #[cfg(unix)]
+                daemon::raise_open_files();
+                ui::run(start, view)
+            }
             Err(e) => Err(e),
         },
         Some(Command::StarPromptInvalid) if args.iter().skip(1).any(|a| matches!(a.as_str(), "-h" | "--help" | "help")) => {
@@ -709,6 +733,7 @@ fn main() -> ExitCode {
         // Opening Kiri.app: set up on first launch, then the window.
         #[cfg(target_os = "macos")]
         None if args.is_empty() && setup::launched_from_app() => {
+            daemon::raise_open_files();
             setup::first_launch();
             ui::run(true, None)
         }
@@ -722,8 +747,19 @@ fn main() -> ExitCode {
 
 /// Where the `kiri` package puts the window: the same command built with
 /// GTK and WebKitGTK (packaging/linux/build.sh).
-#[cfg(all(target_os = "linux", not(feature = "window")))]
+#[cfg(any(all(target_os = "linux", not(feature = "window")), test))]
 const WINDOW: &str = "/usr/lib/kiri/kiri-window";
+
+#[cfg(any(all(target_os = "linux", not(feature = "window")), test))]
+fn window_binary(appdir: Option<&std::path::Path>) -> std::path::PathBuf {
+    if let Some(dir) = appdir {
+        let bundled = dir.join("usr/bin/kiri-window");
+        if bundled.exists() {
+            return bundled;
+        }
+    }
+    std::path::PathBuf::from(WINDOW)
+}
 
 /// Parses `LD_TRACE_LOADED_OBJECTS=1` stdout for dynamic libraries reported as
 /// `=> not found`, trimming whitespace and deduplicating in first-seen order.
@@ -781,10 +817,11 @@ fn star_prompt(on: bool) -> std::io::Result<()> {
 #[cfg(all(target_os = "linux", not(feature = "window")))]
 fn window(args: &[String]) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
-    if !std::path::Path::new(WINDOW).exists() {
+    let bin = window_binary(hostaccess::appdir().as_deref());
+    if !bin.exists() {
         return Err(std::io::Error::other(missing_window_binary_message()));
     }
-    if let Ok(out) = std::process::Command::new(WINDOW)
+    if let Ok(out) = std::process::Command::new(&bin)
         .env("LD_TRACE_LOADED_OBJECTS", "1")
         .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null())
@@ -795,7 +832,7 @@ fn window(args: &[String]) -> std::io::Result<()> {
             return Err(std::io::Error::other(missing_window_libs_message(&missing)));
         }
     }
-    let mut cmd = std::process::Command::new(WINDOW);
+    let mut cmd = std::process::Command::new(&bin);
     cmd.args(args);
     fontconfig::apply_if_bypassed(&mut cmd);
     // exec returns only when it failed.
@@ -849,7 +886,7 @@ mod tests {
     fn usage_lists_only_commands_for_this_os() {
         let help = usage();
         let cmds = advertised_subcommands(&help);
-        for common in ["COMMAND", "start", "engine", "doctor", "domains", "storage", "proxy", "registry", "scan", "diag", "PORT", "share", "k8s", "usb", "machine"] {
+        for common in ["COMMAND", "start", "engine", "doctor", "domains", "storage", "proxy", "addresses", "registry", "scan", "diag", "PORT", "share", "k8s", "usb", "machine"] {
             assert!(cmds.contains(&common), "help missing `{common}`:\n{help}");
         }
         assert!(help.contains("kiri storage [status | reclaim]"), "help missing `kiri storage`:\n{help}");
@@ -1094,6 +1131,8 @@ mod tests {
             &["storage", "reclaim"],
             &["proxy"],
             &["proxy", "set"],
+            &["addresses"],
+            &["addresses", "set"],
             &["registry"],
             &["registry", "insecure"],
             &["scan"],
@@ -1260,5 +1299,20 @@ mod tests {
         assert!(msg.contains("apt install kiri-ui"), "{msg}");
         assert!(msg.contains("dnf install kiri-ui"), "{msg}");
         assert!(msg.contains("KIRI_UI=1"), "{msg}");
+    }
+
+    #[test]
+    fn window_binary_prefers_appdir_window_when_present() {
+        let dir = std::env::temp_dir().join(format!("kiri-window-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(super::window_binary(None), std::path::PathBuf::from(super::WINDOW));
+        assert_eq!(super::window_binary(Some(&dir)), std::path::PathBuf::from(super::WINDOW));
+
+        let bundled = dir.join("usr/bin/kiri-window");
+        std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        std::fs::write(&bundled, b"window").unwrap();
+        assert_eq!(super::window_binary(Some(&dir)), bundled);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

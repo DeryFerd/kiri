@@ -214,6 +214,7 @@ fn engine_checks(
     }
     out.extend(domains(&got[3]));
     out.extend(storage(&got[2]));
+    out.extend(nested_virtualization_check(&got[2]));
     out
 }
 
@@ -314,6 +315,38 @@ fn storage(info: &Answer) -> Option<Check> {
             Some(_) => Some(check("storage", Status::Ok, "writable")),
             None => None,
         },
+    }
+}
+
+#[cfg(any(unix, test))]
+/// Nested virtualization (`/dev/kvm` inside the macOS VM, #1437): reported when
+/// enabled in `vm.json` / `KIRI_NESTED_VIRTUALIZATION` so unsupported Macs or
+/// pending restarts explain clearly why `/dev/kvm` is absent.
+fn nested_virtualization_check(info: &Answer) -> Option<Check> {
+    let Some(Ok(i)) = info else { return None };
+    let configured = i["KiriNestedVirtualizationConfigured"].as_bool()?;
+    if !configured {
+        return None;
+    }
+    let supported = i["KiriNestedVirtualizationSupported"].as_bool().unwrap_or(false);
+    if !supported {
+        let reason = i["KiriNestedVirtualizationReason"]
+            .as_str()
+            .unwrap_or("requires Apple M3 or newer and macOS 15 or newer");
+        return Some(check(
+            "nested-virt",
+            Status::Warn,
+            format!("enabled in vm.json, but unsupported on this Mac ({reason}); /dev/kvm is unavailable"),
+        ));
+    }
+    if i["KiriVmAwake"] == true {
+        if i["KiriNestedVirtualization"] == true {
+            Some(check("nested-virt", Status::Ok, "enabled (/dev/kvm available with --device /dev/kvm)"))
+        } else {
+            Some(check("nested-virt", Status::Warn, "enabled in vm.json; restart Kiri to enable /dev/kvm"))
+        }
+    } else {
+        Some(check("nested-virt", Status::Ok, "enabled (applies on next VM start)"))
     }
 }
 
@@ -926,6 +959,56 @@ mod tests {
             Status::Warn
         );
         assert_eq!(storage(&None).unwrap().status, Status::Warn);
+    }
+
+    #[test]
+    fn nested_virtualization_doctor_check_covers_configured_unsupported_and_pending() {
+        assert_eq!(nested_virtualization_check(&ok(json!({}))), None);
+        assert_eq!(
+            nested_virtualization_check(&ok(json!({
+                "KiriNestedVirtualizationConfigured": false,
+                "KiriNestedVirtualizationSupported": true,
+            }))),
+            None
+        );
+        let unsupported = nested_virtualization_check(&ok(json!({
+            "KiriNestedVirtualizationConfigured": true,
+            "KiriNestedVirtualizationSupported": false,
+            "KiriNestedVirtualizationReason": "requires Apple M3 or newer and macOS 15 or newer",
+        })))
+        .unwrap();
+        assert_eq!(unsupported.status, Status::Warn);
+        assert!(unsupported.detail.contains("unsupported on this Mac"), "{}", unsupported.detail);
+
+        let pending = nested_virtualization_check(&ok(json!({
+            "KiriNestedVirtualizationConfigured": true,
+            "KiriNestedVirtualizationSupported": true,
+            "KiriVmAwake": true,
+            "KiriNestedVirtualization": false,
+        })))
+        .unwrap();
+        assert_eq!(pending.status, Status::Warn);
+        assert!(pending.detail.contains("restart Kiri"), "{}", pending.detail);
+
+        let active = nested_virtualization_check(&ok(json!({
+            "KiriNestedVirtualizationConfigured": true,
+            "KiriNestedVirtualizationSupported": true,
+            "KiriVmAwake": true,
+            "KiriNestedVirtualization": true,
+        })))
+        .unwrap();
+        assert_eq!(active.status, Status::Ok);
+        assert!(active.detail.contains("/dev/kvm"), "{}", active.detail);
+
+        let asleep = nested_virtualization_check(&ok(json!({
+            "KiriNestedVirtualizationConfigured": true,
+            "KiriNestedVirtualizationSupported": true,
+            "KiriVmAwake": false,
+            "KiriNestedVirtualization": false,
+        })))
+        .unwrap();
+        assert_eq!(asleep.status, Status::Ok);
+        assert!(asleep.detail.contains("next VM start"), "{}", asleep.detail);
     }
 
     #[test]

@@ -57,9 +57,11 @@ pub(super) const ICON_PNG: &[u8] = include_bytes!("../../../../brand/icon/png/ki
 /// `autostart` starts the engine as soon as the page has loaded; `view` picks
 /// the sidebar section to open on.
 pub fn run(autostart: bool, view: Option<String>) -> io::Result<()> {
+    sync_appimage_desktop_entry();
     // The desktop file's name, before GTK starts: on Wayland it's the window's
     // app id, which is how the dock finds Kiri's launcher and icon.
     glib::set_prgname(Some("kiri"));
+    glib::set_application_name(crate::flavor::APP.get());
     gtk::init().map_err(|e| io::Error::other(format!("no display to open the window on ({e})")))?;
     let (tx, rx) = mpsc::channel();
     let engine_tx = tx.clone();
@@ -70,6 +72,7 @@ pub fn run(autostart: bool, view: Option<String>) -> io::Result<()> {
     let window = gtk::Window::new(gtk::WindowType::Toplevel);
     window.set_title(crate::flavor::APP.get());
     if let Some(icon) = icon() {
+        gtk::Window::set_default_icon(&icon);
         window.set_icon(Some(&icon));
     }
     // 1280x800, never more than nine tenths of the screen, as on the Mac and Windows.
@@ -363,6 +366,26 @@ fn icon() -> Option<Pixbuf> {
     loader.write(ICON_PNG).ok()?;
     loader.close().ok()?;
     loader.pixbuf()
+}
+
+/// When running from an AppImage, installs Kiri's hicolor icons and a user
+/// `kiri.desktop` entry so Wayland docks, Alt-Tab, and app menus resolve the
+/// logo without a distro `kiri-ui` package.
+fn sync_appimage_desktop_entry() {
+    let Some(appdir) = crate::hostaccess::appdir() else { return };
+    let Some(appimage) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()).map(std::path::PathBuf::from) else {
+        return;
+    };
+    let xdg = std::env::var_os("XDG_DATA_HOME").map(std::path::PathBuf::from);
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let Some(data_dir) = super::xdg_data_dir(xdg.as_deref(), home.as_deref()) else { return };
+    let sys = [
+        std::path::Path::new("/usr/share/applications"),
+        std::path::Path::new("/usr/local/share/applications"),
+    ];
+    if let Err(e) = super::sync_appimage_desktop_at(&appdir, &appimage, &data_dir, &sys, ICON_PNG) {
+        crate::diag::warn!("appimage desktop entry sync failed", error = e.to_string());
+    }
 }
 
 /// Runs JavaScript in the page. Callable from any thread.

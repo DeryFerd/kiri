@@ -40,11 +40,16 @@ pub struct Layer {
     pub diff_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unpacked_bytes: Option<u64>,
+    /// The repository a pull took the layer from (`docker.io/library/alpine`),
+    /// kept through `docker tag`: where its blob can be fetched again once
+    /// Kiri has dropped it (#1424). None for a layer built or loaded here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 impl Layer {
     pub fn new(digest: String, size: u64, media_type: String) -> Self {
-        Self { digest, size, media_type, diff_id: None, unpacked_bytes: None }
+        Self { digest, size, media_type, diff_id: None, unpacked_bytes: None, source: None }
     }
 }
 

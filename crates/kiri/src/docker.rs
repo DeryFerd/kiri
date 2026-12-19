@@ -76,6 +76,8 @@ pub fn command(args: &[String]) -> io::Result<std::process::Command> {
         c
     };
     cmd.env("DOCKER_HOST", format!("unix://{}", socket.display())).env_remove("DOCKER_CONTEXT");
+    #[cfg(target_os = "macos")]
+    ensure_kiri_bin_on_path(&mut cmd);
     // With DOCKER_HOST and no context, buildx would pick the endpoint's own
     // docker-driver builder, which needs BuildKit inside the engine: name
     // Kiri's, if buildx knows it (the window sets it up) and the person
@@ -90,6 +92,27 @@ pub fn command(args: &[String]) -> io::Result<std::process::Command> {
         }
     }
     Ok(cmd)
+}
+
+/// Appends `~/.kiri/bin` (where `docker-credential-osxkeychain` lives) to the
+/// child `docker` process's `PATH` if not already present, without shadowing
+/// any earlier credential helper or binary on `PATH` (#1450).
+#[cfg(target_os = "macos")]
+fn ensure_kiri_bin_on_path(cmd: &mut std::process::Command) {
+    let Some(home) = std::env::var_os("HOME") else { return };
+    let bin = std::path::PathBuf::from(home).join(crate::flavor::STATE.get()).join("bin");
+    if !bin.is_dir() {
+        return;
+    }
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    let mut entries: Vec<std::path::PathBuf> = std::env::split_paths(&current).collect();
+    if entries.iter().any(|p| p == &bin) {
+        return;
+    }
+    entries.push(bin);
+    if let Ok(joined) = std::env::join_paths(entries) {
+        cmd.env("PATH", joined);
+    }
 }
 
 /// On Windows: Kiri's docker.exe, beside this kiri.exe in

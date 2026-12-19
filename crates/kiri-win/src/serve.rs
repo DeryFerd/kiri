@@ -2325,7 +2325,8 @@ fn serve_shared(hub: &Hub, pipe: Arc<Pipe>) {
     let port_op = Arc::new(AtomicBool::new(false));
     let stopped_req = Arc::new(AtomicBool::new(false));
     let stop_seq = Arc::new(AtomicU64::new(0));
-    let (p, b, w, r, po, sr, ss) = (
+    let writer_done = Arc::new(AtomicBool::new(false));
+    let (p, b, w, r, po, sr, ss, wd) = (
         pipe.clone(),
         bridge.clone(),
         window.clone(),
@@ -2333,9 +2334,16 @@ fn serve_shared(hub: &Hub, pipe: Arc<Pipe>) {
         port_op.clone(),
         stopped_req.clone(),
         stop_seq.clone(),
+        writer_done.clone(),
     );
     let Ok(writer) = crate::win::spawn_thread("kiri-pipe-tx", move || {
-        to_client(&p, &rx, &queued, &b, w.as_deref().map(|w| (id, w)), &r, &po, &sr, &ss)
+        let ok = to_client(&p, &rx, &queued, &b, w.as_deref().map(|w| (id, w)), &r, &po, &sr, &ss);
+        wd.store(true, Ordering::SeqCst);
+        if let Some(ref w) = w {
+            w.close();
+        }
+        p.cancel();
+        ok
     }) else {
         if let Some(c) = bridge.conns.lock().unwrap_or_else(PoisonError::into_inner).remove(&id) {
             c.close_window();
@@ -2350,13 +2358,17 @@ fn serve_shared(hub: &Hub, pipe: Arc<Pipe>) {
     let mut buf = vec![0u8; 64 * 1024];
     let mut first_chunk = true;
     let end = loop {
+        if writer_done.load(Ordering::SeqCst) {
+            break CLOSE;
+        }
         let from_prefetch = prefetched.take();
         let chunk: &[u8] = match from_prefetch.as_deref() {
             Some(data) => data,
-            None => match pipe.read(&mut buf) {
+            None => match pipe.read_within(&mut buf, Some(Duration::from_millis(100))) {
                 Ok(0) => break EOF,
                 Ok(n) => &buf[..n],
-                // The client closed the pipe.
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => continue,
+                // The client closed the pipe, or `writer` finished and cancelled it.
                 Err(_) => break CLOSE,
             },
         };
@@ -2600,7 +2612,12 @@ fn to_client(
                     crate::ports::after_container_op();
                 }
                 pipe.flush();
-                return !pipe.is_aborted() && pipe.write(&[]).is_ok();
+                let ok = !pipe.is_aborted() && pipe.write(&[]).is_ok();
+                if let Some((_, w)) = credit {
+                    w.close();
+                }
+                pipe.cancel();
+                return ok;
             }
             // Closed before a word: the bridge could not reach the engine
             // (and says why), the daemon closed it unanswered (no reason),
@@ -4369,5 +4386,60 @@ mod tests {
         assert!(!gate.is_stopped() && !marker.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (#1325): when the engine closes its side (`EOF`) while a
+    /// byte-mode client (such as Node.js `net.connect`) keeps its sending side
+    /// open, `serve_shared` must end the pipe so the client receives EOF instead
+    /// of hanging forever.
+    #[test]
+    fn eof_from_bridge_closes_pipe_when_client_keeps_write_open() {
+        let (output, mut out) = std::io::pipe().unwrap();
+        let (mut input, to_bridge) = std::io::pipe().unwrap();
+        let killed = Arc::new(AtomicBool::new(false));
+        let held = out.try_clone().unwrap();
+        thread::spawn(move || {
+            let mut say = |kind, id, data: &[u8]| {
+                let _ = out.write_all(&header(kind, id, data.len()));
+                let _ = out.write_all(data);
+            };
+            say(ACK, 0, &[1]);
+            while let Ok(Some((kind, id, _))) = read_frame(&mut input) {
+                if kind == DATA {
+                    say(DATA, id, b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK");
+                    say(EOF, id, &[]);
+                }
+            }
+        });
+        let b = Bridge::over(Box::new(to_bridge), output, Box::new(Stub { killed, output: Some(held) }));
+        let (hub, _) = hub(move |_| b.clone());
+        // Run 25 back-to-back fast-EOF exchanges to exercise both the normal
+        // `CancelIoEx` path and the microsecond race where `to_client` finishes
+        // before `serve_shared` re-enters `read_within`.
+        for i in 0..25u32 {
+            let name = format!(r"\\.\pipe\kiri-test-1325-eof-{}-{i}", std::process::id());
+            let server = Pipe::create(&name, true).unwrap();
+            let h = hub.clone();
+            let srv = thread::spawn(move || {
+                server.connect().unwrap();
+                super::serve(&h, server);
+            });
+            // Open in default byte mode (no PIPE_READMODE_MESSAGE) and keep the
+            // write side open, matching Node.js `net.connect` / Testcontainers.
+            let mut client = std::fs::OpenOptions::new().read(true).write(true).open(&name).unwrap();
+            client.write_all(b"GET /_ping HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n").unwrap();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            thread::spawn(move || {
+                let mut reply = Vec::new();
+                let res = client.read_to_end(&mut reply).map(|_| reply);
+                let _ = done_tx.send(res);
+            });
+            let reply = done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap_or_else(|e| panic!("iter {i}: client hung waiting for EOF after bridge sent EOF (#1325): {e}"))
+                .expect("client read failed");
+            assert_eq!(String::from_utf8_lossy(&reply), "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK");
+            srv.join().unwrap();
+        }
     }
 }

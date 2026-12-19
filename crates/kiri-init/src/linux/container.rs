@@ -141,6 +141,9 @@ pub struct Process {
     /// Its start was cancelled while it was filling a volume (see `cancel`):
     /// killed as soon as its root is in place.
     cancelled: bool,
+    /// A `Msg::Kill` arrived while it was filling a volume (see `kill_or_defer`):
+    /// delivered as soon as its root is in place, without blocking the agent loop.
+    pending_kill: Option<libc::c_int>,
     /// Write end of `Prepared::exec_ready` when started with
     /// `run_flags::HOLD_EXEC` so secondary networks can be attached before PID 1 execs.
     exec_go: Option<OwnedFd>,
@@ -249,6 +252,53 @@ impl Process {
     /// caller kills it. True once.
     pub fn take_cancel(&mut self) -> bool {
         self.entered() && std::mem::take(&mut self.cancelled)
+    }
+
+    /// Delivers `signal` immediately unless this container is currently filling
+    /// a new volume, in which case the signal is deferred until its root is in
+    /// place (`take_pending_kill`) so single-threaded `kiri-init` never blocks
+    /// on `wait_root()` while handling `Msg::Kill` (#1444).
+    pub fn kill_or_defer(&mut self, signal: libc::c_int) {
+        match self.root() {
+            Root::Ended => return,
+            Root::Ready => {
+                // SAFETY: signalling a child we started and have not reaped.
+                unsafe { libc::kill(self.pid, signal) };
+                return;
+            }
+            Root::Starting if self.container.is_some() => {
+                // SAFETY: signalling an exec child we started and have not reaped.
+                unsafe { libc::kill(self.pid, signal) };
+                return;
+            }
+            Root::Starting => {}
+        }
+        let cgroup = self.teardown.as_ref().map(|t| t.cgroup.clone());
+        let already_frozen = cgroup
+            .as_ref()
+            .is_some_and(|c| fs::read_to_string(c.join("cgroup.freeze")).ok().is_some_and(|s| s.trim() == "1"));
+        let frozen = !already_frozen && cgroup.as_ref().is_some_and(|c| super::cgroup::freeze(c, true).is_ok());
+        match self.root() {
+            Root::Ended => {}
+            Root::Starting if self.filling => {
+                // Preserve SIGKILL if already pending; otherwise keep latest signal.
+                if self.pending_kill != Some(libc::SIGKILL) {
+                    self.pending_kill = Some(signal);
+                }
+            }
+            Root::Starting | Root::Ready => {
+                // SAFETY: signalling a child we started and have not reaped.
+                unsafe { libc::kill(self.pid, signal) };
+            }
+        }
+        if frozen && let Some(c) = &cgroup {
+            let _ = fs::write(c.join("cgroup.freeze"), "0");
+        }
+    }
+
+    /// A `Msg::Kill` deferred during a volume fill that is now done.
+    pub fn take_pending_kill(&mut self) -> Option<libc::c_int> {
+        if self.entered() { self.pending_kill.take() } else { None }
     }
 
     fn settle(&mut self, wait: Option<std::time::Duration>) -> Root {
@@ -381,6 +431,7 @@ impl Process {
             refused: false,
             filling: false,
             cancelled: false,
+            pending_kill: None,
             exec_go: None,
             devsync_loop: false,
             hold: None,
@@ -1537,6 +1588,7 @@ pub fn spawn_with_rootfs(
         refused: false,
         filling: filling.get(),
         cancelled: false,
+        pending_kill: None,
         exec_go,
         devsync_loop: (spec.flags & run_flags::PRIVILEGED != 0) && host.devsync_loop,
         hold,
@@ -2063,7 +2115,7 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, cgroup:
         reap(pid);
         e
     })?;
-    if let Some(why) = status.and_then(|s| exec_refused(s.as_raw_fd(), EXEC_STATUS_WAIT)) {
+    if let Some(why) = status.and_then(|s| exec_refused(s.as_raw_fd(), EXEC_STATUS_WAIT, || super::cgroup::is_frozen(cgroup))) {
         // It said why and exited: reaped here, as it never becomes a Process.
         reap(pid);
         return Err(io::Error::other(Refused(why)));
@@ -2097,6 +2149,7 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, cgroup:
         refused: false,
         filling: false,
         cancelled: false,
+        pending_kill: None,
         exec_go: None,
         devsync_loop: false,
         hold: None,
@@ -2106,14 +2159,18 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, cgroup:
 
 /// How long an exec's start waits for its child to reach its execve (see
 /// `Prepared::exec_status`), which takes a few milliseconds. Past that
-/// (a frozen cgroup, a stalled /etc/passwd) the start goes on, and a
-/// failure after it is reported on the exec's stderr, as before.
+/// (a stalled /etc/passwd) the start goes on, and a failure after it is
+/// reported on the exec's stderr, as before. The agent serves no other
+/// container meanwhile, so a container frozen under the exec (a `docker
+/// pause` or `commit` that came at the same moment) ends the wait at once.
 const EXEC_STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How often that wait looks whether the container is frozen.
+const EXEC_FROZEN_CHECK: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// What an exec's child said on its status pipe (`fd`, the read end)
 /// before it failed: None once the pipe closed at its execve, or when it
-/// says nothing within `wait`.
-fn exec_refused(fd: RawFd, wait: std::time::Duration) -> Option<String> {
+/// says nothing within `wait`, or while the container is `frozen`.
+fn exec_refused(fd: RawFd, wait: std::time::Duration, frozen: impl Fn() -> bool) -> Option<String> {
     let deadline = std::time::Instant::now() + wait;
     let mut said = Vec::new();
     let mut buf = [0u8; 1024];
@@ -2121,8 +2178,11 @@ fn exec_refused(fd: RawFd, wait: std::time::Duration) -> Option<String> {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         // SAFETY: one valid pollfd. Rounded up: poll counts whole milliseconds.
-        let n = unsafe { libc::poll(&mut pfd, 1, left.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32) };
+        let n = unsafe { libc::poll(&mut pfd, 1, left.min(EXEC_FROZEN_CHECK).as_micros().div_ceil(1000) as i32) };
         if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if n == 0 && !left.is_zero() && !frozen() {
             continue;
         }
         if n <= 0 {
@@ -5501,7 +5561,9 @@ fn switched_to(uid: libc::uid_t, gid: libc::gid_t, groups: &[libc::gid_t]) -> io
     Ok(())
 }
 
-fn enter_cwd(cwd: &CStr) -> io::Result<()> {
+/// Enters the working directory. `create` makes a missing one first, as
+/// a run does; an exec never does (see `finish_child`).
+fn enter_cwd(cwd: &CStr, create: bool) -> io::Result<()> {
     // After pivot_root / setns(mnt), `/` is already the container's rootfs.
     // Call `chdir(2)` directly without opening directory descriptors (an
     // `inroot::open` walk would materialize its own dir fds at /proc/self/fd/3..7
@@ -5509,7 +5571,7 @@ fn enter_cwd(cwd: &CStr) -> io::Result<()> {
     // SAFETY: `cwd` is a valid NUL-terminated path.
     if unsafe { libc::chdir(cwd.as_ptr()) } != 0 {
         let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ENOENT) {
+        if create && err.raw_os_error() == Some(libc::ENOENT) {
             let path = Path::new(std::ffi::OsStr::from_bytes(cwd.to_bytes()));
             if fs::create_dir_all(path).is_ok() {
                 // SAFETY: `cwd` is a valid NUL-terminated path.
@@ -5685,7 +5747,8 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool, rlimits_applied: b
     // under SELinux enforcing.
     let apply_now = console && (p.init || p.pause);
     if let Some(profile) = &p.host.apparmor {
-        super::apparmor::apply(profile, apply_now).unwrap_or_else(|e| fail("apparmor", e));
+        let apparmor_now = apply_now || super::apparmor::apply_immediately(profile, uid);
+        super::apparmor::apply(profile, apparmor_now).unwrap_or_else(|e| fail("apparmor", e));
     }
     if let Some(label) = &p.host.selinux {
         super::selinux::apply(label, apply_now).unwrap_or_else(|e| fail("selinux", e));
@@ -5728,7 +5791,12 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool, rlimits_applied: b
     // whose WorkingDir is 0700 for another uid (e.g. distroless /home/nonroot
     // overridden with runAsUser: 1000) succeed; if root itself gets EACCES
     // (e.g. root-squashed mount), retry after switching user.
-    let cwd_res = enter_cwd(&p.cwd);
+    // Only a run creates a missing working directory. Docker's exec (runc
+    // exec) fails with ENOENT and never runs the command, so an exec here
+    // must not mkdir it, least of all as root before the switch to the
+    // exec's user (#1461). Only `exec_setup` passes `console = false`.
+    let create_cwd = console;
+    let cwd_res = enter_cwd(&p.cwd, create_cwd);
     // SAFETY: plain id-setting syscalls; `groups` outlives setgroups.
     unsafe {
         if libc::setgroups(groups.len() as _, groups.as_ptr()) != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0 {
@@ -5745,7 +5813,7 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool, rlimits_applied: b
     // fails the start, as runc 1.1.12 does.
     if let Err(e) = cwd_res {
         if e.kind() == io::ErrorKind::PermissionDenied && uid != 0 {
-            enter_cwd(&p.cwd).unwrap_or_else(|e| fail("working directory", e));
+            enter_cwd(&p.cwd, create_cwd).unwrap_or_else(|e| fail("working directory", e));
         } else {
             fail("working directory", e);
         }
@@ -7154,6 +7222,34 @@ mod tests {
         drop(w);
     }
 
+    /// Regression test for #1444: `Msg::Kill` arriving while a container fills
+    /// a new volume must not block single-threaded `kiri-init`; it defers the
+    /// signal until `Root::Ready` arrives (`take_pending_kill`).
+    #[test]
+    fn kill_or_defer_does_not_block_while_filling_and_delivers_on_ready() {
+        use super::{Process, Root};
+        use std::os::fd::AsRawFd;
+
+        let (r, w) = super::sys::pipe().unwrap();
+        let mut p = Process::starting_for_test("c-fill", i32::MAX, r, None);
+        // SAFETY: one byte to a pipe we own.
+        unsafe { libc::write(w.as_raw_fd(), [super::FILLING].as_ptr().cast(), 1) };
+        let t = std::time::Instant::now();
+        p.kill_or_defer(libc::SIGTERM);
+        assert!(t.elapsed() < std::time::Duration::from_millis(200), "kill_or_defer blocked: {:?}", t.elapsed());
+        assert_eq!(p.root(), Root::Starting);
+        assert_eq!(p.take_pending_kill(), None, "not before the fill is done");
+        // SIGKILL overrides SIGTERM, and a subsequent SIGTERM does not downgrade SIGKILL.
+        p.kill_or_defer(libc::SIGKILL);
+        p.kill_or_defer(libc::SIGTERM);
+        // SAFETY: one byte to a pipe we own.
+        unsafe { libc::write(w.as_raw_fd(), [super::READY].as_ptr().cast(), 1) };
+        assert_eq!(p.root(), Root::Ready);
+        assert_eq!(p.take_pending_kill(), Some(libc::SIGKILL));
+        assert_eq!(p.take_pending_kill(), None);
+        drop(w);
+    }
+
     #[test]
     fn a_start_waits_for_the_root_only_briefly() {
         use std::os::fd::AsRawFd;
@@ -7726,14 +7822,14 @@ mod tests {
         assert_eq!(unsafe { libc::write(w.as_raw_fd(), said.as_ptr().cast(), said.len()) }, said.len() as isize);
         drop(w);
         wait_all_writers_gone(r.as_raw_fd());
-        assert_eq!(super::exec_refused(r.as_raw_fd(), wait).as_deref(), Some("unable to find user nosuchuser: no matching entries in passwd file"));
+        assert_eq!(super::exec_refused(r.as_raw_fd(), wait, || false).as_deref(), Some("unable to find user nosuchuser: no matching entries in passwd file"));
         let (r, w) = super::sys::pipe().unwrap();
         drop(w);
         wait_all_writers_gone(r.as_raw_fd());
-        assert_eq!(super::exec_refused(r.as_raw_fd(), wait), None, "closed at its execve");
+        assert_eq!(super::exec_refused(r.as_raw_fd(), wait, || false), None, "closed at its execve");
         let (r, _w) = super::sys::pipe().unwrap();
         let begun = std::time::Instant::now();
-        assert_eq!(super::exec_refused(r.as_raw_fd(), wait), None, "still on its way");
+        assert_eq!(super::exec_refused(r.as_raw_fd(), wait, || false), None, "still on its way");
         assert!(begun.elapsed() >= wait);
         // Only a refusal counts: anything else is the program's to report.
         let (r, w) = super::sys::pipe().unwrap();
@@ -7742,7 +7838,28 @@ mod tests {
         unsafe { libc::write(w.as_raw_fd(), said.as_ptr().cast(), said.len()) };
         drop(w);
         wait_all_writers_gone(r.as_raw_fd());
-        assert_eq!(super::exec_refused(r.as_raw_fd(), wait), None);
+        assert_eq!(super::exec_refused(r.as_raw_fd(), wait, || false), None);
+    }
+
+    /// An exec whose container is frozen under it cannot reach its execve:
+    /// the agent stops waiting for it rather than keep every other container
+    /// waiting too. What the child said before that still counts.
+    #[test]
+    fn an_exec_into_a_frozen_container_is_not_waited_for() {
+        use std::os::fd::AsRawFd;
+        let wait = std::time::Duration::from_secs(30);
+        let (r, w) = super::sys::pipe().unwrap();
+        let begun = std::time::Instant::now();
+        assert_eq!(super::exec_refused(r.as_raw_fd(), wait, || true), None);
+        // Frozen only after the wait began.
+        assert_eq!(super::exec_refused(r.as_raw_fd(), wait, || begun.elapsed() > std::time::Duration::from_millis(100)), None);
+        assert!(begun.elapsed() < std::time::Duration::from_secs(10), "waited {:?}", begun.elapsed());
+        let said = format!("{}no such user\n", super::sys::START_REFUSED);
+        // SAFETY: writing a valid buffer to a pipe we own.
+        assert_eq!(unsafe { libc::write(w.as_raw_fd(), said.as_ptr().cast(), said.len()) }, said.len() as isize);
+        drop(w);
+        wait_all_writers_gone(r.as_raw_fd());
+        assert_eq!(super::exec_refused(r.as_raw_fd(), wait, || true).as_deref(), Some("no such user"));
     }
 
     /// A container whose command is on no `$PATH` directory fails its start
@@ -7947,7 +8064,7 @@ mod tests {
             assert_eq!(unsafe { libc::waitpid(pid, &mut st, 0) }, pid);
             assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == want_code, "status={st:#x}");
             assert_eq!(
-                super::exec_refused(status_r.as_raw_fd(), std::time::Duration::from_millis(200)).as_deref(),
+                super::exec_refused(status_r.as_raw_fd(), std::time::Duration::from_millis(200), || false).as_deref(),
                 Some("exec: \"/x\": refused")
             );
         }
