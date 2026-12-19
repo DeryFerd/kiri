@@ -6040,7 +6040,19 @@ fn logs(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
     http::chunk(w, &out)?;
     out.clear();
     if let (Some(rx), false) = (logs.live, ended) {
-        'live: while let Ok(r) = rx.recv() {
+        let mut client_gone = false;
+        'live: loop {
+            let r = match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(r) => r,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if peer_disconnected(w) {
+                        client_gone = true;
+                        break 'live;
+                    }
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break 'live,
+            };
             let mut next = Some(r);
             // Whatever else is already waiting goes in the same chunk.
             while let Some(r) = next {
@@ -6054,9 +6066,36 @@ fn logs(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
             http::chunk(w, &out)?;
             out.clear();
         }
+        if client_gone {
+            return Ok(Next::Close);
+        }
     }
     http::end(w)?;
     Ok(Next::KeepAlive)
+}
+
+/// Returns whether the peer end of `stream` has closed without consuming any
+/// unread bytes on the socket.
+fn peer_disconnected(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut pfd = libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: `pfd` is a valid single-element pollfd for a live socket descriptor.
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    if rc <= 0 {
+        return false;
+    }
+    if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        return true;
+    }
+    if pfd.revents & libc::POLLIN != 0 {
+        let mut b = [0u8; 1];
+        // SAFETY: `b` is a valid 1-byte buffer; MSG_PEEK | MSG_DONTWAIT neither consumes data nor blocks.
+        let n = unsafe { libc::recv(stream.as_raw_fd(), b.as_mut_ptr().cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+        if n == 0 {
+            return true;
+        }
+    }
+    false
 }
 
 /// `KILL`, `SIGTERM`, `9` … as a Linux signal number: it is delivered in
@@ -13108,6 +13147,93 @@ mod ps_port_filter_tests {
         assert!(kiri_image::Platform::matches_spec("linux/arm/v7", &kiri_image::Platform::parse_with_variant("linux/arm").unwrap()));
         assert!(!kiri_image::Platform::matches_spec("linux/arm/v7", &kiri_image::Platform::parse_with_variant("linux/arm/v6").unwrap()));
 
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn logs_follow_over_cap_returns_409_conflict() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use super::super::engine::{Spec, boot_without_vm};
+        use super::super::logfile::MAX_FOLLOWERS;
+
+        let dir = std::env::temp_dir().join(format!("kiri-logs-cap-api-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = boot_without_vm(&dir);
+        let image = kiri_image::Image {
+            mirror: None,
+            name: "test:local".into(),
+            digest: "sha256:test".into(),
+            index_digest: None,
+            config_digest: "sha256:test".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+        };
+        let spec: Spec = serde_json::from_value(json!({
+            "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        }))
+        .unwrap();
+        let id = engine.create(Some("logs-cap".into()), spec, &image).unwrap();
+
+        let mut held = Vec::with_capacity(MAX_FOLLOWERS);
+        for _ in 0..MAX_FOLLOWERS {
+            let l = engine.logs(&id, true).expect("under cap").expect("readable");
+            assert!(l.live.is_some());
+            held.push(l);
+        }
+
+        // The (MAX_FOLLOWERS + 1)-th follow request gets HTTP 409 Conflict.
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let served = std::thread::spawn({
+            let engine = engine.clone();
+            move || serve(server, engine, Caller::Host)
+        });
+        client
+            .write_all(
+                format!("GET /v1.47/containers/{id}/logs?stdout=1&follow=1 HTTP/1.1\r\nHost: d\r\nConnection: close\r\n\r\n").as_bytes(),
+            )
+            .unwrap();
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).unwrap();
+        served.join().unwrap().unwrap();
+        let status_line = raw.lines().next().unwrap();
+        assert!(status_line.starts_with("HTTP/1.1 409 "), "expected 409 Conflict, got {status_line:?}");
+        assert!(raw.contains("too many concurrent log followers"), "unexpected body: {raw:?}");
+
+        // Dropping a follower frees a slot even with no log lines written.
+        held.pop();
+
+        // A live HTTP follow client that hangs up on a silent container must
+        // exit its follow loop promptly and release its follower slot.
+        let (mut live_client, live_server) = UnixStream::pair().unwrap();
+        let live_served = std::thread::spawn({
+            let engine = engine.clone();
+            move || serve(live_server, engine, Caller::Host)
+        });
+        live_client
+            .write_all(format!("GET /v1.47/containers/{id}/logs?stdout=1&follow=1 HTTP/1.1\r\nHost: d\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut hdr = [0u8; 64];
+        let n = live_client.read(&mut hdr).unwrap();
+        assert!(std::str::from_utf8(&hdr[..n]).unwrap_or("").starts_with("HTTP/1.1 200 "));
+        // All MAX_FOLLOWERS slots are occupied again while live_client is connected.
+        assert!(engine.logs(&id, true).is_err(), "cap must be full while HTTP follower is connected");
+        // Hang up the client socket without writing any container log lines.
+        drop(live_client);
+        live_served.join().unwrap().unwrap();
+        // Now the slot must be free immediately.
+        let replacement = engine.logs(&id, true).expect("slot freed after client hang-up").expect("readable");
+        assert!(replacement.live.is_some());
+
+        drop(replacement);
+        drop(held);
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }

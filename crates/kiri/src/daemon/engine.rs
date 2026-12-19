@@ -1699,7 +1699,7 @@ fn drop_unstarted_execs(execs: &mut HashMap<String, Exec>, container_id: &str) {
 pub struct Logs {
     pub tty: bool,
     pub past: super::logfile::Snapshot,
-    pub live: Option<Receiver<super::logfile::Record>>,
+    pub live: Option<super::logfile::LogReceiver>,
 }
 
 fn lock_log(l: &Mutex<super::logfile::Log>) -> MutexGuard<'_, super::logfile::Log> {
@@ -8860,13 +8860,9 @@ impl Engine {
         let log = c.log.clone();
         let mut log = lock_log(&log);
         drop(st);
-        let (tx, live) = if follow && running {
-            let (tx, rx) = mpsc::channel();
-            (Some(tx), Some(rx))
-        } else {
-            (None, None)
-        };
-        let past = log.snapshot(tx);
+        let (past, live) = log.snapshot(follow && running).map_err(|_| {
+            Error::Conflict(format!("too many concurrent log followers for container {id} (limit {})", super::logfile::MAX_FOLLOWERS))
+        })?;
         Ok(Some(Logs { tty, past, live }))
     }
 

@@ -255,6 +255,8 @@ layers-125-lifecycle	#253	a container of 125 layers must take exec, restart, sto
 layer-hardlink-symlinks	#409	a hard link to a symlink failed to unpack (Nix images such as supabase/postgres); dangling, relative, chained and cross-directory ones too
 layer-special-files	#679	device nodes and fifos in a layer were not unpacked as such; a time of 0 became 1 (#684)
 load-no-layers-run	#685	an image with no layers did not start
+crates/kiri/src/daemon/logfile.rs::follower_cap_rejects_excess_and_prunes_quiet_disconnects	#1395	docker logs -f allowed unbounded concurrent log followers per container and left disconnected followers in the list on quiet containers
+crates/kiri/src/daemon/api.rs::logs_follow_over_cap_returns_409_conflict	#1395	GET /containers/{id}/logs?follow=1 did not return HTTP 409 Conflict when a container reached MAX_FOLLOWERS live followers
 rmi-during-save	#661	a docker rmi during a docker save deleted a layer the save was still sending
 frame-limit-request-alone	#658	a request over the agent's frame limit ended the agent and every container with it
 user-boundaries	#664	a numeric user not in /etc/passwd did not get group 0
