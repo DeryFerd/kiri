@@ -918,3 +918,9 @@ crates/kiri-init/src/linux/icmp_relay.rs::parses_ipv4_icmp_echo_and_rejects_non_
 crates/kiri-init/src/linux/icmp_relay.rs::encodes_and_decodes_icmp_relay_frame_and_nfq_messages	#1413	Guest ICMP egress NFQUEUE packet/verdict encoding and vsock framing round-trip
 crates/kiri-init/src/linux/icmp_relay.rs::icmp_egress_dst_policy_blocks_local_and_host_addr	#1413	Guest ICMP egress must refuse loopback, link-local, multicast, unspecified, and host.docker.internal targets
 crates/kiri-init/src/linux/icmp_relay.rs::bridge_source_validation_rejects_spoofed_ips_and_mismatched_macs	#1413	Guest ICMP egress must validate container source IP against ingress bridge subnet and ARP MAC before relaying
+host-internal-udp	#1328	A container's UDP datagram to host.docker.internal was dropped: only TCP was relayed to the Mac's loopback
+host-internal-udp-hostnet	#1328	A --network host container's UDP datagram to host.docker.internal was dropped: the output chain took TCP only
+host-loopback-off-udp	#1328	A UDP session to the host skipped the checks a TCP one goes through: with KIRI_HOST_LOOPBACK=off the loopback would still be reached
+crates/kiri-init/src/linux/relay.rs::host_udp_sessions_relay_datagrams_from_bridges_and_the_vm_itself	#1328	The guest's UDP relay: a bridged datagram lost its tproxy socket on the way through the bridge hooks, and a redirected one read another client's port from conntrack
+crates/kiri/src/daemon/ports.rs::host_udp_refuses_what_host_bound_refuses	#1328	The host's UDP relay dialed the loopback for what the TCP one refuses
+crates/kiri-init/src/linux/relay.rs::stalled_half_closed_relay_is_retired_and_frees_its_descriptors	#1329	The guest relay worker retired a half-closed session only when its peer sent FIN, so a FIN_WAIT2 peer held two descriptors forever until RLIMIT_NOFILE was spent and every outbound TCP connection in the VM was reset
