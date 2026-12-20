@@ -3727,8 +3727,11 @@ impl Engine {
         if !super::ports::host_loopback() {
             crate::diag::info!("containers don't reach this Mac's loopback through host.docker.internal (KIRI_HOST_LOOPBACK=off)");
         }
-        // Outbound container TCP to VPN tunnel routes or under host egress.
+        // Outbound container TCP and ICMP echo to VPN tunnel routes or under host egress.
         vm.listen(kiri_proto::EGRESS_TCP_PORT, Box::new(super::ports::serve_egress))?;
+        if cfg!(target_os = "macos") {
+            vm.listen(kiri_proto::EGRESS_ICMP_PORT, Box::new(super::ports::serve_egress_icmp))?;
+        }
         // SSH agent forwarding, for containers that mount /run/host-services/ssh-auth.sock.
         vm.listen(super::ports::SSH_AGENT_PORT, Box::new(super::ports::serve_ssh_agent))?;
         // A build step's `RUN --mount=type=ssh`: relayed to the agent the
