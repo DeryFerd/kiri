@@ -582,6 +582,11 @@ image-load-diffid-mismatch-refused	#1013	docker load accepted archives whose unc
 crates/kiri/src/daemon/api.rs::save_filters_by_platform_and_reports_api_1_48	#1322	daemon advertised API 1.47 and GET /images/get ignored platform, rejecting docker save --platform
 save-platform	#1322	docker save --platform failed against Kiri because API_VERSION was 1.47 and /images/get did not filter by platform
 save-platform-mismatch	#1322	docker save --platform for a non-matching platform must fail instead of returning another platform's image
+crates/kiri/src/daemon/ops.rs::history_honours_platform_query	#1337	GET /images/{name}/history ignored the platform query after API 1.48 was advertised, returning another platform's history
+history-platform	#1337	docker history --platform must succeed for the stored platform after API 1.48 was advertised
+history-platform-mismatch	#1337	docker history --platform for a non-matching platform must fail instead of returning another platform's history
+history-platform-http-mismatch	#1337	history must return HTTP 404 for an unavailable platform
+history-platform-http-invalid	#1337	history must return HTTP 400 for malformed platform JSON
 crates/kiri-image/src/diffid.rs::bounded_parallelism_and_per_layer_and_per_image_zip_bomb_caps	#1013	image pull and load did not verify uncompressed layer SHA-256 digests against rootfs.diff_ids or bound multi-layer decompression
 crates/kiri-zstd/src/lib.rs::checked_gzip_multi_member_and_trailing_byte_rejection	#1013	zstd and gzip layer decompression lacked multi-frame zstd block/checksum verification and trailing-byte gzip rejection
 crates/kiri/src/daemon/builder.rs::builder_image_pin_rejects_spoofed_and_accepts_retagged_genuine	#1013	managed privileged BuildKit container trusted mutable local moby/buildkit:buildx-stable-1 tags without verifying pinned config digest and layer diff_ids

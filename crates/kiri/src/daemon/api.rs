@@ -1459,20 +1459,23 @@ fn platform_spec_value(v: &Value) -> Option<(String, String, Option<String>)> {
     Some(kiri_image::registry::normalize_platform_spec(os, arch, variant))
 }
 
-/// Platform asked for by `GET /images/get?platform=...` (`docker save --platform`).
-/// Docker API v1.48 accepts at most a single platform (JSON `ocispec.Platform`
-/// object or `os/arch[/variant]` string) and rejects repeated `platform` query
+/// Platform asked for by a `platform` query parameter (`docker save
+/// --platform`, `docker history --platform`). Docker API v1.48 accepts at
+/// most a single platform (JSON `ocispec.Platform` object or
+/// `os/arch[/variant]` string) and rejects repeated `platform` query
 /// parameters or multi-platform arrays.
-fn parse_save_platform(req: &Request) -> Result<Option<(String, String, Option<String>)>, Error> {
-    let raw_params: Vec<&str> = req.queries("platform").filter(|p| !p.trim().is_empty()).collect();
-    if raw_params.is_empty() {
-        return Ok(None);
-    }
+pub(super) fn parse_platform_query(req: &Request) -> Result<Option<(String, String, Option<String>)>, Error> {
+    let raw_params: Vec<&str> = req.queries("platform").collect();
     if raw_params.len() > 1 {
         return Err(Error::BadRequest("invalid platform: multiple platform parameters are not supported".into()));
     }
-    let raw = raw_params[0];
+    let Some(raw) = raw_params.first().copied() else {
+        return Ok(None);
+    };
     let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
     if trimmed.starts_with('[') {
         let list: Vec<Value> = serde_json::from_str(trimmed).map_err(|_| Error::BadRequest(format!("invalid platform: {raw}")))?;
         if list.len() != 1 {
@@ -1489,7 +1492,7 @@ fn parse_save_platform(req: &Request) -> Result<Option<(String, String, Option<S
 
 /// `docker save`: the named images as one archive.
 fn image_save(req: &Request, engine: &Engine, names: &[String], w: &mut UnixStream) -> io::Result<Next> {
-    let platform = match parse_save_platform(req) {
+    let platform = match parse_platform_query(req) {
         Ok(p) => p,
         Err(e) => return reply(w, Err(e), 200),
     };

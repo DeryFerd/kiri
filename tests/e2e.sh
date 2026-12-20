@@ -2253,6 +2253,11 @@ t load-oci-platform-json "linux/arm64" bash -c "curl -s -X POST --unix-socket '$
 t load-oci-no-platform "not found" curl -s -X POST --unix-socket "$SOCK" 'http://localhost/v1.47/images/load?platform=linux%2Fs390x' --data-binary @"$IMD/oci-multi.tar"
 t save-platform "ok" bash -c "curl -sf -X POST --unix-socket '$SOCK' 'http://localhost/v1.48/images/load?platform=linux%2Famd64' --data-binary @'$IMD/oci-multi.tar' >/dev/null && $D save --platform linux/amd64 kiri-test/oci-multi:1 | tar -t >/dev/null && echo ok"
 code save-platform-mismatch 1 $D save --platform linux/s390x -o /dev/null kiri-test/oci-multi:1
+t history-platform "ok" bash -c "$D history --platform linux/amd64 kiri-test/oci-multi:1 >/dev/null && echo ok"
+code history-platform-mismatch 1 $D history --platform linux/arm64 kiri-test/oci-multi:1
+history_url=http://localhost/v1.48/images/kiri-test/oci-multi:1/history
+t history-platform-http-mismatch "404" curl -sS --unix-socket "$SOCK" -o /dev/null -w '%{http_code}' "$history_url?platform=linux%2Farm64"
+t history-platform-http-invalid "400" curl -sS --unix-socket "$SOCK" -o /dev/null -w '%{http_code}' "$history_url?platform=%7B"
 printf 'FROM %s/alpine:latest\nRUN echo oci-works > /msg\nCMD ["cat","/msg"]\n' "$KIRI_REG" > "$IMD/Dockerfile"
 needs buildx t load-oci-buildx "Loaded image: kiri-test/oci-bx:1" bash -c "cd '$IMD' && BUILDX_BUILDER='$BX' perl -e 'alarm 300; exec @ARGV' docker buildx build --output type=oci,dest='$IMD/bx.tar' -t kiri-test/oci-bx:1 . >/dev/null 2>&1 && $D load -i '$IMD/bx.tar'"
 needs buildx t load-oci-buildx-runs "oci-works" $D run --rm kiri-test/oci-bx:1

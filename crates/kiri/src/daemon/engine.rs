@@ -6138,23 +6138,21 @@ impl Engine {
         self.image_pinned_with_layers_for_platform(name, None)
     }
 
+    pub(super) fn image_pinned_for_platform(
+        &self,
+        name: &str,
+        platform: Option<&(String, String, Option<String>)>,
+    ) -> io::Result<Option<(Image, Vec<kiri_image::store::Pin>)>> {
+        self.pinned(|images| image_named_for_platform(images, name, platform))
+    }
+
     pub(super) fn image_pinned_with_layers_for_platform(
         &self,
         name: &str,
         platform: Option<&(String, String, Option<String>)>,
     ) -> io::Result<Option<(Image, Vec<kiri_image::store::Pin>, LayerPin<'_>)>> {
         self.store.with_images(|images| {
-            let image = match platform {
-                None => image_named(images.to_vec(), name)?,
-                Some(wanted) => {
-                    let matching: Vec<Image> = images
-                        .iter()
-                        .filter(|i| kiri_image::Platform::matches_spec(&i.platform, wanted))
-                        .cloned()
-                        .collect();
-                    image_named(matching, name)?
-                }
-            };
+            let image = image_named_for_platform(images, name, platform)?;
             let pins = self.store.hold_image(&image);
             let layer_pin = self.pin_layers(image.layers.iter().map(|l| l.digest.as_str()));
             Some((image, pins, layer_pin))
@@ -10926,6 +10924,24 @@ fn image_is(i: &Image, name: &str, short: &str, reference: Option<&kiri_image::R
 /// The image `name` means: an exact name, reference or ID, or an ID prefix
 /// of 12 or more hex digits, whichever image comes first. Push, removal,
 /// tag, save and create resolve through this.
+fn image_named_for_platform(
+    images: &[Image],
+    name: &str,
+    platform: Option<&(String, String, Option<String>)>,
+) -> Option<Image> {
+    match platform {
+        None => image_named(images.to_vec(), name),
+        Some(wanted) => {
+            let matching: Vec<Image> = images
+                .iter()
+                .filter(|i| kiri_image::Platform::matches_spec(&i.platform, wanted))
+                .cloned()
+                .collect();
+            image_named(matching, name)
+        }
+    }
+}
+
 fn image_named(images: Vec<Image>, name: &str) -> Option<Image> {
     // Digest-addressed lookups must never match a spoofed `i.name` tag:
     // - `sha256:<hex>` resolves strictly by image config/manifest/index digest.
