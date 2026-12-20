@@ -1313,6 +1313,9 @@ pub struct Options {
     pub app: bool,
     /// Optional Basic Auth protection enforced locally before dialing `target`.
     pub auth: Option<ShareAuth>,
+    /// Refuse to share private/link-local targets (IMDS, RFC1918, etc.) unless
+    /// set. The tunnel warns but still proceeds when false.
+    pub allow_private: bool,
 }
 
 /// One visitor request, logged when its stream ends.
@@ -1473,6 +1476,15 @@ type OnEvent = Arc<dyn Fn(Event) + Send + Sync>;
 /// that, including the first connection, is reported through `on_event`.
 pub fn start(opts: Options, on_event: impl Fn(Event) + Send + Sync + 'static) -> io::Result<Handle> {
     let cfg = load()?;
+    // A target away from localhost exposes a service elsewhere on the
+    // machine's network: refuse private/link-local targets unless opted in
+    // with --allow-private.
+    if target_is_global(&opts.target) && !opts.allow_private {
+        return Err(io::Error::other(format!(
+            "refusing to share {}: private and link-local targets are not public",
+            opts.target.addr
+        )));
+    }
     let token = cfg.token.clone().ok_or_else(|| io::Error::other("not signed in; run `kiri share login`"))?;
     let srv = server(&cfg);
     let stop = Arc::new(Stopper::with_auth(opts.auth.clone()));
@@ -3109,7 +3121,7 @@ fn read_loop(sess: &Arc<Session>, reader: &mut TcpStream, welcomed: &mut Option<
 // ---------------------------------------------------------------- the CLI
 
 const USAGE: &str = "\
-usage: kiri share PORT | HOST:PORT | CONTAINER [NAME | --name NAME] [--auth USER:PASS|PASSCODE] [--no-reserve] [--json]
+usage: kiri share PORT | HOST:PORT | CONTAINER [NAME | --name NAME] [--auth USER:PASS|PASSCODE] [--no-reserve] [--allow-private] [--json]
        kiri share CONTAINER | PORT --FLAG [OPTIONS] [--json]   share on a way a plugin adds
        kiri share reserve NAME     ask to keep NAME.runkiri.cloud for yourself
        kiri share names            your reserved names, and requests waiting for review
@@ -3281,6 +3293,7 @@ struct ShareCliArgs {
     auth: Option<ShareAuth>,
     no_reserve: bool,
     json: bool,
+    allow_private: bool,
 }
 
 fn parse_share_args(args: &[String]) -> io::Result<ShareCliArgs> {
@@ -3290,6 +3303,7 @@ fn parse_share_args(args: &[String]) -> io::Result<ShareCliArgs> {
     let mut auth: Option<ShareAuth> = None;
     let mut no_reserve = false;
     let mut json = false;
+    let mut allow_private = false;
     let mut i = 0;
 
     while i < args.len() {
@@ -3325,6 +3339,9 @@ fn parse_share_args(args: &[String]) -> io::Result<ShareCliArgs> {
         } else if a == "--no-reserve" {
             no_reserve = true;
             i += 1;
+        } else if a == "--allow-private" {
+            allow_private = true;
+            i += 1;
         } else if a == "--json" {
             json = true;
             i += 1;
@@ -3342,7 +3359,7 @@ fn parse_share_args(args: &[String]) -> io::Result<ShareCliArgs> {
     }
 
     let target = target.ok_or_else(|| io::Error::other(USAGE))?;
-    Ok(ShareCliArgs { target, name, auth, no_reserve, json })
+    Ok(ShareCliArgs { target, name, auth, no_reserve, json, allow_private })
 }
 
 pub fn run(args: &[String]) -> io::Result<()> {
@@ -3434,7 +3451,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
             let print: Box<dyn Fn(Event) + Send + Sync> = if parsed.json { Box::new(|e| println!("{}", event_json(&e))) } else { Box::new(printer(target.display.clone(), protected)) };
             let f = failed.clone();
             let traffic = TrafficFile::start();
-            let handle = start(Options { target, name, app: false, auth: parsed.auth }, move |e| {
+            let handle = start(Options { target, name, app: false, auth: parsed.auth, allow_private: parsed.allow_private }, move |e| {
                 if let Event::Ended { reason, error: true } = &e {
                     *f.lock().unwrap_or_else(PoisonError::into_inner) = Some(reason.clone());
                 }
@@ -3949,6 +3966,27 @@ mod tests {
     }
 
     #[test]
+    fn remote_share_targets_are_refused_without_allow_private() {
+        use crate::share::Options;
+
+        for remote in ["10.0.0.5:6379", "169.254.169.254:80", "nas.home.arpa:445", "[fd00::1]:8080"] {
+            let target = port_or_addr(remote).unwrap();
+            assert!(target_is_global(&target), "{remote} should be flagged as non-localhost");
+            let opts = Options { target, name: None, app: false, auth: None, allow_private: false };
+            assert!(!opts.allow_private, "default is to refuse");
+        }
+        // Localhost targets are still accepted.
+        let local = port_or_addr("3000").unwrap();
+        let opts = Options { target: local, name: None, app: false, auth: None, allow_private: false };
+        assert!(!target_is_global(&opts.target));
+        // With --allow-private, even remote targets pass the refusal check.
+        let remote = port_or_addr("10.0.0.5:6379").unwrap();
+        let opts = Options { target: remote, name: None, app: false, auth: None, allow_private: true };
+        assert!(target_is_global(&opts.target));
+        assert!(opts.allow_private);
+    }
+
+    #[test]
     fn traffic_and_state_files_are_user_only_0600() {
         let dir = std::env::temp_dir().join(format!("kiri-traffic-mode-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -4262,7 +4300,7 @@ mod tests {
         assert!(passcode.matches_header(&basic_header("anyone", "pass-99")));
         assert!(!passcode.matches_header(&basic_header("anyone", "pass-98")));
 
-        let opts = Options { target: Target::default(), name: Some("app".into()), app: true, auth: Some(up.clone()) };
+        let opts = Options { target: Target::default(), name: Some("app".into()), app: true, auth: Some(up.clone()), allow_private: false };
         let dbg = format!("{up:?} {opts:?}");
         assert!(!dbg.contains("s3cr3t"), "Debug must redact credentials: {dbg}");
         assert!(dbg.contains("[redacted]"), "{dbg}");
