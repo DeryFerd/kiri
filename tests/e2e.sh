@@ -345,6 +345,48 @@ t image-inspect-rootfs-diffid "same" bash -c "cfg=blobs/sha256/\$($D image inspe
 # A pulled layer Kiri dropped once unpacked comes back from its registry for
 # a save: rebuilt from the guest, the saved config and image ID changed (#1424).
 t save-keeps-pulled-config "same" bash -c "f=\$(mktemp); $D save alpine > \$f; cfg=\$(tar -xOf \$f manifest.json | sed -n 's/.*\"Config\":\"blobs\/sha256\/\([0-9a-f]*\)\".*/\1/p'); [ \"sha256:\$cfg\" = \"\$($D image inspect -f '{{.Id}}' alpine)\" ] && tar -tf \$f | grep -qx index.json && tar -tf \$f | grep -qx oci-layout && echo same; rm -f \$f"
+# Locally loaded/built layers have no registry source to re-fetch from: keep
+# their compressed blobs after container create so docker save preserves exact
+# rootfs.diff_ids and config digest (Paketo Buildpacks / Spring Boot, #1478).
+t save-loaded-keeps-diffid "same" bash -c "
+  set -e
+  td=\$(mktemp -d)
+  trap 'rm -rf \"\$td\"; $D rm -f kiri-1478-c >/dev/null 2>&1 || true; $D rmi -f kiri-test/nc-1478:1 >/dev/null 2>&1 || true' EXIT
+  python3 - \"\$td/img.tar\" <<'PY'
+import gzip, hashlib, io, json, sys, tarfile
+lb = io.BytesIO()
+with tarfile.open(fileobj=lb, mode='w', format=tarfile.USTAR_FORMAT) as tf:
+    for name, body in [('b.txt', b'two\n'), ('a.txt', b'one\n')]:
+        ti = tarfile.TarInfo(name)
+        ti.size = len(body); ti.mode = 0o644; ti.mtime = 315532800; ti.uname = 'root'; ti.gname = 'root'
+        tf.addfile(ti, io.BytesIO(body))
+raw = lb.getvalue()
+diff_id = 'sha256:' + hashlib.sha256(raw).hexdigest()
+gz = gzip.compress(raw, mtime=0)
+cfg = json.dumps({'os': 'linux', 'architecture': 'amd64', 'config': {}, 'rootfs': {'type': 'layers', 'diff_ids': [diff_id]}}).encode()
+cfg_h = hashlib.sha256(cfg).hexdigest()
+man = json.dumps([{'Config': f'{cfg_h}.json', 'RepoTags': ['kiri-test/nc-1478:1'], 'Layers': ['layer.tar.gz']}]).encode()
+with tarfile.open(sys.argv[1], 'w') as out:
+    for n, b in [(f'{cfg_h}.json', cfg), ('layer.tar.gz', gz), ('manifest.json', man)]:
+        ti = tarfile.TarInfo(n); ti.size = len(b); ti.mode = 0o644; out.addfile(ti, io.BytesIO(b))
+PY
+  $D load -i \"\$td/img.tar\" >/dev/null
+  want_id=\$($D image inspect -f '{{.Id}}' kiri-test/nc-1478:1)
+  want_diff=\$($D image inspect -f '{{index .RootFS.Layers 0}}' kiri-test/nc-1478:1)
+  $D create --name kiri-1478-c kiri-test/nc-1478:1 /bin/true >/dev/null
+  $D save kiri-test/nc-1478:1 -o \"\$td/saved.tar\"
+  python3 - \"\$td/saved.tar\" \"\$want_id\" \"\$want_diff\" <<'PY'
+import hashlib, json, sys, tarfile
+with tarfile.open(sys.argv[1], 'r') as tf:
+    man = json.loads(tf.extractfile('manifest.json').read())
+    cfg_bytes = tf.extractfile(man[0]['Config']).read()
+cfg_id = 'sha256:' + hashlib.sha256(cfg_bytes).hexdigest()
+diff = json.loads(cfg_bytes)['rootfs']['diff_ids'][0]
+assert cfg_id == sys.argv[2], f'id {cfg_id} != {sys.argv[2]}'
+assert diff == sys.argv[3], f'diff {diff} != {sys.argv[3]}'
+print('same')
+PY
+"
 code pull-missing 1 $D pull "$KIRI_REG/kiri-does-not-exist/nope:none"
 t rmi "Untagged" $D rmi "$KIRI_REG/alpine:3.21"
 code rmi-missing 1 $D rmi "$KIRI_REG/alpine:3.21"
@@ -687,11 +729,9 @@ t on-failure "2" bash -c "$D run -d --name flaky --restart on-failure:2 alpine s
 t always "true" bash -c "$D run -d --name alw --restart always alpine sh -c 'sleep 0.2' >/dev/null; sleep 1.5; $D inspect -f '{{gt .RestartCount 0}}' alw"
 t stop-ends-always "Exited" bash -c "$D stop alw >/dev/null; sleep 1; $D ps -a --filter name=alw --format '{{.Status}}'"
 code rm-with-restart-refused 125 $D run --rm --restart always alpine true
-# Single-copy layer loss recovery contract: when a host layer blob was already
-# evicted after durable guest unpack, deleting the single unpacked copy from
-# the guest disk makes `docker start` refuse with `Conflict` (`is gone from
-# the engine`) rather than silently reading a vanished host blob, without
-# affecting shared base layers.
+# Locally loaded layers keep their host blobs (#1478), so deleting the unpacked
+# copy from the guest disk lets `docker start` restore the layer from the host
+# blob and succeed without affecting shared base layers.
 RELAYER_PY='import hashlib, io, json, sys, tarfile
 tag, arch, base_diff = sys.argv[1:4]
 def add(tf, name, data):
@@ -710,9 +750,9 @@ with tarfile.open(fileobj=out, mode="w") as tf:
     add(tf, "manifest.json", json.dumps([{"Config": "config.json", "RepoTags": [tag], "Layers": ["base.tar", "top.tar"]}]).encode())
 sys.stdout.buffer.write(out.getvalue())'
 if [ "$SYS" = mac ]; then
-  t start-restores-layer "conflict-ok: " bash -c "set -o pipefail; $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; arch=\$($D version --format '{{.Server.Arch}}'); bdiff=\$($D image inspect -f '{{index .RootFS.Layers 0}}' busybox:1.36); if python3 -c \"\$1\" e2e-relayer-img:1 \"\$arch\" \"\$bdiff\" | $D load -q >/dev/null && $D run --name relayer e2e-relayer-img:1 sh -c 'cat /relayer-marker >/dev/null' && $D run --rm --privileged alpine sh -c 'mkdir -p /m && mount -t ext4 /dev/vda /m && for d in /m/layers/*/; do [ -e \$d/relayer-marker ] && rm -rf \$d \${d%/}.done; done; umount /m'; then out=\$($D start -a relayer 2>&1); rc=\$?; $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; [ \"\$rc\" -ne 0 ] && [[ \"\$out\" == *\"is gone from the engine\"* ]] && echo \"conflict-ok: \$out\" || echo \"unexpected(rc=\$rc): \$out\"; else $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; echo setup-failed; fi" _ "$RELAYER_PY"
+  t start-restores-layer "restored-ok: marker" bash -c "set -o pipefail; $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; arch=\$($D version --format '{{.Server.Arch}}'); bdiff=\$($D image inspect -f '{{index .RootFS.Layers 0}}' busybox:1.36); if python3 -c \"\$1\" e2e-relayer-img:1 \"\$arch\" \"\$bdiff\" | $D load -q >/dev/null && $D run --name relayer e2e-relayer-img:1 sh -c 'cat /relayer-marker' >/dev/null && $D run --rm --privileged alpine sh -c 'mkdir -p /m && mount -t ext4 /dev/vda /m && for d in /m/layers/*/; do [ -e \$d/relayer-marker ] && rm -rf \$d \${d%/}.done; done; umount /m'; then out=\$($D start -a relayer 2>&1); rc=\$?; $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; [ \"\$rc\" -eq 0 ] && echo \"restored-ok: \$out\" || echo \"unexpected(rc=\$rc): \$out\"; else $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; echo setup-failed; fi" _ "$RELAYER_PY"
 else
-  t start-restores-layer "conflict-ok: " bash -c "set -o pipefail; $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; arch=\$($D version --format '{{.Server.Arch}}'); bdiff=\$($D image inspect -f '{{index .RootFS.Layers 0}}' busybox:1.36); if python3 -c \"\$1\" e2e-relayer-img:1 \"\$arch\" \"\$bdiff\" | $D load -q >/dev/null && $D run --name relayer e2e-relayer-img:1 sh -c 'cat /relayer-marker >/dev/null' && $D run --rm --privileged --pid host alpine nsenter -t 1 -m -- sh -c 'for d in /var/lib/kiri/layers/*/; do [ -e \$d/relayer-marker ] && rm -rf \$d \${d%/}.done; done; true'; then out=\$($D start -a relayer 2>&1); rc=\$?; $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; [ \"\$rc\" -ne 0 ] && [[ \"\$out\" == *\"is gone from the engine\"* ]] && echo \"conflict-ok: \$out\" || echo \"unexpected(rc=\$rc): \$out\"; else $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; echo setup-failed; fi" _ "$RELAYER_PY"
+  t start-restores-layer "restored-ok: marker" bash -c "set -o pipefail; $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; arch=\$($D version --format '{{.Server.Arch}}'); bdiff=\$($D image inspect -f '{{index .RootFS.Layers 0}}' busybox:1.36); if python3 -c \"\$1\" e2e-relayer-img:1 \"\$arch\" \"\$bdiff\" | $D load -q >/dev/null && $D run --name relayer e2e-relayer-img:1 sh -c 'cat /relayer-marker' >/dev/null && $D run --rm --privileged --pid host alpine nsenter -t 1 -m -- sh -c 'for d in /var/lib/kiri/layers/*/; do [ -e \$d/relayer-marker ] && rm -rf \$d \${d%/}.done; done; true'; then out=\$($D start -a relayer 2>&1); rc=\$?; $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; [ \"\$rc\" -eq 0 ] && echo \"restored-ok: \$out\" || echo \"unexpected(rc=\$rc): \$out\"; else $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; echo setup-failed; fi" _ "$RELAYER_PY"
 fi
 
 section "engine Stop and Start"

@@ -2430,7 +2430,11 @@ impl kiri_image::registry::LayerTee for GuestUnpack<'_> {
             }
         }
         for (digest, _, _) in &updates {
-            self.engine.store.evict_unpacked_blob(digest);
+            let has_source = image.repo_digest().is_some()
+                || image.layers.iter().any(|l| l.digest == *digest && l.source.is_some());
+            if has_source {
+                self.engine.store.evict_pulled_blob(digest);
+            }
         }
     }
 }
@@ -6628,19 +6632,20 @@ impl Engine {
                     .is_some_and(|h| marked.contains(&format!("sha256:{}", h.to_ascii_lowercase())))
             });
             for (d, _, _) in &unpacked {
-                self.store.evict_unpacked_blob(d);
+                self.store.evict_refetchable_blob(d);
             }
         }
         Ok(unpacked)
     }
 
     /// Evicts any host compressed layer blobs of `image` that are already
-    /// durably marked unpacked in `images.json` (and skips any blob still
-    /// held by concurrent `PINNED` readers).
+    /// durably marked unpacked in `images.json` and can be re-fetched from a
+    /// registry (preserving locally loaded/built layers so `docker save` keeps
+    /// their exact `rootfs.diff_ids` and config digest, #1478).
     pub(super) fn evict_image_blobs(&self, image: &Image) {
         for l in &image.layers {
             if self.store.verified_layer_entry(&l.digest).is_some() {
-                self.store.evict_unpacked_blob(&l.digest);
+                self.store.evict_refetchable_blob(&l.digest);
             }
         }
     }
@@ -6704,7 +6709,7 @@ impl Engine {
         let unpacked = self.ensure_layers(vm, missing.iter().map(|(d, w)| (*d, w.as_str(), None)), true)?;
         drop(pins);
         for (d, _, _) in &unpacked {
-            self.store.evict_unpacked_blob(d);
+            self.store.evict_refetchable_blob(d);
         }
         Ok(())
     }
@@ -18252,11 +18257,12 @@ mod unpack_answer_tests {
             cw.write_all(&serde_json::to_vec(&cfg).unwrap()).unwrap();
             let (cfg_digest, _) = cw.finish().unwrap();
 
-            let layer = kiri_image::Layer::new(
+            let mut layer = kiri_image::Layer::new(
                 layer_digest.clone(),
                 layer_size,
                 "application/vnd.oci.image.layer.v1.tar".into(),
             );
+            layer.source = Some("registry.example/test".into());
             let img = kiri_image::archive::from_config(name.into(), &cfg_digest, &cfg, vec![layer]);
             engine.store.put_image(img).unwrap();
             (layer_digest, layer_size, diff, tar.len() as u64)

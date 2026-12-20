@@ -1522,7 +1522,7 @@ fn image_save(req: &Request, engine: &Engine, names: &[String], w: &mut UnixStre
     let sent = save_images(engine, &images, w);
     drop((restored_pins, _lookup_pins, _layer_pins));
     for d in &restored {
-        engine.store.evict_unpacked_blob(d);
+        engine.store.evict_refetchable_blob(d);
     }
     sent
 }
@@ -8941,6 +8941,148 @@ mod tests {
         let layers = |name: &str| image_inspect(&engine, name).unwrap()["RootFS"]["Layers"].clone();
         assert_eq!(layers("built:1"), json!([diff_id]));
         assert_eq!(layers("loaded:1"), json!([diff_id]), "not the blob {blob}");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// #1478: a locally loaded image (e.g. Paketo Buildpacks / Spring Boot)
+    /// has no registry source to re-fetch its compressed layer blobs from.
+    /// Evicting those blobs on container create/run forced `docker save` to
+    /// repack layers from the guest, changing `rootfs.diff_ids` and config ID.
+    #[test]
+    fn save_keeps_loaded_layer_diff_ids_after_eviction_check() {
+        use std::io::{Read, Write};
+        let (root, engine) = engine_in("save-keeps-loaded-diffid", false);
+        let put = |bytes: &[u8]| {
+            let mut w = engine.store.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        // Non-canonical tar: entries out of sorted order (`b.txt` before `a.txt`),
+        // explicit uname/mtime so a guest repack produces a different diff_id.
+        let build_tar = |entries: &[(&str, &[u8], u64)]| {
+            let mut b = tar::Builder::new(Vec::new());
+            for (name, data, mtime) in entries {
+                let mut h = tar::Header::new_ustar();
+                h.set_size(data.len() as u64);
+                h.set_mode(0o644);
+                h.set_mtime(*mtime);
+                h.set_username("root").unwrap();
+                h.set_cksum();
+                b.append_data(&mut h, name, *data).unwrap();
+            }
+            b.into_inner().unwrap()
+        };
+        let original_tar = build_tar(&[("b.txt", b"two\n", 315_532_800), ("a.txt", b"one\n", 315_532_800)]);
+        let repacked_tar = build_tar(&[("a.txt", b"one\n", 0), ("b.txt", b"two\n", 0)]);
+        let original_diff_id = kiri_image::store::sha256_digest(&original_tar);
+        let repacked_diff_id = kiri_image::store::sha256_digest(&repacked_tar);
+        assert_ne!(original_diff_id, repacked_diff_id);
+
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&original_tar).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+
+        let config = json!({
+            "os": "linux",
+            "architecture": "amd64",
+            "config": {},
+            "rootfs": {"type": "layers", "diff_ids": [original_diff_id]},
+        });
+        let (cfg_digest, _) = put(&serde_json::to_vec(&config).unwrap());
+        let (blob_digest, blob_size) = put(&gz_bytes);
+        let src = kiri_image::archive::from_config(
+            "paketo-local:1".into(),
+            &cfg_digest,
+            &config,
+            vec![kiri_image::Layer::new(blob_digest.clone(), blob_size, "application/vnd.docker.image.rootfs.diff.tar.gzip".into())],
+        );
+        let mut archive = Vec::new();
+        kiri_image::archive::save(&engine.store, &[src], &mut archive).unwrap();
+        let _ = engine.store.remove_image("paketo-local:1");
+        kiri_image::archive::load(&engine.store, archive.as_slice()).unwrap();
+
+        // Also store a pulled image with a distinct layer that DOES have a registry source.
+        let pulled_tar = build_tar(&[("p.txt", b"pulled\n", 0)]);
+        let pulled_diff_id = kiri_image::store::sha256_digest(&pulled_tar);
+        let mut pulled_gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        pulled_gz.write_all(&pulled_tar).unwrap();
+        let (pulled_blob, pulled_size) = put(&pulled_gz.finish().unwrap());
+        let pulled_cfg = json!({
+            "os": "linux", "architecture": "amd64", "config": {},
+            "rootfs": {"type": "layers", "diff_ids": [pulled_diff_id]},
+        });
+        let (pulled_cfg_digest, _) = put(&serde_json::to_vec(&pulled_cfg).unwrap());
+        let mut pulled_layer = kiri_image::Layer::new(pulled_blob.clone(), pulled_size, "application/vnd.docker.image.rootfs.diff.tar.gzip".into());
+        pulled_layer.source = Some("library/alpine".into());
+        let mut pulled_img = kiri_image::archive::from_config("alpine:pulled".into(), &pulled_cfg_digest, &pulled_cfg, vec![pulled_layer]);
+        pulled_img.digest = "sha256:1111111111111111111111111111111111111111111111111111111111111111".into();
+        engine.store.put_image(pulled_img.clone()).unwrap();
+
+        // Mark both layers durably unpacked in the guest, install a pack_layer fixture
+        // returning a re-normalized tar, then run the container-create eviction path.
+        engine
+            .store
+            .mark_layers_unpacked_matching(&[
+                (blob_digest.clone(), original_diff_id.clone(), original_tar.len() as u64),
+                (pulled_blob.clone(), pulled_diff_id.clone(), pulled_tar.len() as u64),
+            ])
+            .unwrap();
+        let repacked_clone = repacked_tar.clone();
+        let _ = engine.pack_layer_fixture.set(Box::new(move |_digest: &str, out: &mut dyn std::io::Write| {
+            out.write_all(&repacked_clone)?;
+            Ok(repacked_clone.len() as u64)
+        }));
+
+        let loaded = engine.store.find("paketo-local:1").unwrap().unwrap();
+        engine.evict_image_blobs(&loaded);
+        engine.evict_image_blobs(&pulled_img);
+
+        // Pulled layer IS evicted (single copy on disk); locally loaded layer is preserved.
+        assert!(!engine.store.blob_path(&pulled_blob).unwrap().is_file(), "pulled layer should still be evicted");
+        assert!(engine.store.blob_path(&blob_digest).unwrap().is_file(), "locally loaded layer blob must not be evicted");
+
+        // `docker save` must return the exact original config digest and diff_ids.
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let served = std::thread::spawn({
+            let engine = engine.clone();
+            move || serve(server, engine, Caller::Host)
+        });
+        write!(client, "GET /v1.47/images/get?names=paketo-local%3A1 HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n").unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).unwrap();
+        served.join().unwrap().unwrap();
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&raw[..split]);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let mut body = &raw[split + 4..];
+        let mut tar_body = Vec::new();
+        while let Some(crlf) = body.windows(2).position(|w| w == b"\r\n") {
+            let size = usize::from_str_radix(std::str::from_utf8(&body[..crlf]).unwrap().trim(), 16).unwrap();
+            body = &body[crlf + 2..];
+            if size == 0 {
+                break;
+            }
+            tar_body.extend_from_slice(&body[..size]);
+            body = &body[size + 2..];
+        }
+        let mut entries = std::collections::HashMap::new();
+        let mut ar = tar::Archive::new(tar_body.as_slice());
+        for e in ar.entries().unwrap() {
+            let mut e = e.unwrap();
+            let p = e.path().unwrap().to_string_lossy().into_owned();
+            let mut buf = Vec::new();
+            e.read_to_end(&mut buf).unwrap();
+            entries.insert(p, buf);
+        }
+        let manifest: Value = serde_json::from_slice(entries.get("manifest.json").expect("manifest.json")).unwrap();
+        let cfg_path = manifest[0]["Config"].as_str().expect("Config");
+        let saved_cfg_bytes = entries.get(cfg_path).expect("config blob");
+        let saved_cfg_digest = kiri_image::store::sha256_digest(saved_cfg_bytes);
+        let saved_cfg: Value = serde_json::from_slice(saved_cfg_bytes).unwrap();
+        assert_eq!(saved_cfg["rootfs"]["diff_ids"], json!([original_diff_id]));
+        assert_eq!(saved_cfg_digest, loaded.config_digest);
+
         drop(engine);
         let _ = std::fs::remove_dir_all(root);
     }
