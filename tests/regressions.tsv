@@ -897,3 +897,4 @@ crates/kiri-init/src/linux/layers.rs::layers_left_unmeasured_are_measured_by_a_c
 crates/kiri-init/src/linux/layers.rs::failed_or_non_dir_layer_walk_returns_none	#1476	A failed or incomplete layer disk walk returned 0 or a partial count and would persist it permanently in the .done marker
 crates/kiri/src/ui/mod.rs::should_auto_restart_stale_engine_skips_linux_auto_pkexec	#1500	Linux window auto-invoked pkexec host-access --restart on every launch when engine version lagged behind app version instead of showing the non-blocking restart card
 crates/kiri/src/ui/linux.rs::restart_mismatch_warns_when_etc_systemd_overrides_package	#1500	Linux engine restart error did not explain when a leftover AppImage /etc/systemd/system/kiri.service was shadowing the packaged systemd unit
+crates/kiri/src/daemon/daemon_json.rs::a_save_syncs_the_file_to_disk	#1498	daemon.json was renamed into place without its contents being synced first, so a power loss could leave it empty
