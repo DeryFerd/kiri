@@ -1285,6 +1285,13 @@ fn image_load(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut BufRea
             // Refused from its first bytes: read the rest first, or the
             // client, still sending, gets a broken pipe and not the reason.
             let _ = io::copy(&mut body, &mut io::sink());
+            // A streamed body past [`http::MAX_STREAM_BODY`] is refused with
+            // 413, not a generic 400, so the client knows the archive itself
+            // was rejected, not its contents.
+            if body.bytes_read() > http::MAX_STREAM_BODY {
+                http::error_closing(w, 413, "request body too large")?;
+                return Ok(Next::Close);
+            }
             error_closing(w, e)?;
             return Ok(Next::Close);
         }

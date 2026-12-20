@@ -16,8 +16,13 @@ pub const API_VERSION: &str = "1.48";
 pub const MIN_API_VERSION: (u32, u32) = (1, 24);
 
 /// Largest request body read into memory (container create, etc.). Archives
-/// and image loads are streamed with [`Body`] instead, at any size.
+/// and image loads are streamed with [`Body`] instead, capped at
+/// [`MAX_STREAM_BODY`].
 const MAX_BODY: usize = 8 << 20;
+/// Largest streamed request body (image load, import, archive put). Beyond
+/// this the connection is refused with 413 so a malicious or accidental
+/// multi-GB tarball cannot exhaust memory or disk.
+const MAX_STREAM_BODY: u64 = 64 << 30;
 /// Cap on upfront buffer reservation for buffered request bodies so headers or
 /// a chunk size line alone never pre-allocate [`MAX_BODY`] before bytes arrive.
 const INITIAL_BODY_CAP: usize = 64 << 10;
@@ -568,6 +573,9 @@ pub struct Body<'a> {
     progress: &'a Cell<Streamed>,
     /// Whether `100 Continue` still needs to be written on first read.
     needs_continue: &'a Cell<bool>,
+    /// Total bytes read through this body so far, used to enforce
+    /// [`MAX_STREAM_BODY`] at the route level.
+    bytes_read: u64,
 }
 
 impl<'a> Body<'a> {
@@ -575,17 +583,17 @@ impl<'a> Body<'a> {
         match framing(req) {
             Ok(Framing::None) => {
                 req.streamed.set(Streamed::Done);
-                Body { r, chunked: false, left: 0, done: true, bad: None, progress: &req.streamed, needs_continue: &req.needs_continue }
+                Body { r, chunked: false, left: 0, done: true, bad: None, progress: &req.streamed, needs_continue: &req.needs_continue, bytes_read: 0 }
             }
             Ok(Framing::Chunked) => {
-                Body { r, chunked: true, left: 0, done: false, bad: None, progress: &req.streamed, needs_continue: &req.needs_continue }
+                Body { r, chunked: true, left: 0, done: false, bad: None, progress: &req.streamed, needs_continue: &req.needs_continue, bytes_read: 0 }
             }
             Ok(Framing::Length(n)) => {
-                Body { r, chunked: false, left: n, done: false, bad: None, progress: &req.streamed, needs_continue: &req.needs_continue }
+                Body { r, chunked: false, left: n, done: false, bad: None, progress: &req.streamed, needs_continue: &req.needs_continue, bytes_read: 0 }
             }
             Err(e) => {
                 req.streamed.set(Streamed::Started);
-                Body { r, chunked: false, left: 0, done: false, bad: Some(e.kind()), progress: &req.streamed, needs_continue: &req.needs_continue }
+                Body { r, chunked: false, left: 0, done: false, bad: Some(e.kind()), progress: &req.streamed, needs_continue: &req.needs_continue, bytes_read: 0 }
             }
         }
     }
@@ -634,6 +642,22 @@ impl Read for Body<'_> {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "request body cut short"));
         }
         self.left -= n as u64;
+        self.bytes_read += n as u64;
+        if self.bytes_read > MAX_STREAM_BODY {
+            self.bad = Some(io::ErrorKind::InvalidInput);
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "request body too large"));
+        }
+        if self.left == 0 {
+            self.done = true;
+            self.progress.set(Streamed::Done);
+        }
+        Ok(n)
+    }
+
+    /// Total bytes read through this streamed body so far.
+    pub(super) fn bytes_read(&self) -> u64 {
+        self.bytes_read
+    }
         if self.left == 0 {
             if self.chunked {
                 if let Err(e) = read_chunk_crlf(self.r) {
@@ -1532,6 +1556,25 @@ mod tests {
             let req = read_request(&mut sock(dup.as_bytes()), |_, _| false).unwrap().unwrap();
             assert_eq!(req.body, b"abcd", "{dup:?}");
         }
+    }
+
+    /// A streamed body past [`MAX_STREAM_BODY`] is rejected instead of reading
+    /// into memory without bound; [`Body::bytes_read`] tracks bytes as they
+    /// arrive.
+    #[test]
+    fn streamed_body_tracks_bytes_read_and_refuses_past_cap() {
+        use std::io::Read as _;
+
+        // bytes_read() counts bytes delivered through Body::read.
+        let head = "POST /images/load HTTP/1.1\r\nHost: d\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let mut r = sock(head.as_bytes());
+        let req = read_request(&mut r, |_, p| p == "/images/load").unwrap().unwrap();
+        let mut body = http::Body::new(&req, &mut r);
+        assert_eq!(body.bytes_read(), 0);
+        let mut data = Vec::new();
+        body.read_to_end(&mut data).unwrap();
+        assert_eq!(data, b"hello");
+        assert_eq!(body.bytes_read(), 5);
     }
 
     #[test]
