@@ -3197,6 +3197,24 @@ t unpriv-ping-range "0	2147483647" $D run --rm alpine cat /proc/sys/net/ipv4/pin
 t unpriv-listen-80 "listening" $D run --rm -u 1000 alpine sh -c 'nc -lk -p 80 >/dev/null 2>&1 & sleep 0.5; netstat -ltn | grep -q ":80 " && echo listening'
 t unpriv-sysctl-wins "1024" $D run --rm --sysctl net.ipv4.ip_unprivileged_port_start=1024 alpine cat /proc/sys/net/ipv4/ip_unprivileged_port_start
 t unpriv-port-host-net "$HOST_UPS" $D run --rm --network host alpine cat /proc/sys/net/ipv4/ip_unprivileged_port_start
+# Per-netns socket buffer sysctls in Kiri's guest kernel (#1288): --sysctl
+# net.core.{r,w}mem_{max,default} applies inside the container's netns (raising
+# SO_RCVBUF/SO_SNDBUF clamps), stays isolated from other containers, and stays
+# refused with --network host.
+only mac t sysctl-netns-rmem "7500000" $D run --rm --sysctl net.core.rmem_max=7500000 alpine cat /proc/sys/net/core/rmem_max
+only mac t sysctl-netns-rmem-isolated "4194304" $D run --rm alpine cat /proc/sys/net/core/rmem_max
+only mac t sysctl-netns-rmem-effective "effective-ok" $D run --rm --sysctl net.core.rmem_max=7500000 --sysctl net.core.wmem_max=7500000 python:3.13-alpine python -c '
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 7500000)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 7500000)
+got_r = s.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+got_w = s.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+assert got_r >= 15000000, f"expected doubled SO_RCVBUF >= 15000000, got {got_r}"
+assert got_w >= 15000000, f"expected doubled SO_SNDBUF >= 15000000, got {got_w}"
+print("effective-ok")
+'
+only mac t sysctl-netns-rmem-host-refused "not allowed in host network namespace" $D run --rm --network host --sysctl net.core.rmem_max=7500000 alpine true
 t seccomp-on "Seccomp:	2" $D run --rm alpine grep Seccomp: /proc/self/status
 t seccomp-userns "not permitted" $D run --rm alpine unshare -U true
 t seccomp-keyctl "not permitted" bash -c "$D run --rm alpine sh -c 'apk add -q keyutils >/dev/null 2>&1; keyctl show 2>&1'"
