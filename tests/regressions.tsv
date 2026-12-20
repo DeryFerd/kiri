@@ -232,6 +232,10 @@ dockerfw-docker-kept-apart	#247	letting Kiri's containers through Docker's firew
 import-dir-mtime	#676	every directory of an image layer had the time Kiri unpacked it, not the layer's
 buildx-copy-then-start	#83	buildx's bootstrap failed with "connection reset by peer": the engine answered the copy into the new BuildKit container, then closed the connection without saying so, and the start sent next on it was lost
 buildx-bootstrap-loop	#83	about one buildx docker-container bootstrap in six failed at the BuildKit container's start with "connection reset by peer", leaving it created
+buildx-docker-driver-load	#49	docker buildx build on the docker driver (the context default builder) failed its first-run handshake: BuildKit cold pull exceeded the handshake timeout
+buildx-docker-driver-add-host-gateway	#49	--add-host name:host-gateway failed in a build because the worker lacked the host-gateway-ip label
+crates/kiri/src/daemon/grpc.rs::list_workers_expansion_respects_conn_and_stream_windows	#1307	rewriting a ListWorkers response past the client's remaining HTTP/2 connection or stream window dropped host-gateway injection or overran stream flow control
+crates/kiri/src/daemon/grpc.rs::list_workers_padded_and_interleaved_fragments_still_rewrite_host_gateway	#1307	padded DATA frames or interleaved sibling HTTP/2 stream frames permanently aborted ListWorkers host-gateway-ip rewriting
 taken-default-bridge-moves	#489	the default bridge kept a subnet Docker's docker0 had taken while Kiri was stopped, so its containers could not reach their gateway
 taken-pool-network-moves	#489	a network made without --subnet kept a subnet another engine's bridge had taken since, so its containers could not reach their gateway
 taken-user-subnet-refused	#489	a network whose --subnet another engine's bridge holds started containers that could not reach their gateway, with no word why

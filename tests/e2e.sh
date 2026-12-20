@@ -2491,6 +2491,14 @@ needs buildx t build-dns "Address" bash -c "cd $BD && printf 'FROM $FA\nRUN nslo
 # A step has no process or core-size limit either, as on Docker Engine.
 needs buildx t build-ulimits "Max core file size unlimited unlimited bytes Max processes unlimited unlimited processes" bash -c "cd $BD && printf 'FROM $FA\nRUN %s\n' \"$LIMS\" > Dockerfile.lim && BUILDX_BUILDER=$BX perl -e 'alarm 300; exec @ARGV' $D build --no-cache --progress plain -f Dockerfile.lim . 2>&1"
 t build-fails "exit code: 3" bash -c "cd $BD && printf 'FROM $FA\nRUN exit 3\n' > Dockerfile.bad && BUILDX_BUILDER=$BX $D build -f Dockerfile.bad . 2>&1"
+# buildx's docker driver (the context's own builder, no docker-container
+# builder: what `docker buildx build` does on a fresh install) builds through
+# the engine's /grpc and /session (#49). Env as compose-parallel-23-grpc: the
+# CLI's `default` builder is bound to this engine's socket.
+needs buildx t buildx-docker-driver-load "docker-driver-ok" bash -c "cd $BD && printf 'FROM $FA\nRUN echo docker-driver-ok > /ok\nCMD [\"cat\",\"/ok\"]\n' > Dockerfile.dd && env -u DOCKER_CONTEXT DOCKER_HOST=unix://$(printf %q "$SOCK") BUILDX_BUILDER=default perl -e 'alarm 300; exec @ARGV' $D buildx build --load --no-cache -f Dockerfile.dd -t kiri-test/dd . >/dev/null 2>&1 && $D run --rm kiri-test/dd"
+# host-gateway in --add-host is the host's address in a build too (#49): the
+# worker label the build needs is host-gateway-ip, as for a container's.
+needs buildx t buildx-docker-driver-add-host-gateway "gw-ok" bash -c "cd $BD && printf 'FROM $FA\nRUN grep -E \"^[0-9.]+[[:space:]]+foo\" /etc/hosts\n' > Dockerfile.gw && want=\$($D run --rm --add-host foo:host-gateway $FA sh -c 'grep -E \"^[0-9.]+[[:space:]]+foo\" /etc/hosts | cut -d\" \" -f1 | cut -f1') && [ -n \"\$want\" ] && env -u DOCKER_CONTEXT DOCKER_HOST=unix://$(printf %q "$SOCK") BUILDX_BUILDER=default perl -e 'alarm 300; exec @ARGV' $D buildx build --no-cache --progress plain --add-host foo:host-gateway -f Dockerfile.gw . 2>&1 | grep -qE \"^#[0-9]+ [0-9.]+ \$want[[:space:]]+foo\" && echo gw-ok"
 # An image of 65 layers (alpine and 64 RUN lines) starts (#253): the
 # overlay's options naming each layer by digest no longer fit in one page.
 { echo "FROM $FA"; for i in $(seq 1 64); do echo "RUN echo $i > /layer-$i"; done; } > "$BD/Dockerfile.layers"
@@ -2504,7 +2512,7 @@ t build-no-layers-run "no such file" bash -c "cd $BD && printf 'FROM scratch\nLA
 # and `POST /session`) must complete without hitting a 16-stream Solve cap or
 # HTTP/2 GOAWAY ("the connection is draining", #1082).
 needs buildx t compose-parallel-23-grpc "1 17 23" bash -c "pb=\$(mktemp -d) && { echo 'services:'; for i in \$(seq 1 23); do mkdir -p \"\$pb/s\$i\"; printf 'FROM %s\nRUN echo %s > /id\n' $(printf %q "$FA") \"\$i\" > \"\$pb/s\$i/Dockerfile\"; printf '  s%s:\n    build: ./s%s\n    image: kiri-test/parbuild-s%s\n' \"\$i\" \"\$i\" \"\$i\"; done; } > \"\$pb/compose.yaml\" && (cd \"\$pb\" && env -u DOCKER_CONTEXT DOCKER_HOST=unix://$(printf %q "$SOCK") BUILDX_BUILDER=default perl -e 'alarm 180; exec @ARGV' $D compose build --no-cache >/dev/null 2>&1) && echo \"\$($D run --rm kiri-test/parbuild-s1 cat /id) \$($D run --rm kiri-test/parbuild-s17 cat /id) \$($D run --rm kiri-test/parbuild-s23 cat /id)\"; for i in \$(seq 1 23); do $D rmi kiri-test/parbuild-s\$i >/dev/null 2>&1; done; rm -rf \"\$pb\""
-$D rmi kiri-test/built kiri-test/net kiri-test/layers65 kiri-test/nolayers >/dev/null 2>&1; rm -rf "$BD"
+$D rmi kiri-test/built kiri-test/net kiri-test/dd kiri-test/layers65 kiri-test/nolayers >/dev/null 2>&1; rm -rf "$BD"
 
 section "registry: login, push, pull"
 REG=$(mktemp -d)
