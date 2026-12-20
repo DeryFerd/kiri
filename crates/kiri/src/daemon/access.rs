@@ -39,9 +39,12 @@ const GETENT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Maximum stdout accepted from a single `getent` call.
 const GETENT_MAX_STDOUT: usize = 4 * 1024 * 1024;
 /// Maximum distinct group members resolved for the socket's POSIX ACL.
-/// ext4 fits ~507 entries in a 4 KiB xattr block; larger groups fall back to
-/// the socket's 0660 group permissions.
-const MAX_ACL_MEMBERS: usize = 512;
+/// ext4 fits ~507 entries in a 4 KiB xattr block: a 4-byte version header,
+/// one 8-byte USER_OBJ entry, one 8-byte USER entry per member, one 8-byte
+/// GROUP_OBJ entry, one 8-byte MASK entry, and one 8-byte OTHER entry
+/// (36 + N*8 <= 4096 → N <= 507). Larger groups fall back to the socket's
+/// 0660 group permissions.
+const MAX_ACL_MEMBERS: usize = 507;
 /// Number of directory account names queried per `getent passwd` call.
 const GETENT_PASSWD_BATCH: usize = 64;
 /// Short cache window for group lookups on the accept path, invalidated
