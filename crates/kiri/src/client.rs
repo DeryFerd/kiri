@@ -321,11 +321,16 @@ pub fn request(method: &str, path: &str, body: Option<&Value>) -> io::Result<Res
 /// A GET the window makes on its own (status, lists): it doesn't count as
 /// use, so it never keeps an idle VM awake.
 pub fn get_background(path: &str) -> io::Result<Value> {
-    let r = send("GET", path, None, "X-Kiri-Background: 1\r\n")?;
+    let r = request_background("GET", path, None)?;
     if !r.ok() {
         return Err(io::Error::other(r.error()));
     }
     Ok(r.json())
+}
+
+/// A request the window makes on its own: doesn't count as use or keep an idle VM awake.
+pub fn request_background(method: &str, path: &str, body: Option<&Value>) -> io::Result<Response> {
+    send(method, path, body, "X-Kiri-Background: 1\r\n")
 }
 
 #[cfg(unix)]

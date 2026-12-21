@@ -297,6 +297,7 @@ fn main() -> std::process::ExitCode {
     // window opens.
     if background && !setup {
         engine::send(engine::Cmd::Launch);
+        update::start_background_recheck();
     }
     engine::seed_last_seen();
     let result = app::run(

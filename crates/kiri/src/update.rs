@@ -19,8 +19,10 @@
 use std::io::{self, Write};
 #[cfg(target_os = "macos")]
 use std::io::Read;
+#[cfg(any(unix, windows, test))]
+use std::path::Path;
 #[cfg(any(target_os = "macos", windows, test))]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 use std::process::Command;
 #[cfg_attr(not(any(target_os = "macos", unix, test)), allow(unused_imports))]
@@ -36,10 +38,12 @@ const FEED: &str = "https://download.runkiri.com/latest-mac-arm64.json";
 /// Intel Macs get the Intel app (`cargo xtask release --arch x86_64`).
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 const FEED: &str = "https://download.runkiri.com/latest-mac-x86_64.json";
-/// Linux reads only the version: its kiri is a .deb or .rpm installed from
-/// runkiri.com, so nothing is downloaded from the feed.
-#[cfg(target_os = "linux")]
-const FEED: &str = "https://download.runkiri.com/latest.json";
+/// Linux reads its architecture's release feed to report updates (packages
+/// update through apt/dnf, AppImage through zsync).
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+const FEED: &str = "https://download.runkiri.com/latest-linux-x86_64.json";
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const FEED: &str = "https://download.runkiri.com/latest-linux-aarch64.json";
 /// Windows CLI checks the architecture's Windows release feed (`kiri-win`
 /// performs background MSI updates from the window).
 #[cfg(all(windows, not(target_arch = "aarch64")))]
@@ -82,17 +86,185 @@ pub fn newer(candidate: &str, current: &str) -> bool {
 /// `kiri update`'s feed check or download forever.
 const STALL: std::time::Duration = std::time::Duration::from_secs(60);
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn agent() -> ureq::Agent {
-    agent_for(FEED)
+/// Identifies which component initiated an update feed request.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateClient {
+    Ui,
+    Daemon,
+    Cli,
 }
 
-fn agent_for(url: &str) -> ureq::Agent {
+pub(crate) fn user_agent_for(role: UpdateClient) -> &'static str {
+    match role {
+        UpdateClient::Ui => concat!("kiri/", env!("CARGO_PKG_VERSION"), " (ui)"),
+        UpdateClient::Daemon => concat!("kiri/", env!("CARGO_PKG_VERSION"), " (daemon)"),
+        UpdateClient::Cli => concat!("kiri/", env!("CARGO_PKG_VERSION"), " (cli)"),
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn no_update_check_env() -> bool {
+    std::env::var("KIRI_NO_UPDATE_CHECK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+const UPDATE_AUTO_PREF_FILE: &str = "update-auto.json";
+
+#[cfg(unix)]
+pub(crate) fn write_update_auto_pref(enabled: bool) -> io::Result<()> {
+    let dir = crate::daemon::state_dir()?;
+    write_update_auto_pref_in(&dir, enabled)
+}
+
+#[cfg(any(unix, test))]
+fn write_update_auto_pref_in(dir: &Path, enabled: bool) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(UPDATE_AUTO_PREF_FILE);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{UPDATE_AUTO_PREF_FILE}.{}.{seq}.tmp", std::process::id()));
+    let body = serde_json::json!({"updateAuto": enabled}).to_string();
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = opts.open(&tmp).and_then(|mut f| {
+        f.write_all(body.as_bytes())?;
+        f.sync_all()
+    });
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn prefs_update_auto_disabled() -> bool {
+    let Ok(dir) = crate::daemon::state_dir() else {
+        return false;
+    };
+    prefs_update_auto_disabled_in(&dir)
+}
+
+#[cfg(any(unix, test))]
+fn prefs_update_auto_disabled_in(dir: &Path) -> bool {
+    if let Ok(bytes) = std::fs::read(dir.join(UPDATE_AUTO_PREF_FILE))
+        && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(enabled) = v["updateAuto"].as_bool()
+    {
+        return !enabled;
+    }
+    let Ok(bytes) = std::fs::read(dir.join("ui.json")) else {
+        return false;
+    };
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .is_some_and(|v| v["updateAuto"] == false)
+}
+
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+fn daemon_auto_check_allowed(
+    version: &str,
+    dev_flavor: bool,
+    in_wsl: bool,
+    has_override_url: bool,
+    no_update_check: bool,
+    update_auto_disabled: bool,
+) -> bool {
+    if in_wsl || no_update_check || update_auto_disabled {
+        return false;
+    }
+    if !has_override_url && (dev_flavor || version == "0.0.0" || is_test_build(version)) {
+        return false;
+    }
+    true
+}
+
+/// Checks the release feed periodically from the core daemon (30s after startup,
+/// then every 6 hours by wall clock). Never auto-installs or restarts containers.
+#[cfg(unix)]
+pub(crate) fn spawn_daemon_recheck() {
+    #[cfg(target_os = "linux")]
+    let in_wsl = crate::daemon::rofs::is_wsl();
+    #[cfg(not(target_os = "linux"))]
+    let in_wsl = false;
+    let has_override = std::env::var_os("KIRI_UPDATE_URL").is_some_and(|v| !v.is_empty());
+    // Only skip starting the loop on static build/environment conditions so
+    // re-enabling automatic checks in Settings takes effect without restarting
+    // the daemon.
+    if !daemon_auto_check_allowed(
+        env!("CARGO_PKG_VERSION"),
+        crate::flavor::dev(),
+        in_wsl,
+        has_override,
+        no_update_check_env(),
+        false,
+    ) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("kiri-update-check".into()).spawn(move || {
+        const EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+        const TICK: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        let mut last: Option<std::time::SystemTime> = None;
+        loop {
+            let now = std::time::SystemTime::now();
+            let due = match last {
+                None => true,
+                Some(l) => now.duration_since(l).map_or(true, |d| d >= EVERY),
+            };
+            let has_override = std::env::var_os("KIRI_UPDATE_URL").is_some_and(|v| !v.is_empty());
+            if due
+                && daemon_auto_check_allowed(
+                    env!("CARGO_PKG_VERSION"),
+                    crate::flavor::dev(),
+                    in_wsl,
+                    has_override,
+                    no_update_check_env(),
+                    prefs_update_auto_disabled(),
+                )
+            {
+                last = Some(now);
+                if let Ok(r) = latest_with_role(UpdateClient::Daemon)
+                    && newer(&r.version, env!("CARGO_PKG_VERSION"))
+                {
+                    crate::diag::info!(
+                        "daemon update available",
+                        latest = r.version,
+                        current = env!("CARGO_PKG_VERSION")
+                    );
+                }
+            }
+            std::thread::sleep(TICK);
+        }
+    });
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn agent() -> ureq::Agent {
+    agent_for(FEED, UpdateClient::Cli)
+}
+
+fn agent_for(url: &str, role: UpdateClient) -> ureq::Agent {
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cfg = ureq::Agent::config_builder()
         .timeout_connect(Some(std::time::Duration::from_secs(10)))
         .timeout_per_read(Some(STALL))
-        .user_agent(concat!("kiri/", env!("CARGO_PKG_VERSION")))
+        .user_agent(user_agent_for(role))
         // The system's roots merged with webpki's, like the registry client
         // (#303); the feed often sits behind a corporate proxy's CA.
         .tls_config(kiri_image::tls_config(&kiri_image::roots::trusted()));
@@ -149,13 +321,22 @@ fn feed_url(env_override: Option<&str>) -> &str {
 }
 
 pub fn latest() -> io::Result<Release> {
-    let env_val = std::env::var("KIRI_UPDATE_URL").ok();
-    latest_from(feed_url(env_val.as_deref()))
+    latest_with_role(UpdateClient::Cli)
 }
 
+pub fn latest_with_role(role: UpdateClient) -> io::Result<Release> {
+    let env_val = std::env::var("KIRI_UPDATE_URL").ok();
+    latest_from_with_role(feed_url(env_val.as_deref()), role)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn latest_from(url: &str) -> io::Result<Release> {
+    latest_from_with_role(url, UpdateClient::Cli)
+}
+
+fn latest_from_with_role(url: &str, role: UpdateClient) -> io::Result<Release> {
     let release = (|| -> io::Result<Release> {
-        let mut resp = agent_for(url).get(url).call().map_err(|e| format_ureq_call_error(url, e))?;
+        let mut resp = agent_for(url, role).get(url).call().map_err(|e| format_ureq_call_error(url, e))?;
         let body = resp
             .body_mut()
             .with_config()
@@ -379,7 +560,7 @@ pub fn download(release: &Release, progress: &mut dyn FnMut(u64, Option<u64>), c
 fn fetch_and_check(release: &Release, app: &Path, dir: &Path, progress: &mut dyn FnMut(u64, Option<u64>), cancel: &AtomicBool) -> io::Result<()> {
     // Download, hashing as it streams to disk.
     let tgz = dir.join("Kiri.tar.gz");
-    let mut resp = agent_for(&release.url).get(&release.url).call().map_err(|e| format_ureq_call_error(&release.url, e))?;
+    let mut resp = agent_for(&release.url, UpdateClient::Ui).get(&release.url).call().map_err(|e| format_ureq_call_error(&release.url, e))?;
     let total = resp.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
     let mut body = resp.body_mut().with_config().limit(MAX_DOWNLOAD).reader();
     let mut out = std::fs::File::create(&tgz)?;
@@ -1909,5 +2090,96 @@ mod tests {
                 reply.len()
             );
         }
+    }
+
+    #[test]
+    fn feed_and_user_agent_match_platform_and_role() {
+        let v = env!("CARGO_PKG_VERSION");
+        assert_eq!(super::user_agent_for(super::UpdateClient::Ui), format!("kiri/{v} (ui)"));
+        assert_eq!(super::user_agent_for(super::UpdateClient::Daemon), format!("kiri/{v} (daemon)"));
+        assert_eq!(super::user_agent_for(super::UpdateClient::Cli), format!("kiri/{v} (cli)"));
+        #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+        assert_eq!(super::FEED, "https://download.runkiri.com/latest-linux-x86_64.json");
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        assert_eq!(super::FEED, "https://download.runkiri.com/latest-linux-aarch64.json");
+        #[cfg(all(target_os = "macos", not(target_arch = "x86_64")))]
+        assert_eq!(super::FEED, "https://download.runkiri.com/latest-mac-arm64.json");
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        assert_eq!(super::FEED, "https://download.runkiri.com/latest-mac-x86_64.json");
+    }
+
+    #[test]
+    fn daemon_auto_check_gate() {
+        use super::daemon_auto_check_allowed;
+        assert!(daemon_auto_check_allowed("0.3.3", false, false, false, false, false));
+        assert!(!daemon_auto_check_allowed("0.3.3", false, true, false, false, false));
+        assert!(!daemon_auto_check_allowed("0.3.3", false, false, false, true, false));
+        assert!(!daemon_auto_check_allowed("0.3.3", false, false, false, false, true));
+        assert!(!daemon_auto_check_allowed("0.3.3", true, false, false, false, false));
+        assert!(!daemon_auto_check_allowed("0.0.0", false, false, false, false, false));
+        assert!(!daemon_auto_check_allowed("0.3.4-rc.1", false, false, false, false, false));
+        assert!(!daemon_auto_check_allowed("0.3.4-dev.1", false, false, false, false, false));
+        assert!(daemon_auto_check_allowed("0.0.0", true, false, true, false, false));
+        assert!(daemon_auto_check_allowed("0.3.4-rc.1", false, false, true, false, false));
+        assert!(!daemon_auto_check_allowed("0.3.3", false, true, true, false, false));
+    }
+
+    #[test]
+    fn latest_from_with_role_sends_distinct_user_agent() {
+        for (role, want_ua) in [
+            (super::UpdateClient::Ui, super::user_agent_for(super::UpdateClient::Ui)),
+            (super::UpdateClient::Daemon, super::user_agent_for(super::UpdateClient::Daemon)),
+            (super::UpdateClient::Cli, super::user_agent_for(super::UpdateClient::Cli)),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let req = String::from_utf8_lossy(&raw).to_string();
+                let body = r#"{"version":"0.3.3","url":"https://download.runkiri.com/test","sha256":"abc"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                req
+            });
+            let url = format!("http://{addr}/latest-linux-x86_64.json");
+            let rel = super::latest_from_with_role(&url, role).unwrap();
+            assert_eq!(rel.version, "0.3.3");
+            let req = handle.join().unwrap();
+            let got_ua = req
+                .lines()
+                .find_map(|l| l.strip_prefix("user-agent:").or_else(|| l.strip_prefix("User-Agent:")))
+                .map(str::trim)
+                .unwrap_or("");
+            assert_eq!(got_ua, want_ua, "role={role:?} req={req}");
+        }
+    }
+
+    #[test]
+    fn update_auto_pref_override_respects_user_toggle() {
+        let dir = std::env::temp_dir().join(format!("kiri-update-auto-pref-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!super::prefs_update_auto_disabled_in(&dir));
+        std::fs::write(dir.join("ui.json"), r#"{"updateAuto":false}"#).unwrap();
+        assert!(super::prefs_update_auto_disabled_in(&dir));
+        // Daemon override written via PUT /kiri/update-auto takes precedence over ui.json
+        // (essential on Linux where the systemd daemon's HOME differs from the desktop user's).
+        super::write_update_auto_pref_in(&dir, true).unwrap();
+        assert!(!super::prefs_update_auto_disabled_in(&dir));
+        super::write_update_auto_pref_in(&dir, false).unwrap();
+        assert!(super::prefs_update_auto_disabled_in(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

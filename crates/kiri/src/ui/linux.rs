@@ -136,16 +136,7 @@ pub mod update {
         if crate::hostaccess::appdir().is_some() { BY_APPIMAGE } else { BY_APT }
     }
 
-    #[derive(serde::Serialize)]
-    pub struct Release {
-        pub version: String,
-    }
-
-    pub use crate::update::{is_test_build, newer};
-
-    pub fn latest() -> io::Result<Release> {
-        Err(io::Error::other(guidance()))
-    }
+    pub use crate::update::{Release, UpdateClient, is_test_build, latest_with_role, newer};
 
     pub fn download(_: &Release, _: &mut dyn FnMut(u64, Option<u64>), _: &AtomicBool) -> io::Result<()> {
         Err(io::Error::other(guidance()))

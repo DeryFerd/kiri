@@ -1347,6 +1347,39 @@ fn set_pref(name: &str, value: serde_json::Value) {
     if name == "lang" {
         window::relang();
     }
+    if name == "updateAuto" {
+        sync_update_auto_pref();
+    }
+}
+
+/// Mirrors the desktop user's `updateAuto` preference to the daemon so Linux
+/// system daemons (whose HOME differs from the user's) honor opt-out (#1502).
+/// Serializes and coalesces syncs and reads `prefs()` inside the worker loop
+/// so a stale reconnect snapshot can never overwrite a newer opt-out.
+fn sync_update_auto_pref() {
+    use std::sync::{Mutex, OnceLock};
+    static STATE: OnceLock<Mutex<(u64, bool)>> = OnceLock::new();
+    let state = STATE.get_or_init(|| Mutex::new((0, false)));
+    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+    g.0 = g.0.wrapping_add(1);
+    if g.1 {
+        return;
+    }
+    g.1 = true;
+    drop(g);
+    std::thread::spawn(move || loop {
+        let epoch = {
+            let g = state.lock().unwrap_or_else(|e| e.into_inner());
+            g.0
+        };
+        let enabled = prefs()["updateAuto"] != false;
+        let _ = client::request_background("PUT", "/kiri/update-auto", Some(&serde_json::json!({"enabled": enabled})));
+        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0 == epoch {
+            g.1 = false;
+            break;
+        }
+    });
 }
 
 /// The Mac's window is on screen: shown, and not closed since (mac.rs).
@@ -1595,7 +1628,7 @@ fn forge_check() {
 /// Checks for a standalone `kiri-forge` update in the background without waking
 /// an idle VM or showing transient errors when the daemon isn't running.
 fn forge_check_bg(manual: bool) {
-    if !manual && prefs()["updateAuto"] == false {
+    if !manual && (prefs()["updateAuto"] == false || crate::update::no_update_check_env()) {
         return;
     }
     if let Ok(mut v) = client::get_background("/kiri/builder/check") {
@@ -2182,7 +2215,7 @@ fn feed_check_inner(manual: bool) {
         emit(with_away(serde_json::json!({"type": "updateready", "version": v}), away));
         return;
     }
-    if !manual && prefs()["updateAuto"] == false {
+    if !manual && (prefs()["updateAuto"] == false || crate::update::no_update_check_env()) {
         return;
     }
     recheck::checked();
@@ -2194,14 +2227,19 @@ fn feed_check_inner(manual: bool) {
     #[cfg(not(target_os = "macos"))]
     let package_managed = cfg!(target_os = "linux");
     if package_managed {
-        match update::latest() {
-            Ok(r) => update_state("package", update::newer(&r.version, env!("CARGO_PKG_VERSION")).then_some(r.version.as_str()), None),
-            Err(e) => update_state("error", None, Some(e.to_string())),
+        match update::latest_with_role(update::UpdateClient::Ui) {
+            Ok(r) => {
+                update_state("package", update::newer(&r.version, env!("CARGO_PKG_VERSION")).then_some(r.version.as_str()), None);
+                announce_installed(Some(r));
+            }
+            Err(e) => {
+                update_state("error", None, Some(e.to_string()));
+                announce_installed(None);
+            }
         }
-        announce_installed(None);
         return;
     }
-    match update::latest() {
+    match update::latest_with_role(update::UpdateClient::Ui) {
         Ok(r) if update::newer(&r.version, env!("CARGO_PKG_VERSION")) => {
             let r = with_announce(r);
             update_state("available", Some(&r.version), None);
@@ -2236,14 +2274,8 @@ fn with_announce(r: update::Release) -> update::Release {
 }
 
 /// Once after an update: what the feed announces for the Kiri now running.
-#[cfg(target_os = "macos")]
 fn announce_installed(r: Option<update::Release>) {
     announce::after_update(r);
-}
-/// Linux's window reads no release of its own, so the feed is asked here.
-#[cfg(not(target_os = "macos"))]
-fn announce_installed(_: Option<update::Release>) {
-    announce::after_update(None);
 }
 
 /// Download on the card: fetches, checks and stages the release in the
@@ -2261,7 +2293,7 @@ fn update_download_with(emit_fn: fn(String)) {
     if let Err(e) = std::thread::Builder::new().name("kiri-update".into()).spawn(move || {
         let result = {
             let _guard = run_guard;
-            update::latest().and_then(|r| {
+            update::latest_with_role(update::UpdateClient::Ui).and_then(|r| {
                 let mut last = std::time::Instant::now() - Duration::from_secs(1);
                 update::download(
                     &r,
@@ -2635,6 +2667,9 @@ static STORAGE_RO_SHOWN: std::sync::Mutex<Option<String>> = std::sync::Mutex::ne
 fn vm_panel(connected: &mut bool) {
     match client::get_background("/info") {
         Ok(info) => {
+            if !*connected {
+                sync_update_auto_pref();
+            }
             *connected = true;
             let awake = info["KiriVmAwake"].as_bool().unwrap_or(false);
             let stopped = !awake && info["KiriStopped"] == true;
@@ -3541,6 +3576,7 @@ fn ready_background(tx: &Sender<Cmd>, autostart: bool) {
         fonts_event();
     });
     emit(serde_json::json!({"type": "prefs", "prefs": prefs()}).to_string());
+    sync_update_auto_pref();
     // KIRI_STAR_PROMPT (star.rs) asks for a star now, asked before or not (for testing).
     if let Some(hook) = crate::star::hook() {
         std::thread::spawn(move || {

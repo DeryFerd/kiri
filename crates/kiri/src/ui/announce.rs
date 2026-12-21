@@ -142,7 +142,7 @@ pub(crate) fn after_update(release: Option<Release>) {
     if super::prefs()["announceSeen"].as_str() == Some(current) {
         return;
     }
-    let Some(mut r) = release.or_else(|| crate::update::latest().ok()) else {
+    let Some(mut r) = release.or_else(|| crate::update::latest_with_role(crate::update::UpdateClient::Ui).ok()) else {
         return;
     };
     if r.version != current || r.announce.is_none() {

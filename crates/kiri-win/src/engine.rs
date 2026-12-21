@@ -2905,7 +2905,7 @@ fn forge_check() {
 /// Checks for a standalone `kiri-forge` update in the background without waking
 /// a stopped engine or emitting transient errors on startup.
 pub fn forge_check_bg(manual: bool) {
-    if !manual && (prefs()["updateAuto"] == false || crate::serve::is_stopped()) {
+    if !manual && (prefs()["updateAuto"] == false || crate::update::no_update_check_env() || crate::serve::is_stopped()) {
         return;
     }
     if let Ok(mut v) = client::get_background("/kiri/builder/check") {

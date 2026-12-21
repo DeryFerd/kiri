@@ -391,13 +391,56 @@ fn stage_dir() -> io::Result<PathBuf> {
     Ok(private_kiri_dir()?.join("updates"))
 }
 
+/// Identifies which component initiated a Windows update feed request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateClient {
+    Ui,
+    Daemon,
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn user_agent_for(role: UpdateClient) -> String {
+    match role {
+        UpdateClient::Ui => format!("kiri-win/{CURRENT} (ui)"),
+        UpdateClient::Daemon => format!("kiri-win/{CURRENT} (daemon)"),
+    }
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn no_update_check_env() -> bool {
+    std::env::var("KIRI_NO_UPDATE_CHECK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn background_auto_check_allowed(
+    version: &str,
+    has_override_url: bool,
+    no_update_check: bool,
+    update_auto_disabled: bool,
+) -> bool {
+    if no_update_check || update_auto_disabled {
+        return false;
+    }
+    if !has_override_url && (version == "0.0.0" || is_test_build(version)) {
+        return false;
+    }
+    true
+}
+
 /// curl.exe, part of Windows: kiri-win has no HTTPS client of its own.
 #[cfg(windows)]
 fn curl() -> Command {
+    curl_with_role(UpdateClient::Ui)
+}
+
+#[cfg(windows)]
+fn curl_with_role(role: UpdateClient) -> Command {
     let mut c = crate::win::tool("curl.exe");
     std::os::windows::process::CommandExt::creation_flags(&mut c, CREATE_NO_WINDOW);
     c.stdin(Stdio::null());
-    c.arg("-A").arg(format!("kiri-win/{CURRENT}"));
+    c.arg("-A").arg(user_agent_for(role));
     // Redirects stay on HTTPS too: by default curl follows one down to HTTP.
     c.args(["--proto", if cfg!(debug_assertions) { "=https,file" } else { "=https" }, "--proto-redir", "=https"]);
     c
@@ -418,11 +461,16 @@ fn custom_feed_url() -> Option<String> {
 
 #[cfg(windows)]
 pub fn latest() -> io::Result<Release> {
+    latest_with_role(UpdateClient::Ui)
+}
+
+#[cfg(windows)]
+pub fn latest_with_role(role: UpdateClient) -> io::Result<Release> {
     let custom = custom_feed_url();
     let is_custom = custom.is_some();
     let url = custom.as_deref().unwrap_or(FEED);
     allowed_feed_url(url, is_custom)?;
-    let out = curl().args(["-fsSL", "--max-time", "20", "--max-filesize", "65536", "--"]).arg(url).output()?;
+    let out = curl_with_role(role).args(["-fsSL", "--max-time", "20", "--max-filesize", "65536", "--"]).arg(url).output()?;
     if !out.status.success() {
         return Err(io::Error::other(crate::update_err::format_curl_error(
             url,
@@ -1224,11 +1272,12 @@ fn feed_check(manual: bool) {
         emit(with_away(json!({"type": "updateready", "version": v}), away));
         return;
     }
-    if !manual && crate::engine::prefs()["updateAuto"] == false {
+    if !manual && (crate::engine::prefs()["updateAuto"] == false || no_update_check_env()) {
         return;
     }
     recheck::checked();
-    match latest() {
+    let role = if manual || crate::app::accepts_eval() { UpdateClient::Ui } else { UpdateClient::Daemon };
+    match latest_with_role(role) {
         Ok(mut r) if newer(&r.version, CURRENT) => {
             crate::announce::prepare(&mut r);
             update_state("available", Some(&r.version), None);
@@ -1248,6 +1297,29 @@ fn feed_check(manual: bool) {
             }
         }
     }
+}
+
+/// Starts background 6-hour update checks for `--background` tray/daemon launches.
+#[cfg(windows)]
+pub fn start_background_recheck() {
+    crate::win::spawn_logged("kiri-bg-update-check", || {
+        std::thread::sleep(Duration::from_secs(30));
+        let has_override = custom_feed_url().is_some();
+        let disabled = crate::engine::prefs()["updateAuto"] == false;
+        if background_auto_check_allowed(CURRENT, has_override, no_update_check_env(), disabled) {
+            feed_check(false);
+        }
+        recheck::start(|| {
+            let disabled = crate::engine::prefs()["updateAuto"] == false;
+            let no_env = no_update_check_env();
+            if background_auto_check_allowed(CURRENT, custom_feed_url().is_some(), no_env, disabled) {
+                feed_check(false);
+            }
+            if !no_env && !disabled {
+                crate::engine::forge_check_bg(false);
+            }
+        });
+    });
 }
 
 #[cfg(windows)]
@@ -1700,5 +1772,23 @@ mod tests {
             crate::update_err::format_curl_error(feed, Some(60), b"curl: (60) SSL certificate problem: unable to get local issuer certificate", "fallback"),
             "curl: (60) SSL certificate problem: unable to get local issuer certificate"
         );
+    }
+
+    #[test]
+    fn user_agent_and_background_gate() {
+        let v = super::CURRENT;
+        assert_eq!(super::user_agent_for(super::UpdateClient::Ui), format!("kiri-win/{v} (ui)"));
+        assert_eq!(super::user_agent_for(super::UpdateClient::Daemon), format!("kiri-win/{v} (daemon)"));
+
+        use super::background_auto_check_allowed;
+        assert!(background_auto_check_allowed("0.3.3", false, false, false));
+        assert!(!background_auto_check_allowed("0.3.3", false, true, false));
+        assert!(!background_auto_check_allowed("0.3.3", false, false, true));
+        assert!(!background_auto_check_allowed("0.0.0", false, false, false));
+        assert!(!background_auto_check_allowed("0.3.4-rc.1", false, false, false));
+        assert!(!background_auto_check_allowed("0.3.4-dev.1", false, false, false));
+        assert!(background_auto_check_allowed("0.0.0", true, false, false));
+        assert!(background_auto_check_allowed("0.3.4-rc.1", true, false, false));
+        assert!(!background_auto_check_allowed("0.3.3", true, true, false));
     }
 }

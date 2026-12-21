@@ -237,6 +237,7 @@ fn wsl_may(method: &str, path: &str) -> bool {
             | ("POST", "/kiri/win-ports")
             | ("PUT", "/kiri/roots/host")
             | ("POST", "/kiri/wsl")
+            | ("PUT", "/kiri/update-auto")
     )
 }
 
@@ -333,6 +334,7 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         // Settings → Resources → WSL integration: per-distro sockets in /mnt/wsl/kiri.
         ("GET", "/kiri/wsl") => return reply(w, Ok(super::wsl_report()), 200),
         ("POST", "/kiri/wsl") => return reply(w, set_wsl(req, caller), 200),
+        ("PUT", "/kiri/update-auto") => return reply(w, set_update_auto(req), 200),
         // USB passthrough (macOS: the root helper `kiri usb serve` connects here).
         #[cfg(target_os = "macos")]
         ("POST", "/kiri/usb") => return super::usb::attach(req, engine, w, r),
@@ -1856,6 +1858,15 @@ fn set_wsl(req: &Request, caller: &Caller) -> Result<Value, Error> {
     }
     super::sync_wsl_sockets(&distros).map_err(Error::Io)?;
     Ok(super::wsl_report())
+}
+
+fn set_update_auto(req: &Request) -> Result<Value, Error> {
+    let body: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
+    let enabled = body["enabled"]
+        .as_bool()
+        .ok_or_else(|| Error::BadRequest("enabled must be a boolean".into()))?;
+    crate::update::write_update_auto_pref(enabled).map_err(Error::Io)?;
+    Ok(json!({"enabled": enabled}))
 }
 
 fn set_resources(req: &Request) -> Result<(), Error> {
