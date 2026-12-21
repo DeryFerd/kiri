@@ -1,0 +1,43 @@
+# Header: Refuse setxattr and removexattr for system.posix_acl_access and
+# system.posix_acl_default with EOPNOTSUPP on macOS virtiofs (caller_owner)
+# bind mounts (#1513).
+#
+# Apple's Virtualization.framework virtiofs server does not negotiate
+# FUSE_POSIX_ACL, so the guest kernel does not set SB_POSIXACL and forwards
+# system.posix_acl_* writes as ordinary xattrs. Apple's server stores them
+# without updating the file's mode bits. GNU coreutils (cp -p, cp -a, mv
+# across filesystems) and GNU sed -i call setxattr("system.posix_acl_access")
+# via gnulib's set_permissions() and only fall back to fchmod() when that
+# fails with EOPNOTSUPP, so copied and in-place-edited files stayed at their
+# 0700/0600 creation modes and lost their executable bits.
+#
+# Patch 0020 already returns -EOPNOTSUPP from fuse_getxattr() for
+# system.posix_acl_access and system.posix_acl_default on caller_owner mounts;
+# matching that in fuse_setxattr() and fuse_removexattr() makes gnulib fall
+# back to fchmod() and stops storing inert POSIX ACL xattrs on macOS files.
+--- a/fs/fuse/xattr.c
++++ b/fs/fuse/xattr.c
+@@ -22,6 +22,11 @@
+ 	if (fm->fc->no_setxattr)
+ 		return -EOPNOTSUPP;
+ 
++	if (fm->fc->caller_owner &&
++	    (!strcmp(name, "system.posix_acl_access") ||
++	     !strcmp(name, "system.posix_acl_default")))
++		return -EOPNOTSUPP;
++
+ 	memset(&inarg, 0, sizeof(inarg));
+ 	inarg.size = size;
+ 	inarg.flags = flags;
+@@ -214,6 +219,11 @@
+ 	if (fm->fc->no_removexattr)
+ 		return -EOPNOTSUPP;
+ 
++	if (fm->fc->caller_owner &&
++	    (!strcmp(name, "system.posix_acl_access") ||
++	     !strcmp(name, "system.posix_acl_default")))
++		return -EOPNOTSUPP;
++
+ 	args.opcode = FUSE_REMOVEXATTR;
+ 	args.nodeid = get_node_id(inode);
+ 	args.in_numargs = 2;

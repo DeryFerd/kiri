@@ -1572,6 +1572,49 @@ print(\"sync=%d:%d->%d:%d\" % (s2.st_uid, s2.st_gid, s3.st_uid, s3.st_gid))")
   rm -rf "$BIND/ka"
   echo "$out $sync"
 '
+# Apple's virtiofs server does not negotiate FUSE_POSIX_ACL, so forwarding
+# system.posix_acl_* writes stored inert xattrs without updating file modes;
+# GNU cp -p / cp -a / sed -i then left files at 0700/0600 instead of falling
+# back to fchmod (guest/kernel/patches/0022, #1513).
+only mac t bind-no-posix-acl-xattr "set_acc=EOPNOTSUPP set_def=EOPNOTSUPP rm_acc=EOPNOTSUPP rm_def=EOPNOTSUPP user=ok clean=yes gnu=755:755:755:644" env D="$D" BIND="$BIND" bash -c '
+  mkdir -p "$BIND/acl"
+  out=$($D run --rm -v "$BIND/acl:/w" python:3.13-alpine python3 -c "
+import errno, os, struct
+p = \"/w/a.sh\"
+d = \"/w/d\"
+with open(p, \"wb\") as f:
+    f.write(b\"#!/bin/sh\\n\")
+os.chmod(p, 0o755)
+os.mkdir(d)
+# Minimal v2 POSIX ACL (USER_OBJ rwx, GROUP_OBJ r-x, OTHER r-x) as gnulib writes.
+acl = struct.pack(\"<I HHI HHI HHI\", 2, 0x01, 7, 0xffffffff, 0x04, 5, 0xffffffff, 0x20, 5, 0xffffffff)
+def check(fn):
+    try:
+        fn()
+        return \"OK\"
+    except OSError as e:
+        return \"EOPNOTSUPP\" if e.errno == errno.EOPNOTSUPP else f\"ERR_{e.errno}\"
+sa = check(lambda: os.setxattr(p, \"system.posix_acl_access\", acl))
+sd = check(lambda: os.setxattr(d, \"system.posix_acl_default\", acl))
+ra = check(lambda: os.removexattr(p, \"system.posix_acl_access\"))
+rd = check(lambda: os.removexattr(d, \"system.posix_acl_default\"))
+os.setxattr(p, \"user.kiri_acl_keep\", b\"yes\")
+uok = \"ok\" if os.getxattr(p, \"user.kiri_acl_keep\") == b\"yes\" else \"bad\"
+lx = os.listxattr(p) + os.listxattr(d)
+clean = \"yes\" if not any(x.startswith(\"system.posix_acl_\") for x in lx) else \"no\"
+print(f\"set_acc={sa} set_def={sd} rm_acc={ra} rm_def={rd} user={uok} clean={clean}\")
+")
+  gnu=$($D run --rm -v "$BIND/acl:/w" valkey/valkey sh -eu -c "
+printf \"#!/bin/sh\\necho hi\\n\" > /w/src.sh && chmod 755 /w/src.sh
+printf \"hello\\n\" > /w/f.txt && chmod 644 /w/f.txt
+cp -p /w/src.sh /w/cp-p.sh
+cp -a /w/src.sh /w/cp-a.sh
+sed -i s/hello/world/ /w/f.txt
+printf \"%s:%s:%s:%s\" \$(stat -c %a /w/src.sh) \$(stat -c %a /w/cp-p.sh) \$(stat -c %a /w/cp-a.sh) \$(stat -c %a /w/f.txt)
+")
+  rm -rf "$BIND/acl"
+  echo "$out gnu=$gnu"
+'
 # On an exFAT volume, opening an existing file with O_TRUNC overwrites it: it
 # used to empty the file and then fail with ESTALE (guest/kernel/patches/0012,
 # #1185). The volume is a RAM disk. Apple's virtiofs server keeps files on it
