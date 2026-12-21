@@ -180,6 +180,80 @@ pub fn refused_fs(name: &str) -> bool {
     matches!(n.as_str(), "fat" | "fat32" | "exfat" | "msdos" | "vfat")
 }
 
+/// Win32 file-attribute bits that prevent WSL 2 from mounting `ext4.vhdx`
+/// reliably read-write (NTFS compression or EFS encryption, #1436).
+pub(crate) const WIN_ATTR_COMPRESSED: u32 = 0x0000_0800;
+pub(crate) const WIN_ATTR_ENCRYPTED: u32 = 0x0000_4000;
+pub(crate) const WIN_ATTR_INVALID: u32 = u32::MAX;
+
+/// Whether Win32 `GetFileAttributesW` reports NTFS compression on a folder.
+pub(crate) fn is_ntfs_compressed(attrs: u32) -> bool {
+    attrs != WIN_ATTR_INVALID && (attrs & WIN_ATTR_COMPRESSED) != 0
+}
+
+/// Rejects EFS-encrypted folders before moving/creating `ext4.vhdx`: WSL 2
+/// cannot mount an EFS-encrypted VHDX read-write (#1436).
+pub(crate) fn check_target_attributes(attrs: u32, path: &Path) -> Result<(), String> {
+    if attrs != WIN_ATTR_INVALID && (attrs & WIN_ATTR_ENCRYPTED) != 0 {
+        return Err(format!(
+            "{} has Windows encryption (EFS) enabled: WSL 2's virtual disk cannot run in an encrypted folder. Choose an unencrypted folder or turn off encryption on it",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// BusyBox shell snippet run inside WSL to stop `/usr/local/bin/kiri daemon`
+/// cleanly and flush ext4 before `wsl --terminate` (#1436). Uses `[k]iri` in
+/// `pgrep -f` / `pkill -f` so the `sh -c` wrapper never matches or kills itself.
+pub(crate) const STOP_AND_SYNC_SCRIPT: &str = "if pgrep -f '/usr/local/bin/[k]iri daemon' >/dev/null 2>&1; then pkill -TERM -f '/usr/local/bin/[k]iri daemon' || true; i=0; while pgrep -f '/usr/local/bin/[k]iri daemon' >/dev/null 2>&1; do [ \"$i\" -ge 300 ] && { echo 'kiri daemon did not stop in 30 s' >&2; exit 1; }; sleep 0.1; i=$((i + 1)); done; fi; sync && sync";
+
+/// Whether `run_move` must verify exclusive `ext4.vhdx` unlock before moving
+/// or unregistering the WSL distro. Normal moves always require it; fresh or
+/// missing-marker moves still require it whenever `ext4.vhdx` exists on disk.
+pub(crate) fn move_unlock_required(is_unavail: bool, fresh: bool, has_vhdx: bool) -> bool {
+    (!is_unavail && !fresh) || has_vhdx
+}
+
+/// Checks whether `distro` appears in `wsl.exe --list --quiet --running`
+/// output (UTF-16LE or UTF-8), case-insensitively (#1436).
+pub(crate) fn distro_in_wsl_list(bytes: &[u8], distro: &str) -> bool {
+    crate::wslsync::wsl_text(bytes)
+        .lines()
+        .map(|l| l.trim().trim_matches('\u{feff}').trim())
+        .any(|name| !name.is_empty() && name.eq_ignore_ascii_case(distro))
+}
+
+/// Ensures `target` is readable, unencrypted, and not NTFS-compressed, running
+/// `uncompress` (e.g. `compact.exe /u`) if compressed and verifying the attribute
+/// cleared. Any attribute read failure or uncompress error is propagated (#1436).
+pub(crate) fn ensure_uncompressed_with(
+    target: &Path,
+    mut get_attrs: impl FnMut(&Path) -> u32,
+    uncompress: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let attrs = get_attrs(target);
+    if attrs == WIN_ATTR_INVALID {
+        return Err(io::Error::other(format!(
+            "could not read Windows folder attributes for {}",
+            target.display()
+        )));
+    }
+    check_target_attributes(attrs, target).map_err(io::Error::other)?;
+    if !is_ntfs_compressed(attrs) {
+        return Ok(());
+    }
+    uncompress(target)?;
+    let after = get_attrs(target);
+    if after == WIN_ATTR_INVALID || is_ntfs_compressed(after) {
+        return Err(io::Error::other(format!(
+            "{} has NTFS compression enabled and could not be uncompressed; WSL 2's virtual disk cannot run reliably in a compressed folder",
+            target.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Margin kept free beside the data: 10% plus 1 GB.
 pub fn headroom(bytes: u64) -> u64 {
     bytes / 10 + 1_000_000_000
@@ -566,6 +640,51 @@ pub(crate) fn wait_for_vhdx_unlock(
     false
 }
 
+/// Quiesces WSL (`stop_and_sync` -> `terminate` -> `wait_for_vhdx_unlock` with
+/// `shutdown` fallback when our distro was running) before moving or compacting
+/// `ext4.vhdx`, so ext4's journal is cleanly flushed and `vmwp.exe` releases
+/// the VHDX before `wsl --manage --move`, `--export`, or `diskpart` touches it
+/// (#1436). When `distro_running` is false, never boots WSL or runs global
+/// `wsl --shutdown` for an unrelated external lock.
+pub(crate) fn quiesce_and_unlock_vhdx(
+    distro_running: bool,
+    require_unlock: bool,
+    stop_and_sync: impl FnOnce() -> io::Result<()>,
+    terminate: impl FnOnce(),
+    mut is_unlocked: impl FnMut() -> bool,
+    mut sleep: impl FnMut(std::time::Duration),
+    shutdown_wsl: impl FnOnce(),
+) -> io::Result<()> {
+    if distro_running {
+        stop_and_sync()?;
+        terminate();
+    }
+    if !require_unlock {
+        return Ok(());
+    }
+    let unlocked = if distro_running {
+        wait_for_vhdx_unlock(is_unlocked, sleep, shutdown_wsl)
+    } else {
+        let mut ok = false;
+        for attempt in 0..5 {
+            if is_unlocked() {
+                ok = true;
+                break;
+            }
+            if attempt < 4 {
+                sleep(std::time::Duration::from_millis(200));
+            }
+        }
+        ok
+    };
+    if !unlocked {
+        return Err(io::Error::other(
+            "Kiri's WSL2 disk (ext4.vhdx) is still in use by another process; close any app using it or run `wsl --shutdown` in PowerShell and try again",
+        ));
+    }
+    Ok(())
+}
+
 fn format_gb(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / 1e9)
 }
@@ -925,6 +1044,64 @@ mod imp {
         probe_writable_in(dir, creates_subdir)
     }
 
+    fn path_attributes(path: &Path) -> u32 {
+        use windows_sys::Win32::Storage::FileSystem::GetFileAttributesW;
+        let w = wide(path);
+        // SAFETY: `w` is NUL-terminated UTF-16.
+        unsafe { GetFileAttributesW(w.as_ptr()) }
+    }
+
+    /// Rejects EFS-encrypted ancestors up front and, once `target` exists,
+    /// clears NTFS compression on `target` (`compact.exe /u`) so WSL 2 never
+    /// creates a compressed `ext4.vhdx` that mounts read-only (#1436).
+    fn check_target_encryption(target: &Path) -> Result<(), String> {
+        let Some(near) = target.ancestors().find(|p| p.is_dir()) else {
+            return Ok(());
+        };
+        check_target_attributes(path_attributes(near), near)
+    }
+
+    fn ensure_uncompressed_dir(target: &Path) -> io::Result<()> {
+        ensure_uncompressed_with(target, path_attributes, |dir| {
+            let mut cmd = crate::win::tool("compact.exe");
+            cmd.creation_flags(CREATE_NO_WINDOW).args([std::ffi::OsStr::new("/u"), dir.as_os_str()]);
+            let out = cmd.output()?;
+            if !out.status.success() {
+                let text = oem_decode(&out.stderr);
+                let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("compact.exe /u failed");
+                return Err(io::Error::other(format!("{}: {line}", dir.display())));
+            }
+            Ok(())
+        })
+    }
+
+    /// Checks whether `distro` is currently listed as running by WSL so we
+    /// never boot a stopped distro or trigger a global `wsl --shutdown` for an
+    /// unrelated external file lock (#1436).
+    fn wsl_distro_running(distro: &str) -> bool {
+        let mut cmd = crate::win::tool("wsl.exe");
+        cmd.creation_flags(CREATE_NO_WINDOW).args(["--list", "--quiet", "--running"]);
+        cmd.output().ok().filter(|o| o.status.success()).is_some_and(|o| distro_in_wsl_list(&o.stdout, distro))
+    }
+
+    /// Stops Kiri's daemon cleanly inside WSL (matching `kiri-start`'s daemon
+    /// match) and flushes ext4 before `wsl --terminate` so `ext4.vhdx` is
+    /// never left with a dirty journal (#1436). Propagates errors so we never
+    /// forcibly terminate a distro whose daemon refused to stop or sync.
+    fn sync_and_stop_wsl_daemon(distro: &str) -> io::Result<()> {
+        wsl_run(&[
+            std::ffi::OsStr::new("-d"),
+            std::ffi::OsStr::new(distro),
+            std::ffi::OsStr::new("-u"),
+            std::ffi::OsStr::new("root"),
+            std::ffi::OsStr::new("--"),
+            std::ffi::OsStr::new("sh"),
+            std::ffi::OsStr::new("-c"),
+            std::ffi::OsStr::new(STOP_AND_SYNC_SCRIPT),
+        ])?;
+        Ok(())
+    }
+
     pub fn report() -> Value {
         let default = default_root();
         let choice = read();
@@ -979,7 +1156,9 @@ mod imp {
         };
         let is_unavail = unavailable().is_some();
         let used = if is_unavail || fresh { 0 } else { dir_size(&current) };
-        match validate_target(&current, &target_str, used, !is_unavail && !fresh, fs_name, free_space, probe_writable) {
+        match validate_target(&current, &target_str, used, !is_unavail && !fresh, fs_name, free_space, probe_writable)
+            .and_then(|c| check_target_encryption(Path::new(&target_str)).map(|()| c))
+        {
             Ok(c) => emit(json!({"type": "storagecheck", "path": target_str, "needed": c.needed, "free": c.free, "replaces": c.replaces, "reset": reset}).to_string()),
             Err(e) => emit(json!({"type": "storagecheck", "path": target_str, "error": e, "reset": reset}).to_string()),
         }
@@ -1022,7 +1201,9 @@ mod imp {
         };
         let is_unavail = unavailable().is_some();
         let used = if is_unavail || fresh { 0 } else { dir_size(&current) };
-        if let Err(e) = validate_target(&current, &target_str, used, !is_unavail && !fresh, fs_name, free_space, probe_writable) {
+        if let Err(e) = validate_target(&current, &target_str, used, !is_unavail && !fresh, fs_name, free_space, probe_writable)
+            .and_then(|_| check_target_encryption(Path::new(&target_str)))
+        {
             emit(notice("error", &e));
             emit_report();
             return;
@@ -1046,6 +1227,29 @@ mod imp {
         emit_report();
 
         let result = (|| -> io::Result<Vec<String>> {
+            // Prepare and verify the target folder (EFS / NTFS compression)
+            // BEFORE stopping running containers or quiescing WSL, removing a
+            // newly created directory if preparation fails (#1436).
+            let target_existed = target.exists();
+            fs::create_dir_all(&target)?;
+            if let Err(e) = ensure_uncompressed_dir(&target) {
+                if !target_existed {
+                    let _ = fs::remove_dir(&target);
+                }
+                return Err(e);
+            }
+            let current_vhdx = current.join("ext4.vhdx");
+            let has_vhdx = current_vhdx.is_file();
+            if !is_unavail && !fresh && !has_vhdx {
+                if !target_existed {
+                    let _ = fs::remove_dir(&target);
+                }
+                return Err(io::Error::other(format!(
+                    "Kiri's WSL2 disk ({}) was not found",
+                    current_vhdx.display()
+                )));
+            }
+
             // Query running containers and park the daemon (`POST /kiri/sleep`,
             // NOT `POST /kiri/stop` which marks Kiri permanently stopped on
             // both the daemon and `serve.rs`'s `on_external_stop` gate) BEFORE
@@ -1064,8 +1268,22 @@ mod imp {
             };
             let pipe_guard = GATE.block_pipe();
             crate::serve::renew_bridge();
-            let _ = wsl_run(&[std::ffi::OsStr::new("--terminate"), std::ffi::OsStr::new(&distro)]);
-            fs::create_dir_all(&target)?;
+            let distro_running = (!is_unavail || has_vhdx) && wsl_distro_running(&distro);
+            let require_unlock = move_unlock_required(is_unavail, fresh, has_vhdx);
+            quiesce_and_unlock_vhdx(
+                distro_running,
+                require_unlock,
+                || sync_and_stop_wsl_daemon(&distro),
+                || {
+                    let _ = wsl_run(&[std::ffi::OsStr::new("--terminate"), std::ffi::OsStr::new(&distro)]);
+                },
+                || vhdx_exclusively_unlocked(&current_vhdx),
+                std::thread::sleep,
+                || {
+                    crate::serve::log("storage move: ext4.vhdx still held after wsl --terminate; running wsl --shutdown");
+                    let _ = wsl_run(&[std::ffi::OsStr::new("--shutdown")]);
+                },
+            )?;
 
             if is_unavail || fresh {
                 set_phase("switching", 0, 0);
@@ -1767,17 +1985,20 @@ mod imp {
                                 Some(std::time::Duration::from_secs(10)),
                             );
                         }
-                        // 1. Discard freed ext4 blocks inside WSL.
-                        let _ = wsl_run(&[
-                            std::ffi::OsStr::new("-d"),
-                            std::ffi::OsStr::new(&distro),
-                            std::ffi::OsStr::new("-u"),
-                            std::ffi::OsStr::new("root"),
-                            std::ffi::OsStr::new("--"),
-                            std::ffi::OsStr::new("sh"),
-                            std::ffi::OsStr::new("-c"),
-                            std::ffi::OsStr::new("fstrim /var/lib/kiri 2>/dev/null || true; fstrim / 2>/dev/null || true"),
-                        ]);
+                        // 1. Discard freed ext4 blocks inside WSL (only if already running,
+                        // so reclaim never boots a stopped distro).
+                        if wsl_distro_running(&distro) {
+                            let _ = wsl_run(&[
+                                std::ffi::OsStr::new("-d"),
+                                std::ffi::OsStr::new(&distro),
+                                std::ffi::OsStr::new("-u"),
+                                std::ffi::OsStr::new("root"),
+                                std::ffi::OsStr::new("--"),
+                                std::ffi::OsStr::new("sh"),
+                                std::ffi::OsStr::new("-c"),
+                                std::ffi::OsStr::new("fstrim /var/lib/kiri 2>/dev/null || true; fstrim / 2>/dev/null || true"),
+                            ]);
+                        }
                     },
                     || {
                         let running: Vec<String> = if crate::client::alive_quick() {
@@ -1795,8 +2016,14 @@ mod imp {
                         }
                         let pipe_guard = GATE.block_pipe();
                         crate::serve::renew_bridge();
-                        let _ = wsl_run(&[std::ffi::OsStr::new("--terminate"), std::ffi::OsStr::new(&distro)]);
-                        if !wait_for_vhdx_unlock(
+                        let mut compact_err = None;
+                        if let Err(e) = quiesce_and_unlock_vhdx(
+                            wsl_distro_running(&distro),
+                            true,
+                            || sync_and_stop_wsl_daemon(&distro),
+                            || {
+                                let _ = wsl_run(&[std::ffi::OsStr::new("--terminate"), std::ffi::OsStr::new(&distro)]);
+                            },
                             || vhdx_exclusively_unlocked(&vhdx),
                             std::thread::sleep,
                             || {
@@ -1804,10 +2031,9 @@ mod imp {
                                 let _ = wsl_run(&[std::ffi::OsStr::new("--shutdown")]);
                             },
                         ) {
-                            crate::serve::log("storage reclaim: ext4.vhdx remained locked after wsl --shutdown wait");
-                        }
-                        let mut compact_err = None;
-                        if let Err(e) = compact_vhdx(&vhdx) {
+                            crate::serve::log(&format!("storage reclaim quiesce/unlock failed: {e}"));
+                            compact_err = Some(e.to_string());
+                        } else if let Err(e) = compact_vhdx(&vhdx) {
                             crate::serve::log(&format!("storage reclaim compact failed: {e}"));
                             compact_err = Some(e.to_string());
                         }
@@ -2471,5 +2697,152 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn move_quiesces_wsl_and_refuses_locked_vhdx() {
+        use std::cell::{Cell, RefCell};
+        // Running distro: sync-stop -> terminate -> poll until unlocked (no shutdown).
+        let steps = RefCell::new(Vec::new());
+        let polls = Cell::new(0usize);
+        quiesce_and_unlock_vhdx(
+            true,
+            true,
+            || {
+                steps.borrow_mut().push("sync-stop");
+                Ok(())
+            },
+            || steps.borrow_mut().push("terminate"),
+            || {
+                let n = polls.get() + 1;
+                polls.set(n);
+                n >= 3
+            },
+            |_| {},
+            || steps.borrow_mut().push("shutdown"),
+        )
+        .unwrap();
+        assert_eq!(*steps.borrow(), ["sync-stop", "terminate"]);
+
+        // Sync/stop failure aborts BEFORE terminate or shutdown so dirty ext4 is never killed.
+        let steps_err = RefCell::new(Vec::new());
+        let err = quiesce_and_unlock_vhdx(
+            true,
+            true,
+            || {
+                steps_err.borrow_mut().push("sync-stop");
+                Err(io::Error::other("kiri daemon did not stop in 30 s"))
+            },
+            || steps_err.borrow_mut().push("terminate"),
+            || true,
+            |_| {},
+            || steps_err.borrow_mut().push("shutdown"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("did not stop"), "unexpected error: {err}");
+        assert_eq!(*steps_err.borrow(), ["sync-stop"]);
+
+        // If VHDX remains locked after terminate on a running distro, falls back to shutdown.
+        let steps2 = RefCell::new(Vec::new());
+        let shutdown_ran = Cell::new(false);
+        quiesce_and_unlock_vhdx(
+            true,
+            true,
+            || {
+                steps2.borrow_mut().push("sync-stop");
+                Ok(())
+            },
+            || steps2.borrow_mut().push("terminate"),
+            || shutdown_ran.get(),
+            |_| {},
+            || {
+                shutdown_ran.set(true);
+                steps2.borrow_mut().push("shutdown");
+            },
+        )
+        .unwrap();
+        assert_eq!(*steps2.borrow(), ["sync-stop", "terminate", "shutdown"]);
+
+        // Stopped distro with external lock: never boots WSL or calls global wsl --shutdown,
+        // and still refuses the move/compact (#1436).
+        let steps_ext = RefCell::new(Vec::new());
+        let err = quiesce_and_unlock_vhdx(
+            false,
+            true,
+            || {
+                steps_ext.borrow_mut().push("sync-stop");
+                Ok(())
+            },
+            || steps_ext.borrow_mut().push("terminate"),
+            || false,
+            |_| {},
+            || steps_ext.borrow_mut().push("shutdown"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("ext4.vhdx"), "unexpected error: {err}");
+        assert!(steps_ext.borrow().is_empty(), "stopped distro must not run sync-stop/terminate/shutdown");
+
+        // Unavailable drive (require_unlock=false) succeeds without VHDX unlock.
+        quiesce_and_unlock_vhdx(false, false, || Ok(()), || {}, || false, |_| {}, || {}).unwrap();
+
+        // Stop-and-sync script avoids matching its own `sh -c` process via `[k]iri`
+        // and flushes ext4 with `sync && sync`.
+        assert!(STOP_AND_SYNC_SCRIPT.contains("/usr/local/bin/[k]iri daemon"));
+        assert!(!STOP_AND_SYNC_SCRIPT.contains("/usr/local/bin/kiri daemon"));
+        assert!(STOP_AND_SYNC_SCRIPT.contains("sync && sync"));
+
+        // Unlock gating: normal moves always require unlock; missing-marker/fresh
+        // moves still require unlock whenever ext4.vhdx exists on disk.
+        assert!(move_unlock_required(false, false, true));
+        assert!(move_unlock_required(false, false, false));
+        assert!(move_unlock_required(false, true, true));
+        assert!(move_unlock_required(true, true, true));
+        assert!(!move_unlock_required(true, true, false));
+        assert!(!move_unlock_required(false, true, false));
+
+        // Running-distro parser handles UTF-16LE with BOM and case-insensitive matching.
+        let utf16: Vec<u8> = std::iter::once(0xFEFFu16)
+            .chain("Ubuntu\r\nKiri\r\n".encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert!(distro_in_wsl_list(&utf16, "kiri"));
+        assert!(distro_in_wsl_list(&utf16, "KIRI"));
+        assert!(!distro_in_wsl_list(&utf16, "Debian"));
+
+        // Target attribute & uncompression error paths.
+        assert!(check_target_attributes(0, Path::new(r"D:\Kiri")).is_ok());
+        let enc_err = check_target_attributes(WIN_ATTR_ENCRYPTED, Path::new(r"D:\Kiri")).unwrap_err();
+        assert!(enc_err.contains("EFS"), "expected EFS refusal: {enc_err}");
+        assert!(is_ntfs_compressed(WIN_ATTR_COMPRESSED));
+        assert!(!is_ntfs_compressed(0));
+        assert!(!is_ntfs_compressed(WIN_ATTR_INVALID));
+
+        // Invalid attribute read is refused rather than silently accepted.
+        let inv_err = ensure_uncompressed_with(Path::new(r"D:\Kiri"), |_| WIN_ATTR_INVALID, |_| Ok(())).unwrap_err();
+        assert!(inv_err.to_string().contains("attributes"), "unexpected error: {inv_err}");
+
+        // compact.exe failure is propagated.
+        let cmp_err = ensure_uncompressed_with(
+            Path::new(r"D:\Kiri"),
+            |_| WIN_ATTR_COMPRESSED,
+            |_| Err(io::Error::other("compact.exe /u failed")),
+        )
+        .unwrap_err();
+        assert!(cmp_err.to_string().contains("compact.exe"), "unexpected error: {cmp_err}");
+
+        // Still compressed after compact.exe is refused; cleared attribute succeeds.
+        let still_err = ensure_uncompressed_with(Path::new(r"D:\Kiri"), |_| WIN_ATTR_COMPRESSED, |_| Ok(())).unwrap_err();
+        assert!(still_err.to_string().contains("NTFS compression"), "unexpected error: {still_err}");
+
+        let cleared = Cell::new(false);
+        ensure_uncompressed_with(
+            Path::new(r"D:\Kiri"),
+            |_| if cleared.get() { 0 } else { WIN_ATTR_COMPRESSED },
+            |_| {
+                cleared.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
     }
 }
