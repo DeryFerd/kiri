@@ -94,7 +94,7 @@ $exe = Join-Path $dir "kiri-win.exe"
 $bin = Join-Path $dir "bin"
 $plugins = Join-Path $bin "cli-plugins"
 $link = Join-Path ([Environment]::GetFolderPath("Startup")) "Kiri.lnk"
-$dockerConfig = Join-Path $env:USERPROFILE ".docker\config.json"
+$dockerConfig = Join-Path $(if ($env:DOCKER_CONFIG) { $env:DOCKER_CONFIG } else { "$env:USERPROFILE\.docker" }) "config.json"
 $elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
 # Kiri's bin on this user's PATH: last, so a docker CLI already installed
@@ -201,7 +201,21 @@ function Set-KiriPlugins([bool]$On) {
       $dstOurs = $dstExists -and (Test-KiriPluginOurs $dst $src $stamps[$name])
       if ($dstExists -and -not $dstOurs) {
         $stamps.Remove($name)
-        continue
+        # Kept only if docker can run it: one it can't (cut short, for another CPU)
+        # hides every other copy, and `docker buildx` is then no command (#1517).
+        # Continue: with Stop, what docker writes to stderr would end this script.
+        $dockerExe = (Join-Path $bin "docker.exe")
+        if (-not (Test-Path -LiteralPath $dockerExe -PathType Leaf)) { continue }
+        & { $ErrorActionPreference = "Continue"; & $dockerExe ($name -replace '^docker-|\.exe$') version 2>$null } | Out-Null
+        if ($LASTEXITCODE -eq 0) { continue }
+        $bak = "$dst.before-kiri"
+        if (Test-Path -LiteralPath $bak) {
+          $i = 1
+          while (Test-Path -LiteralPath "$bak.$i") { $i++ }
+          $bak = "$bak.$i"
+        }
+        Move-Item -LiteralPath $dst -Destination $bak
+        $dstExists = $false
       }
       $elsewhere = $sysDirs | ForEach-Object { Join-Path $_ $name } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
       if ($elsewhere) {

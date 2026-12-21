@@ -2071,6 +2071,76 @@ mod tests {
         }
     }
 
+    /// #1517: a docker-buildx.exe docker can't run, left in its cli-plugins
+    /// folder, was kept as another engine's, and `docker buildx create` then
+    /// ended setup with "unknown flag: --name". Kiri's goes in its place, one
+    /// that runs stays, and the folder is the one DOCKER_CONFIG names.
+    #[test]
+    fn a_plugin_docker_cannot_run_is_replaced_and_a_working_one_kept() {
+        use std::os::windows::process::CommandExt;
+        // A docker that can run any plugin in its config folder but a "broken" one,
+        // and says so on stderr as docker does.
+        const FAKE: &str = "@echo off\r\nset \"d=%DOCKER_CONFIG%\"\r\nif not defined d set \"d=%USERPROFILE%\\.docker\"\r\nfindstr broken \"%d%\\cli-plugins\\docker-%1.exe\" >nul || exit /b 0\r\necho docker: unknown command: docker %1 1>&2\r\nexit /b 1\r\n";
+        for (name, script, from, to, call) in [
+            ("setup-tools.ps1", include_str!("../../../contrib/windows/setup-tools.ps1"), "$extraDirs = @()", "$prev = $ErrorActionPreference", ""),
+            ("kiri.ps1", include_str!("../../../contrib/windows/kiri.ps1"), "function Set-KiriPlugins", "# A WSL distro's folder", "Set-KiriPlugins $true\n"),
+        ] {
+            let text = script.replace("\r\n", "\n").replace("(Join-Path $bin \"docker.exe\")", "$docker");
+            let config = text.lines().find(|l| l.starts_with("$dockerConfig =")).unwrap();
+            let helper = text.find("\nfunction Docker {").map_or("", |i| &text[i..i + text[i..].find("\n}\n").unwrap() + 3]);
+            let start = text.find(&format!("\n{from}")).unwrap();
+            let end = start + text[start..].find(&format!("\n{to}")).unwrap();
+            let root = std::env::temp_dir().join(format!("kiri-setup-plugins-{}-{name}", std::process::id()));
+            for custom in [false, true] {
+                let _ = std::fs::remove_dir_all(&root);
+                let ours = root.join("ours");
+                let home = root.join("home");
+                let docker_dir = if custom { root.join("custom") } else { home.join(".docker") };
+                let theirs = docker_dir.join("cli-plugins");
+                std::fs::create_dir_all(&ours).unwrap();
+                std::fs::create_dir_all(&theirs).unwrap();
+                for plugin in ["docker-compose.exe", "docker-buildx.exe"] {
+                    std::fs::write(ours.join(plugin), "kiri's").unwrap();
+                }
+                std::fs::write(theirs.join("docker-compose.exe"), "theirs").unwrap();
+                std::fs::write(theirs.join("docker-buildx.exe"), "broken").unwrap();
+                std::fs::write(theirs.join("docker-buildx.exe.before-kiri"), "earlier").unwrap();
+                let docker = root.join("docker.cmd");
+                std::fs::write(&docker, FAKE).unwrap();
+                let driver = root.join("driver.ps1");
+                std::fs::write(&driver, format!("param($plugins, $docker)\n$ErrorActionPreference = 'Stop'{helper}\n{config}{}\n{call}", &text[start..end])).unwrap();
+                let sys_modules = std::path::PathBuf::from(
+                    std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()),
+                )
+                .join(r"System32\WindowsPowerShell\v1.0\Modules");
+                let mut cmd = crate::win::tool("powershell.exe");
+                cmd.creation_flags(super::CREATE_NO_WINDOW)
+                    .stdin(std::process::Stdio::null())
+                    .args(crate::win::PS_FILE)
+                    .arg(&driver)
+                    .arg(&ours)
+                    .arg(&docker)
+                    .env("USERPROFILE", &home)
+                    .env("ProgramData", root.join("none"))
+                    .env("ProgramFiles", root.join("none"))
+                    .env("PSModulePath", &sys_modules)
+                    .env_remove("DOCKER_CONFIG");
+                if custom {
+                    cmd.env("DOCKER_CONFIG", &docker_dir);
+                }
+                let out = cmd.output().unwrap();
+                let case = format!("{name}, DOCKER_CONFIG {custom}");
+                assert!(out.status.success(), "{case}: {}", String::from_utf8_lossy(&out.stderr));
+                let read = |f: &str| std::fs::read_to_string(theirs.join(f)).unwrap_or_default();
+                assert_eq!(read("docker-buildx.exe"), "kiri's", "{case}: the broken plugin stayed");
+                assert_eq!(read("docker-buildx.exe.before-kiri"), "earlier", "{case}: earlier backup was overwritten");
+                assert_eq!(read("docker-buildx.exe.before-kiri.1"), "broken", "{case}: no copy of what was replaced");
+                assert_eq!(read("docker-compose.exe"), "theirs", "{case}: a working plugin was replaced");
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
     /// #1293: `kiri setup` leaves kiri-forge.exe and kfg.exe as hard links of
     /// kiri.exe, and Copy-Item onto a hard link of its own source failed, which
     /// stopped step 4 with "installing the Docker tools failed". Both scripts

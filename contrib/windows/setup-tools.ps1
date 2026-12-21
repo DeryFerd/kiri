@@ -76,7 +76,7 @@ function Copy-Multicall([string]$Source, [string]$Destination) {
 $dir = Join-Path $env:LOCALAPPDATA "Kiri"
 $bin = Join-Path $dir "bin"
 $plugins = Join-Path $bin "cli-plugins"
-$dockerConfig = Join-Path $env:USERPROFILE ".docker\config.json"
+$dockerConfig = Join-Path $(if ($env:DOCKER_CONFIG) { $env:DOCKER_CONFIG } else { "$env:USERPROFILE\.docker" }) "config.json"
 New-Item -ItemType Directory -Force $plugins | Out-Null
 # The MSI installs the bundle straight into %LOCALAPPDATA%\Kiri: nothing to copy then.
 $inPlace = (Resolve-Path $Bundle).Path.TrimEnd('\') -ieq $dir.TrimEnd('\')
@@ -181,7 +181,19 @@ foreach ($name in @("docker-compose.exe", "docker-buildx.exe")) {
   $dstOurs = $dstExists -and (Test-KiriPluginOurs $dst $src $stamps[$name])
   if ($dstExists -and -not $dstOurs) {
     $stamps.Remove($name)
-    continue
+    # Kept only if docker can run it: one it can't (cut short, for another CPU)
+    # hides every other copy, and `docker buildx` is then no command (#1517).
+    if (-not (Test-Path -LiteralPath $docker -PathType Leaf)) { continue }
+    Docker ($name -replace '^docker-|\.exe$') version | Out-Null
+    if ($LASTEXITCODE -eq 0) { continue }
+    $bak = "$dst.before-kiri"
+    if (Test-Path -LiteralPath $bak) {
+      $i = 1
+      while (Test-Path -LiteralPath "$bak.$i") { $i++ }
+      $bak = "$bak.$i"
+    }
+    Move-Item -LiteralPath $dst -Destination $bak
+    $dstExists = $false
   }
   $elsewhere = $sysDirs | ForEach-Object { Join-Path $_ $name } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
   if ($elsewhere) {
