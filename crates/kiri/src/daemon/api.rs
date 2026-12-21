@@ -587,7 +587,7 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
         match (m, action) {
             ("GET", "") => return reply(w, network_inspect(engine, id), 200),
-            ("DELETE", "") => return reply(w, engine.network_remove(id).map(|()| Value::Null).map_err(net_error), 204),
+            ("DELETE", "") => return reply(w, engine.network_remove(id).map(|()| Value::Null).map_err(network_remove_error), 204),
             _ => {}
         }
     }
@@ -5631,6 +5631,16 @@ fn net_error(m: String) -> Error {
     }
 }
 
+// Docker returns 403 when a network cannot be removed, even though creating
+// a duplicate network returns 409. Keep creation's error mapping separate.
+fn network_remove_error(m: String) -> Error {
+    if m.ends_with(" has active endpoints") || m.ends_with(" is a pre-defined network and cannot be removed") {
+        Error::Forbidden(m)
+    } else {
+        net_error(m)
+    }
+}
+
 fn network_json(engine: &Engine, n: &super::network::Network, with_members: bool) -> Value {
     let mut containers = serde_json::Map::new();
     if with_members {
@@ -6571,6 +6581,39 @@ pub(super) fn parse_signal(raw: &str) -> Result<u32, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_remove_error_matches_docker_status() {
+        let (root, engine) = engine_in("network-http", false);
+        let request = |method: &str, path: &str, body: Vec<u8>| {
+            let (mut w, client) = UnixStream::pair().unwrap();
+            let mut r = BufReader::new(w.try_clone().unwrap());
+            let req = Request::internal(method, path, &[], body);
+            route(&req, &engine, &Caller::Host, &mut w, &mut r).unwrap();
+            drop(w);
+            drop(r);
+            let mut got = String::new();
+            io::Read::read_to_string(&mut &client, &mut got).unwrap();
+            got
+        };
+        engine.network_create("example", Default::default()).unwrap();
+        let ip = engine.lock_net().allocate_avoiding("example", &[]).unwrap();
+        for (path, message) in [("/networks/example", "active endpoints"), ("/networks/bridge", "pre-defined network")] {
+            let got = request("DELETE", path, Vec::new());
+            assert!(got.starts_with("HTTP/1.1 403") && got.contains(message), "{got}");
+        }
+        assert!(engine.lock_net().find("example").is_some());
+        let got = request("DELETE", "/networks/missing", Vec::new());
+        assert!(got.starts_with("HTTP/1.1 404"), "{got}");
+        let got = request("POST", "/networks/create", br#"{"Name":"example","CheckDuplicate":true}"#.to_vec());
+        assert!(got.starts_with("HTTP/1.1 409"), "{got}");
+        engine.lock_net().release("example", ip);
+        let got = request("DELETE", "/networks/example", Vec::new());
+        assert!(got.starts_with("HTTP/1.1 204"), "{got}");
+        assert!(engine.lock_net().find("example").is_none());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     /// A loopback registry that takes only `Basic me:pw`.
     fn basic_registry() -> String {
