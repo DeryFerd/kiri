@@ -1354,6 +1354,7 @@ fn image_import(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut BufR
 
 fn import(req: &Request, engine: &Engine, stdin: &mut dyn io::Read) -> Result<String, Error> {
     use std::io::Read;
+    let _gc = engine.gc.job();
     let name = import_name(req.query("repo").unwrap_or_default(), req.query("tag").unwrap_or_default())?;
     let platform = match req.query("platform").filter(|p| !p.is_empty()) {
         Some(p) => Platform::parse(p).ok_or_else(|| Error::BadRequest(format!("invalid platform: {p}")))?,
