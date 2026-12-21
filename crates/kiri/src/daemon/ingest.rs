@@ -249,10 +249,22 @@ impl Ingests {
             let side = e.side.clone();
             drop(t);
             let path = self.dir.join(&k);
+            // A sidecar an earlier Kiri left readable by others is made
+            // private again (best effort; the next save is private anyway).
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = fs::set_permissions(self.dir.join(format!("{k}.json")), fs::Permissions::from_mode(0o600));
+            }
             // Resume the partial file as it is; if it is gone (removed from
             // outside), a fresh private file. `create_private` refuses a link.
+            // A resumed file an earlier Kiri left readable by others is made
+            // private, and O_NOFOLLOW refuses a link put there meanwhile.
             let file = if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-                File::options().append(true).open(&path)
+                use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+                File::options().append(true).custom_flags(libc::O_NOFOLLOW).open(&path).and_then(|f| {
+                    f.set_permissions(fs::Permissions::from_mode(0o600))?;
+                    Ok(f)
+                })
             } else {
                 let _ = fs::remove_file(&path);
                 create_private(&path)
@@ -645,7 +657,8 @@ mod tests {
 
     /// The ingest data file and its sidecar hold layer bytes before they are
     /// committed, so they are private to the daemon's user whatever the umask,
-    /// like the store's own staging file (`Store::open_ingest_file`).
+    /// like the store's own staging file (`Store::open_ingest_file`). A file
+    /// an earlier Kiri left at the default 0644 is made private when resumed.
     #[test]
     fn the_ingest_files_are_private_whatever_the_umask() {
         use std::os::unix::fs::PermissionsExt;
@@ -657,7 +670,17 @@ mod tests {
             // and this process runs this test alone.
             unsafe { libc::umask(0o022) };
             let ing = Ingests::open(base).unwrap();
-            let _w = ing.writer("default", "private", 0, "").unwrap();
+            let mut w = ing.writer("default", "private", 0, "").unwrap();
+            w.write(b"kept").unwrap();
+            drop(w);
+            // Stand in for the files an older Kiri created under the default mode.
+            let k = key("default", "private");
+            for p in [base.join("tmp/ingest").join(&k), base.join("tmp/ingest").join(format!("{k}.json"))] {
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            let ing = Ingests::open(base).unwrap();
+            let w = ing.writer("default", "private", 0, "").unwrap();
+            assert_eq!(w.contents(), b"kept", "resume must keep what was written");
             return;
         }
         let d = scratch("umask");
