@@ -8,7 +8,8 @@ use std::io::{self, BufReader, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+#[cfg(any(target_os = "macos", test))]
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -88,7 +89,7 @@ static CACHED_UPDATE: Mutex<Option<CachedUpdate>> = Mutex::new(None);
 struct ManagedWorker {
     socket: PathBuf,
     version: String,
-    child: Child,
+    child: crate::fdclean::CleanChild,
 }
 
 static WORKER: Mutex<Option<ManagedWorker>> = Mutex::new(None);
@@ -294,13 +295,11 @@ fn probe_binary_uncached(path: &Path) -> Option<ForgeBinary> {
     if is_kiri_multicall(path) {
         return None;
     }
-    let mut cmd = Command::new(path);
-    cmd.args(["version", "--json"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    crate::fdclean::close_extra_fds(&mut cmd);
-    let out = cmd.output().ok()?;
+    let out = crate::fdclean::output_stdout(
+        path.as_os_str(),
+        &[std::ffi::OsStr::new("version"), std::ffi::OsStr::new("--json")],
+    )
+    .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -494,19 +493,17 @@ fn connect_worker_with(bin: &ForgeBinary, state_dir: &Path) -> io::Result<UnixSt
     }
     fs::create_dir_all(&build_state)?;
 
-    let mut cmd = Command::new(&bin.path);
-    cmd.arg("worker")
-        .arg("--socket")
-        .arg(&sock_path)
-        .arg("--state")
-        .arg(&build_state)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    crate::fdclean::close_extra_fds(&mut cmd);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| io::Error::new(e.kind(), format!("spawn {}: {e}", bin.path.display())))?;
+    let mut child = crate::fdclean::spawn_detached(
+        bin.path.as_os_str(),
+        &[
+            std::ffi::OsStr::new("worker"),
+            std::ffi::OsStr::new("--socket"),
+            sock_path.as_os_str(),
+            std::ffi::OsStr::new("--state"),
+            build_state.as_os_str(),
+        ],
+    )
+    .map_err(|e| io::Error::new(e.kind(), format!("spawn {}: {e}", bin.path.display())))?;
 
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -550,7 +547,7 @@ fn wait_socket_gone_or_replaced(sock_path: &Path, limit: Duration) {
     }
 }
 
-fn reap_child_bounded(child: &mut Child, wait_limit: Duration) {
+fn reap_child_bounded(child: &mut crate::fdclean::CleanChild, wait_limit: Duration) {
     let start = Instant::now();
     while start.elapsed() < wait_limit {
         if let Ok(Some(_)) = child.try_wait() {

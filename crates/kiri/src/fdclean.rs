@@ -1,28 +1,338 @@
 //! Descriptor hygiene for long-lived and helper child processes spawned by the
-//! daemon (#1089): marks every file descriptor above `stderr` (`>= 3`)
-//! `FD_CLOEXEC` between `fork` and `exec`, without closing Rust's own internal
-//! `CLOEXEC_MSG_FOOTER` error pipe before `execvp` runs.
+//! daemon (#1089, #1537).
+//!
+//! On macOS, calling `CommandExt::pre_exec` disables Rust std's `posix_spawnp`
+//! fast path and forces a raw `fork()` inside a multithreaded process linked
+//! against `Network.framework`, which can crash in `nw_settings_child_has_forked`
+//! (#1537). To avoid both `fork()` and mutating parent descriptor flags (which
+//! breaks inherited FDs and leaves a concurrent-open race), macOS spawns helper
+//! processes directly via `posix_spawnp` with `POSIX_SPAWN_CLOEXEC_DEFAULT`,
+//! closing every descriptor not explicitly placed in the spawn file actions
+//! atomically in the kernel.
+//!
+//! On other Unix targets, `std::process::Command` runs `SYS_close_range`
+//! (`CLOSE_RANGE_CLOEXEC`) or `fcntl(F_SETFD, FD_CLOEXEC)` in `pre_exec`.
 
-use std::os::fd::RawFd;
-use std::os::unix::process::CommandExt as _;
-use std::process::Command;
+use std::ffi::OsStr;
+use std::io;
+use std::process::{ExitStatus, Output};
 
-/// Snapshot of currently open descriptors `>= 3` in the calling process, taken
-/// in the parent before `fork` so `pre_exec` performs zero heap allocations or
-/// `opendir` calls.
-fn snapshot_open_fds_above_stderr() -> Vec<RawFd> {
+/// A spawned helper child whose extra descriptors (`>= 3`) were closed at exec.
+pub struct CleanChild {
     #[cfg(target_os = "macos")]
-    const FD_DIR: &str = "/dev/fd";
+    pid: libc::pid_t,
+    #[cfg(target_os = "macos")]
+    exited: Option<ExitStatus>,
     #[cfg(not(target_os = "macos"))]
-    const FD_DIR: &str = "/proc/self/fd";
+    inner: std::process::Child,
+}
 
+impl CleanChild {
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(status) = self.exited {
+                return Ok(Some(status));
+            }
+            use std::os::unix::process::ExitStatusExt as _;
+            let mut raw: libc::c_int = 0;
+            loop {
+                // SAFETY: `self.pid` is a live child PID owned by this `CleanChild`.
+                let rc = unsafe { libc::waitpid(self.pid, &mut raw, libc::WNOHANG) };
+                if rc == 0 {
+                    return Ok(None);
+                }
+                if rc == self.pid {
+                    let st = ExitStatus::from_raw(raw);
+                    self.exited = Some(st);
+                    return Ok(Some(st));
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.inner.try_wait()
+        }
+    }
+
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(status) = self.exited {
+                return Ok(status);
+            }
+            use std::os::unix::process::ExitStatusExt as _;
+            let mut raw: libc::c_int = 0;
+            loop {
+                // SAFETY: `self.pid` is a live child PID owned by this `CleanChild`.
+                let rc = unsafe { libc::waitpid(self.pid, &mut raw, 0) };
+                if rc == self.pid {
+                    let st = ExitStatus::from_raw(raw);
+                    self.exited = Some(st);
+                    return Ok(st);
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.inner.wait()
+        }
+    }
+
+    pub fn kill(&mut self) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            if self.exited.is_some() {
+                return Ok(());
+            }
+            // SAFETY: `self.pid` has not yet been reaped by `waitpid`.
+            if unsafe { libc::kill(self.pid, libc::SIGKILL) } != 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ESRCH) {
+                    return Ok(());
+                }
+                return Err(err);
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.inner.kill()
+        }
+    }
+}
+
+/// Spawns `program` with `args`, redirecting stdin/stdout/stderr to `/dev/null`
+/// and closing every descriptor `>= 3` atomically at exec.
+pub fn spawn_detached(program: &OsStr, args: &[&OsStr]) -> io::Result<CleanChild> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::spawn(program, args, None)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        close_extra_fds(&mut cmd);
+        Ok(CleanChild { inner: cmd.spawn()? })
+    }
+}
+
+/// Runs `program` with `args`, capturing stdout (stdin and stderr redirected
+/// to `/dev/null`) while closing every descriptor `>= 3` atomically at exec.
+pub fn output_stdout(program: &OsStr, args: &[&OsStr]) -> io::Result<Output> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::output_stdout(program, args)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        close_extra_fds(&mut cmd);
+        cmd.output()
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::CleanChild;
+    use std::ffi::{CString, OsStr};
+    use std::io::{self, Read as _};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::process::Output;
+    use std::ptr;
+
+    // Defined in macOS <spawn.h> as 0x4000: closes every descriptor in the child
+    // except those explicitly referenced by posix_spawn_file_actions_t.
+    const POSIX_SPAWN_CLOEXEC_DEFAULT: libc::c_short = 0x4000;
+
+    fn snapshot_env() -> Vec<CString> {
+        let mut out = Vec::new();
+        for (k, v) in std::env::vars_os() {
+            let mut buf = Vec::with_capacity(k.len() + 1 + v.len());
+            buf.extend_from_slice(k.as_bytes());
+            buf.push(b'=');
+            buf.extend_from_slice(v.as_bytes());
+            if let Ok(cs) = CString::new(buf) {
+                out.push(cs);
+            }
+        }
+        out
+    }
+
+    struct SpawnAttr(libc::posix_spawnattr_t);
+    impl SpawnAttr {
+        fn new() -> io::Result<Self> {
+            let mut attr: libc::posix_spawnattr_t = ptr::null_mut();
+            // SAFETY: initializes `attr` before any use.
+            let rc = unsafe { libc::posix_spawnattr_init(&mut attr) };
+            if rc != 0 {
+                return Err(io::Error::from_raw_os_error(rc));
+            }
+            Ok(Self(attr))
+        }
+    }
+    impl Drop for SpawnAttr {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was initialized by `posix_spawnattr_init`.
+            unsafe {
+                let _ = libc::posix_spawnattr_destroy(&mut self.0);
+            }
+        }
+    }
+
+    struct FileActions(libc::posix_spawn_file_actions_t);
+    impl FileActions {
+        fn new() -> io::Result<Self> {
+            let mut actions: libc::posix_spawn_file_actions_t = ptr::null_mut();
+            // SAFETY: initializes `actions` before any use.
+            let rc = unsafe { libc::posix_spawn_file_actions_init(&mut actions) };
+            if rc != 0 {
+                return Err(io::Error::from_raw_os_error(rc));
+            }
+            Ok(Self(actions))
+        }
+    }
+    impl Drop for FileActions {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was initialized by `posix_spawn_file_actions_init`.
+            unsafe {
+                let _ = libc::posix_spawn_file_actions_destroy(&mut self.0);
+            }
+        }
+    }
+
+    fn to_cstring(s: &OsStr) -> io::Result<CString> {
+        CString::new(s.as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "argument contains interior NUL byte"))
+    }
+
+    fn cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+        let mut fds = [-1 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element array.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: both ends were just created by `pipe`.
+        let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        for fd in [r.as_raw_fd(), w.as_raw_fd()] {
+            // SAFETY: setting FD_CLOEXEC on our newly owned pipe ends.
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok((r, w))
+    }
+
+    pub(super) fn spawn(program: &OsStr, args: &[&OsStr], stdout_fd: Option<RawFd>) -> io::Result<CleanChild> {
+        let prog_c = to_cstring(program)?;
+        let mut argv_c = Vec::with_capacity(args.len() + 1);
+        argv_c.push(prog_c.clone());
+        for a in args {
+            argv_c.push(to_cstring(a)?);
+        }
+        let mut argv_ptrs: Vec<*mut libc::c_char> = argv_c.iter().map(|s| s.as_ptr().cast_mut()).collect();
+        argv_ptrs.push(ptr::null_mut());
+
+        let mut attr = SpawnAttr::new()?;
+        // SAFETY: `attr.0` is initialized; `POSIX_SPAWN_CLOEXEC_DEFAULT` is a valid macOS flag.
+        let rc = unsafe { libc::posix_spawnattr_setflags(&mut attr.0, POSIX_SPAWN_CLOEXEC_DEFAULT) };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+
+        let mut actions = FileActions::new()?;
+        let dev_null = c"/dev/null";
+        // SAFETY: `actions.0` is initialized and `dev_null` is NUL-terminated.
+        let rc = unsafe { libc::posix_spawn_file_actions_addopen(&mut actions.0, 0, dev_null.as_ptr(), libc::O_RDONLY, 0) };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        let rc = match stdout_fd {
+            Some(wfd) => {
+                // `adddup2` onto fd 1 clears FD_CLOEXEC on fd 1 in the child
+                // while `POSIX_SPAWN_CLOEXEC_DEFAULT` closes `wfd` itself.
+                // SAFETY: `wfd` is an open pipe write end valid for the duration of `posix_spawnp`.
+                unsafe { libc::posix_spawn_file_actions_adddup2(&mut actions.0, wfd, 1) }
+            }
+            None => {
+                // SAFETY: `actions.0` is initialized and `dev_null` is NUL-terminated.
+                unsafe { libc::posix_spawn_file_actions_addopen(&mut actions.0, 1, dev_null.as_ptr(), libc::O_WRONLY, 0) }
+            }
+        };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        // SAFETY: `actions.0` is initialized and `dev_null` is NUL-terminated.
+        let rc = unsafe { libc::posix_spawn_file_actions_addopen(&mut actions.0, 2, dev_null.as_ptr(), libc::O_WRONLY, 0) };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+
+        let env_c = snapshot_env();
+        let mut env_ptrs: Vec<*mut libc::c_char> = env_c.iter().map(|s| s.as_ptr().cast_mut()).collect();
+        env_ptrs.push(ptr::null_mut());
+
+        let mut pid: libc::pid_t = 0;
+        // SAFETY: `prog_c`, `argv_ptrs`, `env_ptrs`, `actions.0`, and `attr.0`
+        // all own their backing buffers and remain alive across `posix_spawnp`.
+        let rc = unsafe {
+            libc::posix_spawnp(
+                &mut pid,
+                prog_c.as_ptr(),
+                &actions.0,
+                &attr.0,
+                argv_ptrs.as_ptr(),
+                env_ptrs.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        Ok(CleanChild { pid, exited: None })
+    }
+
+    pub(super) fn output_stdout(program: &OsStr, args: &[&OsStr]) -> io::Result<Output> {
+        let (read_end, write_end) = cloexec_pipe()?;
+        let mut child = spawn(program, args, Some(write_end.as_raw_fd()))?;
+        // Close parent's write end immediately so reading EOFs when the child exits.
+        drop(write_end);
+        let mut reader = std::fs::File::from(read_end);
+        let mut stdout = Vec::new();
+        let read_res = reader.read_to_end(&mut stdout);
+        drop(reader);
+        let status = child.wait()?;
+        read_res?;
+        Ok(Output { status, stdout, stderr: Vec::new() })
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn snapshot_open_fds_above_stderr() -> Vec<std::os::fd::RawFd> {
     let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir(FD_DIR) else {
+    let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
         return out;
     };
     for entry in entries.flatten() {
         if let Some(s) = entry.file_name().to_str()
-            && let Ok(fd) = s.parse::<RawFd>()
+            && let Ok(fd) = s.parse::<std::os::fd::RawFd>()
             && fd >= 3
         {
             out.push(fd);
@@ -33,7 +343,9 @@ fn snapshot_open_fds_above_stderr() -> Vec<RawFd> {
 
 /// Ensures the spawned child closes every inherited file descriptor `>= 3` at
 /// `exec`, even if a descriptor in the parent was opened without `FD_CLOEXEC`.
-pub fn close_extra_fds(cmd: &mut Command) {
+#[cfg(not(target_os = "macos"))]
+fn close_extra_fds(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt as _;
     let open_fds = snapshot_open_fds_above_stderr();
     let sweep_to = open_fds
         .iter()
@@ -79,10 +391,8 @@ pub fn close_extra_fds(cmd: &mut Command) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpListener};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::process::Stdio;
 
     fn raw_uncloexec_listener() -> (OwnedFd, u16) {
         // SAFETY: creating and binding an IPv4 stream socket on 127.0.0.1:0.
@@ -135,7 +445,7 @@ mod tests {
         // cannot be inherited by unrelated tests forking on parallel cargo test threads.
         const CHILD: &str = "KIRI_TEST_FDCLEAN_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            let status = Command::new(std::env::current_exe().unwrap())
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "fdclean::tests::child_does_not_inherit_low_or_high_listening_sockets",
@@ -150,8 +460,8 @@ mod tests {
 
         let (low_sock, low_port) = raw_uncloexec_listener();
         let (base_high, high_port) = raw_uncloexec_listener();
-        // Move the second listener to a high descriptor number above the 1024 minimum sweep
-        // when RLIMIT_NOFILE permits, still without FD_CLOEXEC.
+        // Move the second listener to a high descriptor number above 1024 when
+        // RLIMIT_NOFILE permits, still without FD_CLOEXEC.
         let high_sock = unsafe {
             let duped = libc::fcntl(base_high.as_raw_fd(), libc::F_DUPFD, 2048);
             if duped >= 0 {
@@ -163,16 +473,11 @@ mod tests {
             }
         };
 
-        let mut cmd = Command::new("/bin/sleep");
-        cmd.arg("30")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        close_extra_fds(&mut cmd);
-        let mut child = cmd.spawn().expect("spawn sleep");
+        let mut child = spawn_detached(OsStr::new("/bin/sleep"), &[OsStr::new("30")]).expect("spawn sleep");
 
-        // Parent's own descriptors were not mutated across fork.
+        // Parent's own descriptors were NOT mutated on any platform (including macOS).
         assert_eq!(unsafe { libc::fcntl(low_sock.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
+        assert_eq!(unsafe { libc::fcntl(high_sock.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
 
         // Close parent copies while the child stays alive: both ports must be free immediately.
         drop(low_sock);
@@ -191,19 +496,47 @@ mod tests {
 
     #[test]
     fn preserves_stdio_pipes_and_exec_error_reporting() {
-        let mut bad = Command::new("/nonexistent/kiri-fdclean-missing-binary");
-        close_extra_fds(&mut bad);
-        let err = bad.spawn().expect_err("missing binary must report exec failure");
+        let err = output_stdout(OsStr::new("/nonexistent/kiri-fdclean-missing-binary"), &[])
+            .expect_err("missing binary must report exec failure");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
 
-        let mut cat = Command::new("/bin/cat");
-        cat.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-        close_extra_fds(&mut cat);
-        let mut child = cat.spawn().expect("spawn cat");
-        child.stdin.take().unwrap().write_all(b"hello-stdio\n").unwrap();
-        let mut out = String::new();
-        child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
-        assert!(child.wait().unwrap().success());
-        assert_eq!(out, "hello-stdio\n");
+        let out = output_stdout(OsStr::new("/bin/echo"), &[OsStr::new("hello-stdio")]).expect("spawn echo");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "hello-stdio\n");
+    }
+
+    #[test]
+    fn spawn_clean_preserves_parent_fds_and_closes_extra_fds() {
+        // Verifies #1537: `output_stdout` captures stdout cleanly while closing
+        // un-cloexec FDs in the child and leaving parent descriptor flags untouched
+        // (essential for CLI `--secret src=/dev/fd/N` handoff and avoiding races).
+        const CHILD: &str = "KIRI_TEST_FDCLEAN_OUTPUT_PARENT_FDS";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "fdclean::tests::spawn_clean_preserves_parent_fds_and_closes_extra_fds",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let (sock, _port) = raw_uncloexec_listener();
+        let fd_num = sock.as_raw_fd();
+        // Ask the child shell whether `fd_num` is still open in the child.
+        let probe = format!("test ! -e /dev/fd/{fd_num} && echo closed");
+        let out = output_stdout(OsStr::new("/bin/sh"), &[OsStr::new("-c"), OsStr::new(&probe)])
+            .expect("spawn sh probe");
+        assert!(out.status.success(), "child probe failed: {:?}", out.status);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "closed");
+
+        // Parent's own FD_CLOEXEC flag must still be 0.
+        let flags = unsafe { libc::fcntl(fd_num, libc::F_GETFD) };
+        assert!(flags >= 0, "fcntl(F_GETFD) failed");
+        assert_eq!(flags & libc::FD_CLOEXEC, 0, "parent descriptor flags must not be mutated");
     }
 }

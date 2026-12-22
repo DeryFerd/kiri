@@ -452,13 +452,7 @@ fn cached_scutil_dns() -> ScutilDns {
             return parsed.clone();
         }
     }
-    let mut cmd = std::process::Command::new("/usr/sbin/scutil");
-    cmd.arg("--dns")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    crate::fdclean::close_extra_fds(&mut cmd);
-    let parsed = cmd
-        .output()
+    let parsed = crate::fdclean::output_stdout(std::ffi::OsStr::new("/usr/sbin/scutil"), &[std::ffi::OsStr::new("--dns")])
         .ok()
         .filter(|o| o.status.success())
         .map(|o| parse_scutil_dns(&String::from_utf8_lossy(&o.stdout)))
