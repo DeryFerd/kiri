@@ -19,9 +19,70 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
 
-/// Feeds a file to `hasher`; returns its length.
-fn hash_file(path: &Path, hasher: &mut Sha256) -> io::Result<i64> {
-    let mut f = File::open(path)?;
+/// Opens an existing regular ingest file without following symlinks, without
+/// blocking on FIFOs, and refusing hardlinks (`nlink != 1`). Tightens mode to
+/// `0600` via `fchmod` if group/other bits are set.
+fn open_regular_nofollow(path: &Path, read: bool, write: bool, append: bool) -> io::Result<File> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+    let mut opts = File::options();
+    opts.read(read).write(write).append(append);
+    let f = opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "ingest path is not a regular file"));
+    }
+    if meta.nlink() != 1 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "ingest path has multiple links"));
+    }
+    // SAFETY: clearing O_NONBLOCK on an already-verified regular file descriptor.
+    let flags = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFL) };
+    if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
+        unsafe {
+            let _ = libc::fcntl(f.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK);
+        }
+    }
+    if (meta.mode() & 0o077) != 0 {
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(f)
+}
+
+/// Ensures the ingest staging directory exists as a real directory (not a
+/// symlink) and is private (`0700`) via `O_DIRECTORY | O_NOFOLLOW` + `fchmod`.
+fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let df = File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY).open(dir)?;
+    let meta = df.metadata()?;
+    if !meta.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "ingest directory is not a directory"));
+    }
+    if (meta.mode() & 0o077) != 0 {
+        df.set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Returns true when an I/O error from opening/validating a staging file means
+/// the file itself is confirmed missing or structurally unsafe (symlink, FIFO,
+/// directory, hardlink), as opposed to a transient I/O error such as EMFILE.
+fn is_confirmed_bad_file(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData)
+        || e.raw_os_error() == Some(libc::ELOOP)
+        || e.raw_os_error() == Some(libc::EISDIR)
+}
+
+/// Feeds an already-open verified regular file from its current position to
+/// `hasher`; returns the number of bytes read.
+fn hash_reader(f: &mut File, hasher: &mut Sha256) -> io::Result<i64> {
     let mut buf = vec![0u8; 256 << 10];
     let mut n = 0i64;
     loop {
@@ -32,6 +93,12 @@ fn hash_file(path: &Path, hasher: &mut Sha256) -> io::Result<i64> {
         hasher.update(&buf[..k]);
         n += k as i64;
     }
+}
+
+/// Feeds a verified regular ingest file to `hasher`; returns its length.
+fn hash_file(path: &Path, hasher: &mut Sha256) -> io::Result<i64> {
+    let mut f = open_regular_nofollow(path, true, false, false)?;
+    hash_reader(&mut f, hasher)
 }
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -94,7 +161,11 @@ pub struct Status {
 pub struct Ingests {
     dir: PathBuf,
     table: Mutex<HashMap<String, Entry>>,
+    /// Keys whose staging files hit a transient I/O error on startup; kept
+    /// untouched by stray cleanup so recoverable partials are never deleted.
+    preserved: std::collections::HashSet<String>,
     generations: std::sync::atomic::AtomicU64,
+    tmp_seq: std::sync::atomic::AtomicU64,
 }
 
 fn hex(b: &[u8]) -> String {
@@ -153,13 +224,37 @@ impl Ingests {
     /// hashed again so its writer can go on where it stopped.
     pub fn open(data: &Path) -> io::Result<Arc<Ingests>> {
         let dir = data.join("tmp").join("ingest");
-        fs::create_dir_all(&dir)?;
+        ensure_private_dir(&dir)?;
         let mut table = HashMap::new();
+        let mut preserved = std::collections::HashSet::new();
         for e in fs::read_dir(&dir)?.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let Some(k) = name.strip_suffix(".json") else { continue };
-            let side: Option<Sidecar> = fs::read(e.path()).ok().and_then(|b| serde_json::from_slice(&b).ok());
             let data_file = dir.join(k);
+            let mut side_file = match open_regular_nofollow(&e.path(), true, false, false) {
+                Ok(f) => f,
+                Err(err) if is_confirmed_bad_file(&err) => {
+                    let _ = fs::remove_file(e.path());
+                    let _ = fs::remove_file(&data_file);
+                    continue;
+                }
+                Err(_) => {
+                    // Transient I/O error: keep both files untouched for recovery.
+                    preserved.insert(k.to_owned());
+                    continue;
+                }
+            };
+            let mut buf = Vec::new();
+            if let Err(err) = side_file.read_to_end(&mut buf) {
+                if is_confirmed_bad_file(&err) {
+                    let _ = fs::remove_file(e.path());
+                    let _ = fs::remove_file(&data_file);
+                } else {
+                    preserved.insert(k.to_owned());
+                }
+                continue;
+            }
+            let side: Option<Sidecar> = serde_json::from_slice(&buf).ok();
             let ok = side.as_ref().is_some_and(|s| key(&s.namespace, &s.r#ref) == k && meta::validate_namespace(&s.namespace).is_ok());
             let (Some(side), true) = (side, ok) else {
                 let _ = fs::remove_file(e.path());
@@ -167,17 +262,37 @@ impl Ingests {
                 continue;
             };
             let mut hasher = Sha256::new();
-            let offset = hash_file(&data_file, &mut hasher).unwrap_or(0);
+            let offset = match hash_file(&data_file, &mut hasher) {
+                Ok(n) => n,
+                Err(err) if is_confirmed_bad_file(&err) => {
+                    let _ = fs::remove_file(e.path());
+                    let _ = fs::remove_file(&data_file);
+                    continue;
+                }
+                Err(_) => {
+                    preserved.insert(k.to_owned());
+                    continue;
+                }
+            };
             table.insert(k.to_owned(), Entry { side, offset, hasher, locked: false, generation: 0 });
         }
-        // Data files without a sidecar are a crash's leftovers.
+        // Data files and leftover temps without a valid (or transiently preserved) sidecar are crash leftovers.
         for e in fs::read_dir(&dir)?.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if !name.ends_with(".json") && !table.contains_key(&name) {
+            let owned = name
+                .strip_suffix(".json")
+                .map_or_else(|| table.contains_key(&name) || preserved.contains(&name), |k| table.contains_key(k) || preserved.contains(k));
+            if !owned {
                 let _ = fs::remove_file(e.path());
             }
         }
-        Ok(Arc::new(Ingests { dir, table: Mutex::new(table), generations: std::sync::atomic::AtomicU64::new(1) }))
+        Ok(Arc::new(Ingests {
+            dir,
+            table: Mutex::new(table),
+            preserved,
+            generations: std::sync::atomic::AtomicU64::new(1),
+            tmp_seq: std::sync::atomic::AtomicU64::new(1),
+        }))
     }
 
     /// Ingests open now, in all namespaces.
@@ -189,19 +304,42 @@ impl Ingests {
         self.table.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn save(&self, k: &str, side: &Sidecar) -> io::Result<()> {
-        let tmp = self.dir.join(format!("{k}.json.tmp"));
-        // A stale file or a link left at the temp path is replaced, never
-        // written through.
-        let _ = fs::remove_file(&tmp);
-        let mut f = create_private(&tmp)?;
+    fn write_sidecar_tmp(&self, k: &str, side: &Sidecar) -> io::Result<PathBuf> {
         let bytes = serde_json::to_vec(side).map_err(io::Error::other)?;
+        let seq = self.tmp_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = self.dir.join(format!("{k}.json.{}.{seq}.tmp", std::process::id()));
+        // A stale file or a link left at the temp path is never written through.
+        let mut f = create_private(&tmp)?;
         if let Err(e) = f.write_all(&bytes) {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
         drop(f);
+        Ok(tmp)
+    }
+
+    fn save(&self, k: &str, side: &Sidecar) -> io::Result<()> {
+        let tmp = self.write_sidecar_tmp(k, side)?;
         if let Err(e) = fs::rename(&tmp, self.dir.join(format!("{k}.json"))) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Saves `side` only if `generation` still owns `k`, so a stale or aborted
+    /// writer can never overwrite a newer generation's sidecar.
+    fn save_for_generation(&self, k: &str, generation: u64, side: &Sidecar) -> io::Result<()> {
+        let tmp = self.write_sidecar_tmp(k, side)?;
+        let t = self.lock();
+        if !t.get(k).is_some_and(|e| e.locked && e.generation == generation) {
+            drop(t);
+            let _ = fs::remove_file(&tmp);
+            return Ok(());
+        }
+        let res = fs::rename(&tmp, self.dir.join(format!("{k}.json")));
+        drop(t);
+        if let Err(e) = res {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
@@ -238,6 +376,34 @@ impl Ingests {
             if e.locked {
                 return Err(Error::Unavailable(format!("ref {r} locked: unavailable")));
             }
+            let path = self.dir.join(&k);
+            // A sidecar an earlier Kiri left readable by others is made private
+            // again via O_NOFOLLOW | O_NONBLOCK + fchmod (refusing symlinks,
+            // FIFOs, directories, and hardlinks).
+            let _ = open_regular_nofollow(&self.dir.join(format!("{k}.json")), true, false, false);
+            // Resume the verified regular data file while still holding the
+            // table lock so abort or another writer cannot race with us.
+            // Re-hash existing non-empty bytes from offset 0 so a same-length
+            // replacement on disk cannot slip past commit under the old digest.
+            let file = match open_regular_nofollow(&path, true, true, true) {
+                Ok(mut f) => {
+                    let len = f.metadata()?.len();
+                    if len != e.offset as u64 {
+                        return Err(Error::Io(format!("ingest {r} partial data length mismatch (on disk {len}, expected {})", e.offset)));
+                    }
+                    if e.offset > 0 {
+                        f.seek(io::SeekFrom::Start(0))?;
+                        let mut rehash = Sha256::new();
+                        let read_len = hash_reader(&mut f, &mut rehash)?;
+                        if read_len != e.offset || rehash.finalize() != e.hasher.clone().finalize() {
+                            return Err(Error::Io(format!("ingest {r} partial data was modified on disk")));
+                        }
+                    }
+                    f
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound && e.offset == 0 => create_private(&path)?,
+                Err(err) => return Err(err.into()),
+            };
             e.locked = true;
             e.generation = generation;
             if total > 0 {
@@ -247,40 +413,7 @@ impl Ingests {
                 e.side.expected = expected.to_owned();
             }
             let side = e.side.clone();
-            drop(t);
-            let path = self.dir.join(&k);
-            // A sidecar an earlier Kiri left readable by others is made
-            // private again (best effort; the next save is private anyway).
-            // O_NOFOLLOW ensures a symlink left at the sidecar path is never
-            // followed to change its target's permissions.
-            {
-                use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-                let side_path = self.dir.join(format!("{k}.json"));
-                if let Ok(sf) = File::options().read(true).custom_flags(libc::O_NOFOLLOW).open(&side_path) {
-                    let _ = sf.set_permissions(fs::Permissions::from_mode(0o600));
-                }
-            }
-            // Resume the partial file as it is; if it is gone (removed from
-            // outside), a fresh private file. `create_private` refuses a link.
-            // A resumed file an earlier Kiri left readable by others is made
-            // private, and O_NOFOLLOW refuses a link put there meanwhile.
-            let file = if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-                use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-                File::options().append(true).custom_flags(libc::O_NOFOLLOW).open(&path).and_then(|f| {
-                    f.set_permissions(fs::Permissions::from_mode(0o600))?;
-                    Ok(f)
-                })
-            } else {
-                let _ = fs::remove_file(&path);
-                create_private(&path)
-            };
-            return match file {
-                Ok(file) => Ok(Writer { ingests: self.clone(), key: k, generation, file: Some(file), r#ref: r.to_owned(), _side: side }),
-                Err(e) => {
-                    self.unlock(&k, generation);
-                    Err(e.into())
-                }
-            };
+            return Ok(Writer { ingests: self.clone(), key: k, generation, file: Some(file), r#ref: r.to_owned(), _side: side });
         }
         let mine = t.values().filter(|e| e.side.namespace == ns).count();
         if mine >= MAX_PER_NAMESPACE || t.len() >= MAX_TOTAL {
@@ -307,28 +440,33 @@ impl Ingests {
         }
     }
 
-    fn remove(&self, k: &str) {
-        self.lock().remove(k);
+    fn unlink_key(&self, k: &str) {
         let _ = fs::remove_file(self.dir.join(k));
         let _ = fs::remove_file(self.dir.join(format!("{k}.json")));
     }
 
     /// `Content.Abort`. A writer still holding it fails on its next write.
+    /// Selection, table removal, and file unlink all run under a single lock so
+    /// a concurrent writer cannot recreate the same ref in between.
     pub fn abort(&self, ns: &str, r: &str) -> Result<(), Error> {
         let k = key(ns, r);
-        if !self.lock().get(&k).is_some_and(|e| e.side.namespace == ns) {
+        let mut t = self.lock();
+        if !t.get(&k).is_some_and(|e| e.side.namespace == ns) {
             return Err(Error::NotFound(format!("ingest {r}: not found")));
         }
-        self.remove(&k);
+        t.remove(&k);
+        self.unlink_key(&k);
         Ok(())
     }
 
     /// Aborts ingests idle for longer than [`IDLE`] that no writer holds
     /// and `keep` (leased ingests) does not name. Returns how many went.
+    /// Selection, removal, unlinking, and stray cleanup all run under one lock
+    /// so a concurrently resumed or recreated ingest is never removed.
     pub fn sweep(&self, keep: &dyn Fn(&str, &str) -> bool, now: Nanos) -> usize {
         let (idle, leased_idle) = (IDLE.as_nanos() as u64, LEASED_IDLE.as_nanos() as u64);
-        let gone: Vec<String> = self
-            .lock()
+        let mut t = self.lock();
+        let gone: Vec<String> = t
             .iter()
             .filter(|(_, e)| {
                 let quiet = now.saturating_sub(e.side.updated);
@@ -337,25 +475,23 @@ impl Ingests {
             .map(|(k, _)| k.clone())
             .collect();
         for k in &gone {
-            self.remove(k);
+            t.remove(k);
+            self.unlink_key(k);
         }
-        self.remove_strays();
+        self.remove_strays_locked(&t);
         gone.len()
     }
 
     /// Removes files in the ingest directory that no ingest owns: a data
     /// file or sidecar left by a writer that lost a race, or a sidecar a
-    /// late write saved after its ingest was aborted. Until now only a
-    /// restart (`open`) removed them. Under the table lock, so a writer
-    /// being opened (which makes its files under that lock) is never seen
-    /// half made.
-    fn remove_strays(&self) {
-        let t = self.lock();
+    /// late write saved after its ingest was aborted. Runs under the table lock,
+    /// so a writer being opened is never seen half made.
+    fn remove_strays_locked(&self, t: &HashMap<String, Entry>) {
         let Ok(dir) = fs::read_dir(&self.dir) else { return };
         for e in dir.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            let k = name.strip_suffix(".json.tmp").or_else(|| name.strip_suffix(".json")).unwrap_or(&name);
-            if !t.contains_key(k) {
+            let k = name.split_once(".json").map(|(k, _)| k).unwrap_or(&name);
+            if !t.contains_key(k) && !self.preserved.contains(k) {
                 let _ = fs::remove_file(e.path());
             }
         }
@@ -439,7 +575,7 @@ impl Writer {
         })?;
         // The sidecar's time matters for idle aborts; once a second is plenty.
         if side.updated.saturating_sub(self._side.updated) > 1_000_000_000 {
-            let _ = self.ingests.save(&self.key, &side);
+            let _ = self.ingests.save_for_generation(&self.key, self.generation, &side);
             self._side = side;
         }
         Ok(())
@@ -460,12 +596,12 @@ impl Writer {
         }
         let f = self.file.take().ok_or_else(|| Error::Io("closed".into()))?;
         f.sync_all()?;
-        drop(f);
         let dest = store.blob_path(&digest).map_err(|e| Error::Invalid(e.to_string()))?;
         let src = self.ingests.dir.join(&self.key);
         // Under the table lock and only while the entry is still this
         // writer's: an abort and a new writer under the same ref would have
-        // put another writer's file at `src`.
+        // put another writer's file at `src`. Keep `f` open so `fchmod` acts
+        // on the verified inode rather than following a swapped path.
         let mut t = self.ingests.lock();
         if !t.get(&self.key).is_some_and(|e| e.locked && e.generation == self.generation) {
             return Err(Error::NotFound(format!("ingest {}: aborted", self.r#ref)));
@@ -475,12 +611,20 @@ impl Writer {
             // blob first: this copy is not needed, and nothing else
             // would ever remove it.
             store.touch(&digest);
+            drop(f);
             let _ = fs::remove_file(&src);
         } else {
-            // Read-only from here on: the store's blobs are never rewritten.
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&src, fs::Permissions::from_mode(0o444))?;
+            // Verify `src` still names the exact single-link inode we wrote
+            // and synced, then mark it read-only via `fchmod` before renaming.
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+            let f_meta = f.metadata()?;
+            let src_meta = fs::symlink_metadata(&src)?;
+            if !src_meta.is_file() || f_meta.dev() != src_meta.dev() || f_meta.ino() != src_meta.ino() || f_meta.nlink() != 1 || f_meta.len() != offset as u64 {
+                return Err(Error::Io("ingest staging file was replaced before commit".into()));
+            }
+            f.set_permissions(fs::Permissions::from_mode(0o444))?;
             fs::rename(&src, &dest)?;
+            drop(f);
         }
         t.remove(&self.key);
         let _ = fs::remove_file(self.ingests.dir.join(format!("{}.json", self.key)));
@@ -673,36 +817,43 @@ mod tests {
             let base = Path::new(&base);
             // SAFETY: umask only changes this process's file-creation mask,
             // and this process runs this test alone.
-            unsafe { libc::umask(0o022) };
-            let ing = Ingests::open(base).unwrap();
-            let mut w = ing.writer("default", "private", 0, "").unwrap();
-            w.write(b"kept").unwrap();
-            drop(w);
-            // Stand in for the files an older Kiri created under the default mode.
-            let k = key("default", "private");
-            for p in [base.join("tmp/ingest").join(&k), base.join("tmp/ingest").join(format!("{k}.json"))] {
-                fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+            for mask in [0o000, 0o022] {
+                unsafe { libc::umask(mask) };
+                let sub = base.join(format!("m{mask:03o}"));
+                let ing = Ingests::open(&sub).unwrap();
+                let mut w = ing.writer("default", "private", 0, "").unwrap();
+                w.write(b"kept").unwrap();
+                drop(w);
+                let dir = sub.join("tmp/ingest");
+                let k = key("default", "private");
+                // Verify initial creation permissions BEFORE testing resume tightening.
+                assert_eq!(mode(&dir), 0o700, "umask {mask:03o}: ingest dir must be 0700");
+                assert_eq!(mode(&dir.join(&k)), 0o600, "umask {mask:03o}: initial data file must be 0600");
+                assert_eq!(mode(&dir.join(format!("{k}.json"))), 0o600, "umask {mask:03o}: initial sidecar must be 0600");
+                // Stand in for files an older Kiri created under a wider mode.
+                for p in [dir.join(&k), dir.join(format!("{k}.json"))] {
+                    fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+                }
+                let ing = Ingests::open(&sub).unwrap();
+                let w = ing.writer("default", "private", 0, "").unwrap();
+                assert_eq!(w.contents(), b"kept", "resume must keep what was written");
+                assert_eq!(mode(&dir.join(&k)), 0o600, "resumed data file must be tightened to 0600");
+                assert_eq!(mode(&dir.join(format!("{k}.json"))), 0o600, "resumed sidecar must be tightened to 0600");
             }
-            let ing = Ingests::open(base).unwrap();
-            let w = ing.writer("default", "private", 0, "").unwrap();
-            assert_eq!(w.contents(), b"kept", "resume must keep what was written");
             return;
         }
         let d = scratch("umask");
         let name = "daemon::ingest::tests::the_ingest_files_are_private_whatever_the_umask";
         let child = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--test-threads=1"]).env(CHILD, &d).output().unwrap();
-        assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stdout));
-        let dir = d.join("tmp/ingest");
-        let k = key("default", "private");
-        let (data, side) = (mode(&dir.join(&k)), mode(&dir.join(format!("{k}.json"))));
-        assert_eq!((data, side), (0o600, 0o600), "data {data:o}, sidecar {side:o}: the umask must not widen the ingest files");
+        assert!(child.status.success(), "{}\n{}", String::from_utf8_lossy(&child.stdout), String::from_utf8_lossy(&child.stderr));
         let _ = fs::remove_dir_all(&d);
     }
 
-    /// A link left at the sidecar's temp path is replaced, not written through:
-    /// the sidecar is always a regular file holding the ingest's own JSON.
+    /// Links, FIFOs, hardlinks, and missing non-empty partial files are
+    /// rejected safely without following links, blocking, or corrupting digests.
     #[test]
     fn a_link_at_the_sidecar_temp_is_not_written_through() {
+        use std::os::unix::fs::PermissionsExt as _;
         let d = scratch("sidecar-link");
         let ing = Ingests::open(&d).unwrap();
         let dir = d.join("tmp/ingest");
@@ -710,19 +861,49 @@ mod tests {
         let sentinel = d.join("sentinel");
         fs::write(&sentinel, b"untouched").unwrap();
         std::os::unix::fs::symlink(&sentinel, dir.join(format!("{k}.json.tmp"))).unwrap();
-        let _w = ing.writer("default", "linked", 0, "").unwrap();
+        let mut w = ing.writer("default", "linked", 0, "").unwrap();
+        w.write(b"abc").unwrap();
         assert_eq!(fs::read(&sentinel).unwrap(), b"untouched", "a link at the sidecar's temp path was written through");
         let side = dir.join(format!("{k}.json"));
         assert!(!fs::symlink_metadata(&side).unwrap().file_type().is_symlink(), "the sidecar must be a regular file");
         assert!(Ingests::open(&d).unwrap().status("default", "linked").is_some(), "the sidecar holds the ingest");
         // Resuming when a symlink sits at the sidecar path must not chmod the target.
-        drop(_w);
-        use std::os::unix::fs::PermissionsExt as _;
+        drop(w);
         fs::set_permissions(&sentinel, fs::Permissions::from_mode(0o644)).unwrap();
         fs::remove_file(&side).unwrap();
         std::os::unix::fs::symlink(&sentinel, &side).unwrap();
-        let _w2 = ing.writer("default", "linked", 0, "").unwrap();
+        let w2 = ing.writer("default", "linked", 0, "").unwrap();
         assert_eq!(fs::metadata(&sentinel).unwrap().permissions().mode() & 0o777, 0o644, "resume must not chmod through a sidecar symlink");
+        drop(w2);
+
+        // A FIFO at the sidecar or data path must not block open() and must be rejected for data.
+        let data_path = dir.join(&k);
+        let mkfifo = |p: &Path| {
+            let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo failed");
+        };
+        fs::remove_file(&side).unwrap();
+        mkfifo(&side);
+        let w3 = ing.writer("default", "linked", 0, "").unwrap();
+        drop(w3);
+
+        // A hardlink at the data path must be refused on resume.
+        let hard = d.join("extra-link");
+        fs::hard_link(&data_path, &hard).unwrap();
+        assert!(ing.writer("default", "linked", 0, "").is_err(), "resume must refuse hardlinked data file");
+        fs::remove_file(&hard).unwrap();
+
+        // A same-length replacement of the partial file must be rejected by re-hashing on resume.
+        fs::write(&data_path, b"xyz").unwrap();
+        assert!(ing.writer("default", "linked", 0, "").is_err(), "resume must reject same-length tampered partial file");
+
+        // Deleting a non-empty partial file must fail resume instead of committing stale digest state.
+        fs::remove_file(&data_path).unwrap();
+        assert!(ing.writer("default", "linked", 0, "").is_err(), "resume must reject missing non-empty partial file");
+
+        // A FIFO at the data path must fail immediately without blocking.
+        mkfifo(&data_path);
+        assert!(ing.writer("default", "linked", 0, "").is_err(), "resume must reject FIFO data path without blocking");
         fs::remove_dir_all(&d).unwrap();
     }
 }
