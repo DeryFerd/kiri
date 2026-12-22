@@ -251,9 +251,14 @@ impl Ingests {
             let path = self.dir.join(&k);
             // A sidecar an earlier Kiri left readable by others is made
             // private again (best effort; the next save is private anyway).
+            // O_NOFOLLOW ensures a symlink left at the sidecar path is never
+            // followed to change its target's permissions.
             {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = fs::set_permissions(self.dir.join(format!("{k}.json")), fs::Permissions::from_mode(0o600));
+                use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+                let side_path = self.dir.join(format!("{k}.json"));
+                if let Ok(sf) = File::options().read(true).custom_flags(libc::O_NOFOLLOW).open(&side_path) {
+                    let _ = sf.set_permissions(fs::Permissions::from_mode(0o600));
+                }
             }
             // Resume the partial file as it is; if it is gone (removed from
             // outside), a fresh private file. `create_private` refuses a link.
@@ -710,6 +715,14 @@ mod tests {
         let side = dir.join(format!("{k}.json"));
         assert!(!fs::symlink_metadata(&side).unwrap().file_type().is_symlink(), "the sidecar must be a regular file");
         assert!(Ingests::open(&d).unwrap().status("default", "linked").is_some(), "the sidecar holds the ingest");
+        // Resuming when a symlink sits at the sidecar path must not chmod the target.
+        drop(_w);
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&sentinel, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::remove_file(&side).unwrap();
+        std::os::unix::fs::symlink(&sentinel, &side).unwrap();
+        let _w2 = ing.writer("default", "linked", 0, "").unwrap();
+        assert_eq!(fs::metadata(&sentinel).unwrap().permissions().mode() & 0o777, 0o644, "resume must not chmod through a sidecar symlink");
         fs::remove_dir_all(&d).unwrap();
     }
 }
