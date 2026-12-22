@@ -1231,7 +1231,7 @@ tr.row:hover td.actions .acts-row { background: linear-gradient(var(--fwd), tran
 .content:has(> .settings) { display: flex; flex-direction: column; overflow: hidden; padding-block: 0; padding-inline-end: 0; }
 .settings { flex: 1; min-height: 0; display: grid; grid-template-columns: 180px minmax(0, 1fr); gap: 28px; align-items: stretch; }
 .settings .tabs { display: grid; gap: 2px; align-content: start; padding-block: 4px 20px; overflow-y: auto; }
-.settings-body { min-width: 0; height: 100%; overflow-y: auto; overflow-x: hidden; padding-block: 4px calc(20px + var(--hold, 0px)); padding-inline-end: 24px; }
+.settings-body { min-width: 0; height: 100%; overflow-y: auto; overflow-x: hidden; padding-block: 4px calc(20px + var(--hold, 0px)); padding-inline: 4px 24px; margin-inline-start: -4px; }
 .settings-body > :is(.pane, .panes) { max-width: 652px; }
 .settings .tabs button { display: flex; align-items: center; gap: 9px; height: 31px; padding: 0 10px; border: 0; border-radius: 7px; background: transparent;
                          color: var(--muted); font: 500 var(--fs) var(--ui-font); text-align: var(--start); cursor: pointer; }
