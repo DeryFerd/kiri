@@ -306,6 +306,40 @@ fn sanitize_terminal(s: &str) -> String {
         .collect()
 }
 
+/// The JSON value a setting of declared `kind` gets from the text typed on
+/// the command line. A `number` or `switch` setting is given the JSON number
+/// or boolean the daemon's check asks for; every other setting keeps the text
+/// as typed, so a text or choice setting whose value is `1`, `true` or `007`
+/// is not turned into something else and refused. A setting whose type the
+/// daemon does not name (`None`) is sent as the text it is, and the daemon
+/// says why it does not fit.
+fn typed_value(kind: Option<&str>, raw: &str) -> Value {
+    match kind {
+        Some("switch") if raw == "true" => json!(true),
+        Some("switch") if raw == "false" => json!(false),
+        Some("number") => raw.parse::<f64>().map_or_else(|_| json!(raw), |n| json!(n)),
+        _ => json!(raw),
+    }
+}
+
+/// The type plugin `id` declares for its setting `key`, as the daemon
+/// reports it, or `None` when it cannot be told.
+fn setting_kind(id: &str, key: &str) -> Option<String> {
+    let resp = client::request("GET", "/kiri/plugins", None).ok()?;
+    if !resp.ok() {
+        return None;
+    }
+    resp.json()["plugins"]
+        .as_array()?
+        .iter()
+        .find(|p| p["id"].as_str() == Some(id))?["settings"]
+        .as_array()?
+        .iter()
+        .find(|s| s["key"].as_str() == Some(key))
+        .and_then(|s| s["type"].as_str())
+        .map(str::to_owned)
+}
+
 fn cmd_set(args: &[String]) -> i32 {
     if args.len() < 3 {
         eprintln!("usage: kiri plugin set NAME KEY VALUE");
@@ -320,15 +354,8 @@ fn cmd_set(args: &[String]) -> i32 {
         eprintln!("kiri: {e}");
         return 1;
     }
-    let val: Value = if raw_val == "true" {
-        json!(true)
-    } else if raw_val == "false" {
-        json!(false)
-    } else if let Ok(n) = raw_val.parse::<f64>() {
-        json!(n)
-    } else {
-        json!(raw_val)
-    };
+    let kind = setting_kind(id, key);
+    let val = typed_value(kind.as_deref(), raw_val);
     let body = json!({ key: val });
     match client::request("PUT", &format!("/kiri/plugins/{id}/settings"), Some(&body)) {
         Ok(r) if r.ok() => 0,
@@ -736,6 +763,60 @@ fn cmd_search(args: &[String]) -> i32 {
         println!("{id:<20} {cat:<16} {rt:<8} {net:<10} {desc}");
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A setting as a manifest declares it.
+    fn setting(kind: &str, choices: &[&str]) -> manifest::Setting {
+        manifest::Setting {
+            key: "k".into(),
+            label: "K".into(),
+            help: String::new(),
+            kind: kind.into(),
+            default: Value::Null,
+            choices: choices.iter().map(|c| (*c).to_owned()).collect(),
+            group: String::new(),
+            style: String::new(),
+            when: Default::default(),
+            link: String::new(),
+        }
+    }
+
+    /// A value typed for a setting is what the daemon's own check accepts
+    /// for that setting's declared type: a text or choice setting keeps
+    /// "1", "true" and "007" as the text they are, where before they were
+    /// turned into a number or a boolean and refused.
+    #[test]
+    fn a_setting_value_is_typed_as_the_manifest_says() {
+        let accepted = |kind: &str, choices: &[&str], raw: &str| {
+            let v = typed_value(Some(kind), raw);
+            setting(kind, choices).check(&v).is_ok()
+        };
+        for raw in ["1", "true", "false", "3.14", "007", "1e3"] {
+            assert_eq!(typed_value(Some("text"), raw), json!(raw), "text {raw}");
+            assert!(accepted("text", &[], raw), "text {raw}");
+        }
+        for raw in ["true", "1", "0", "3.14"] {
+            assert_eq!(typed_value(Some("choice"), raw), json!(raw), "choice {raw}");
+            assert!(accepted("choice", &[raw], raw), "choice {raw}");
+        }
+        assert_eq!(typed_value(Some("secret"), "1"), json!("1"));
+        assert!(accepted("secret", &[], "1"));
+        assert!(accepted("url", &[], "https://example.com/1"));
+        // A number and a switch are still the JSON they need.
+        assert_eq!(typed_value(Some("number"), "42"), json!(42.0));
+        assert!(accepted("number", &[], "42"));
+        assert_eq!(typed_value(Some("switch"), "true"), json!(true));
+        assert_eq!(typed_value(Some("switch"), "false"), json!(false));
+        assert!(accepted("switch", &[], "true"));
+        // A setting the daemon did not name, or a type Kiri does not know,
+        // keeps the text: the daemon answers with what it wants instead.
+        assert_eq!(typed_value(None, "true"), json!("true"));
+        assert_eq!(typed_value(Some("future"), "1"), json!("1"));
+    }
 }
 
 fn cmd_pack(args: &[String]) -> i32 {
