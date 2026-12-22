@@ -21,6 +21,9 @@ struct Bounds {
     per_read: Option<Duration>,
 }
 
+/// The most redirects a build's fetch follows, as Go's client does.
+const MAX_REDIRECTS: u32 = 10;
+
 /// An agent for one request of a build: its connections are made by
 /// [`Tcp`], so the build's cancel ends a connect, and closes a connection
 /// at once (`while_not_cancelled` shuts it down; dropped, it is reset).
@@ -29,12 +32,11 @@ fn agent_with(url: &str, bounds: Bounds, cancel: &Cancel) -> ureq::Agent {
     let mut cfg = ureq::Agent::config_builder()
         // Any status is the core's to judge (`invalid response status N`).
         .http_status_as_error(false)
-        // At most 10, as Go's client follows them.
-        .max_redirects(10)
-        // An Authorization header never follows a redirect ureq makes: a
-        // URL's own password is sent again only where its user is kept (a
-        // relative Location), as Go's client does under BuildKit.
-        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
+        // Redirects are followed by hand in `fetch`, so each hop is checked
+        // against `KIRI_HOST_LOOPBACK` before anything is dialled. A URL's
+        // own password is sent again only where its user is kept (a relative
+        // Location), as Go's client does under BuildKit.
+        .max_redirects(0)
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_global(bounds.global)
         .timeout_per_read(bounds.per_read)
@@ -52,10 +54,8 @@ fn agent_with(url: &str, bounds: Bounds, cancel: &Cancel) -> ureq::Agent {
         .chain(Socks5 { cancel: cancel.clone() })
         .chain(Tcp { cancel: cancel.clone() })
         .chain(RustlsConnector::default());
-    if cfg!(target_os = "macos") {
-        return ureq::Agent::with_parts(config, connector, HostNames);
-    }
-    ureq::Agent::with_parts(config, connector, ureq::unversioned::resolver::DefaultResolver::default())
+    let resolver = Policy { host_names: cfg!(target_os = "macos"), guard: !super::ports::host_loopback() };
+    ureq::Agent::with_parts(config, connector, resolver)
 }
 
 fn canceled() -> io::Error {
@@ -361,23 +361,102 @@ impl Drop for Conn {
 /// container's /etc/hosts, the guest's DNS answers them for build steps).
 const HOST_NAMES: [&str; 3] = ["host.docker.internal", "host.kiri.internal", "gateway.docker.internal"];
 
-/// On a Mac those names lead to the Mac's own loopback, through the VM's
-/// relay (ports.rs host_bound), and this daemon runs on the Mac: it reaches
-/// the same place at 127.0.0.1. So the native `ADD <url>` fetched here
-/// finds what a step's `curl` or the fallback BuildKit's ADD finds, with no
-/// line for the name in the Mac's /etc/hosts. Any other name is the
-/// system's to resolve.
+/// Resolves a build fetch's destination with two policies:
+///
+/// * `host_names`: on a Mac `HOST_NAMES` lead to the Mac's own loopback,
+///   through the VM's relay (ports.rs host_bound), and this daemon runs on
+///   the Mac: it reaches the same place at 127.0.0.1. So the native
+///   `ADD <url>` fetched here finds what a step's `curl` or the fallback
+///   BuildKit's ADD finds, with no line for the name in the Mac's /etc/hosts.
+///   Any other name is the system's to resolve.
+/// * `guard`: with `KIRI_HOST_LOOPBACK=off`, a fetch must not reach the
+///   host's loopback, unspecified or link-local addresses, whether named
+///   directly, through one of `HOST_NAMES`, or by a name that resolves to
+///   one. The daemon's own configured proxy is still dialled.
 #[derive(Debug)]
-struct HostNames;
+struct Policy {
+    host_names: bool,
+    guard: bool,
+}
 
-impl ureq::unversioned::resolver::Resolver for HostNames {
+impl ureq::unversioned::resolver::Resolver for Policy {
     fn resolve(&self, uri: &ureq::http::Uri, config: &ureq::config::Config, timeout: ureq::unversioned::transport::NextTimeout) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
-        if let Some(addr) = host_name_addr(uri) {
+        let proxy = is_proxy_uri(uri, config);
+        if self.guard && !proxy && let Some(why) = refused_destination(uri) {
+            return Err(ureq::Error::Io(io::Error::new(io::ErrorKind::PermissionDenied, why)));
+        }
+        if self.host_names && let Some(addr) = host_name_addr(uri) {
             let mut out = self.empty();
             out.push(addr);
             return Ok(out);
         }
-        ureq::unversioned::resolver::DefaultResolver::default().resolve(uri, config, timeout)
+        let addrs = ureq::unversioned::resolver::DefaultResolver::default().resolve(uri, config, timeout)?;
+        if self.guard && !proxy {
+            for addr in &addrs {
+                if refused_ip(addr.ip()) {
+                    return Err(ureq::Error::Io(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("refused {}: KIRI_HOST_LOOPBACK is off", addr.ip()),
+                    )));
+                }
+            }
+        }
+        Ok(addrs)
+    }
+}
+
+/// Whether `uri` is the daemon's own configured proxy (which may listen on
+/// the host's loopback, as the daemon's settings say), not a destination a
+/// build chose.
+fn is_proxy_uri(uri: &ureq::http::Uri, config: &ureq::config::Config) -> bool {
+    config.proxy().is_some_and(|p| p.uri() == uri)
+}
+
+/// Why `uri` is refused with `KIRI_HOST_LOOPBACK=off`, if it is: a name that
+/// reaches this computer's loopback, or an address that is loopback,
+/// unspecified, link-local (cloud metadata), multicast or broadcast.
+fn refused_destination(uri: &ureq::http::Uri) -> Option<String> {
+    let host = uri.authority()?.host();
+    let bare = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
+    if loopback_name(bare) {
+        return Some(format!("{bare} leads to this computer's loopback and KIRI_HOST_LOOPBACK is off"));
+    }
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>()
+        && refused_ip(ip)
+    {
+        return Some(format!("{ip} is a local or link-local address and KIRI_HOST_LOOPBACK is off"));
+    }
+    None
+}
+
+/// Whether `host` (without brackets) is a name that reaches this computer's
+/// own loopback: `localhost`, `*.localhost`, or the Mac's `HOST_NAMES`.
+fn loopback_name(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    h == "localhost" || h.ends_with(".localhost") || HOST_NAMES.iter().any(|n| h == *n)
+}
+
+/// Whether `ip` must not be reached with `KIRI_HOST_LOOPBACK=off`: loopback,
+/// unspecified (`0.0.0.0/8`, `::`), link-local (`169.254.0.0/16`, `fe80::/10`,
+/// cloud metadata), multicast, broadcast, or an IPv4 form embedded in IPv6.
+fn refused_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback() || v4.is_unspecified() || v4.is_link_local() || v4.is_multicast() || v4.is_broadcast() || o[0] == 0
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return refused_ip(IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s[0] & 0xffc0) == 0xfe80
+                || v6.to_ipv4().is_some_and(|v4| refused_ip(IpAddr::V4(v4)))
+        }
     }
 }
 
@@ -410,6 +489,8 @@ pub(super) fn get_bounded(url: &str, out: &mut dyn Write, max: u64, total: Durat
 }
 
 /// One GET within `bounds`, at most `limit` body bytes, ended by `cancel`.
+/// Redirects are followed here, one hop at a time, so every hop's
+/// destination is checked against `KIRI_HOST_LOOPBACK` before it is dialled.
 fn fetch(url: &str, out: &mut dyn Write, limit: u64, bounds: Bounds, cancel: &Cancel) -> Result<HttpReply, Error> {
     // Go names the request in a transport error: `Get "url": ...`.
     let failed = |e: &dyn std::fmt::Display| Error::Io(io::Error::other(format!("Get {:?}: {e}", redact(url))));
@@ -417,20 +498,108 @@ fn fetch(url: &str, out: &mut dyn Write, limit: u64, bounds: Bounds, cancel: &Ca
         return Err(Error::Io(canceled()));
     }
     let agent = agent_with(url, bounds, cancel);
+    let started = std::time::Instant::now();
     let got = while_not_cancelled(&agent, cancel, || -> Result<HttpReply, Error> {
-        let mut resp = agent.get(url).call().map_err(|e| failed(&e))?;
-        let status = resp.status().as_u16();
-        let last_modified = resp.headers().get("last-modified").and_then(|v| v.to_str().ok()).map(str::to_owned);
-        if (200..300).contains(&status) {
-            let mut w = Bounded { out: &mut *out, left: limit, limit, cancel };
-            io::copy(&mut resp.body_mut().with_config().limit(u64::MAX).reader(), &mut w).map_err(|e| failed(&e))?;
+        let mut current = url.to_owned();
+        for hop in 0..=MAX_REDIRECTS {
+            let uri: ureq::http::Uri = current.parse().map_err(|e| failed(&e))?;
+            if !super::ports::host_loopback()
+                && let Some(why) = refused_destination(&uri)
+            {
+                return Err(Error::Io(io::Error::other(format!("Get {:?}: {why}", redact(&current)))));
+            }
+            // The whole fetch, redirects included, stays within `bounds.global`.
+            let left = bounds.global.map(|g| g.saturating_sub(started.elapsed()));
+            if left.is_some_and(|d| d.is_zero()) {
+                return Err(failed(&"timeout: global"));
+            }
+            let mut req = agent.get(current.as_str());
+            if let Some(left) = left {
+                req = req.config().timeout_global(Some(left)).build();
+            }
+            let mut resp = req.call().map_err(|e| failed(&e))?;
+            let status = resp.status().as_u16();
+            // 304 is a redirection code but names no other address (as ureq
+            // treats it): any other 3xx sends the request to `Location`.
+            if (300..400).contains(&status) && status != 304 {
+                let Some(location) = resp.headers().get("location").and_then(|v| v.to_str().ok()).map(str::to_owned) else {
+                    return Err(failed(&"protocol: missing a location header"));
+                };
+                if hop == MAX_REDIRECTS {
+                    return Err(failed(&"too many redirects"));
+                }
+                current = redirect_url(&current, &location).map_err(|e| failed(&e))?;
+                continue;
+            }
+            let last_modified = resp.headers().get("last-modified").and_then(|v| v.to_str().ok()).map(str::to_owned);
+            if (200..300).contains(&status) {
+                let mut w = Bounded { out: &mut *out, left: limit, limit, cancel };
+                io::copy(&mut resp.body_mut().with_config().limit(u64::MAX).reader(), &mut w).map_err(|e| failed(&e))?;
+            }
+            return Ok(HttpReply { status, last_modified });
         }
-        Ok(HttpReply { status, last_modified })
+        unreachable!()
     });
     if cancel.is_cancelled() {
         return Err(Error::Io(canceled()));
     }
     got
+}
+
+/// A redirect's `Location`, made absolute against `from` (RFC 3986 §5): an
+/// absolute Location replaces the whole URL (so the URL's own user and
+/// password are dropped, as Go's client does under BuildKit); a relative or
+/// root-relative one keeps `from`'s scheme, host and user.
+fn redirect_url(from: &str, location: &str) -> Result<String, String> {
+    let base: ureq::http::Uri = from.parse().map_err(|_| format!("bad uri: {from}"))?;
+    if has_scheme(location) {
+        let loc = location.parse::<ureq::http::Uri>().map_err(|_| format!("location header is malformed: {location}"))?;
+        if !matches!(loc.scheme_str(), Some("http" | "https")) || loc.authority().is_none() {
+            return Err(format!("location header is malformed: {location}"));
+        }
+        return Ok(location.to_owned());
+    }
+    let scheme = base.scheme_str().unwrap_or("http");
+    if location.starts_with("//") {
+        return Ok(format!("{scheme}:{location}"));
+    }
+    let base_path = base.path();
+    let joined = if location.starts_with('/') {
+        location.to_owned()
+    } else if location.starts_with('?') {
+        format!("{base_path}{location}")
+    } else {
+        let mut segments: Vec<&str> = base_path.split('/').collect();
+        if segments.len() > 1 {
+            segments.pop();
+        }
+        for segment in location.split('/') {
+            match segment {
+                "." => {}
+                ".." => {
+                    if segments.len() == 1 {
+                        return Err(format!("location header is malformed: {location}"));
+                    }
+                    segments.pop();
+                }
+                s => segments.push(s),
+            }
+        }
+        segments.join("/")
+    };
+    let authority = base.authority().map(|a| a.as_str()).unwrap_or_default();
+    let next = format!("{scheme}://{authority}{joined}");
+    next.parse::<ureq::http::Uri>().map_err(|_| format!("location header is malformed: {location}"))?;
+    Ok(next)
+}
+
+/// Whether `s` starts with an RFC 3986 scheme (`name:`), so it names an
+/// absolute URL rather than a relative reference.
+fn has_scheme(s: &str) -> bool {
+    s.find("://").is_some_and(|i| {
+        let scheme = &s[..i];
+        scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+    })
 }
 
 /// The most a URL context's download may be, whatever the core asks (its
@@ -1048,5 +1217,174 @@ mod tests {
         let r = get_bounded(&url, &mut out, 1 << 20, Duration::from_secs(30), Duration::from_secs(30), &none).unwrap();
         assert_eq!((r.status, r.last_modified.as_deref(), out.as_slice()), (200, Some("Tue, 14 Nov 2023 22:18:22 GMT"), &b"abc"[..]));
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn redirects_are_resolved_as_rfc3986_says_and_keep_a_urls_user_only_relatively() {
+        let at = |from: &str, loc: &str| redirect_url(from, loc);
+        // An absolute Location replaces the whole URL (and its user).
+        assert_eq!(at("http://example.com/a/b", "http://other.example.com/c").unwrap(), "http://other.example.com/c");
+        assert_eq!(at("http://u:pw@h:1/a/b", "http://h:1/c").unwrap(), "http://h:1/c");
+        // Root-relative, relative, query-only and network-path references keep
+        // the base's scheme and authority (the URL's own user included).
+        assert_eq!(at("https://example.com/a/b", "/c").unwrap(), "https://example.com/c");
+        assert_eq!(at("https://example.com/a/b", "c/d").unwrap(), "https://example.com/a/c/d");
+        assert_eq!(at("https://example.com/a/b", "../c").unwrap(), "https://example.com/c");
+        assert_eq!(at("http://h/a/b?x=1", "?y=2").unwrap(), "http://h/a/b?y=2");
+        assert_eq!(at("http://u:pw@h:1/a/b", "/c").unwrap(), "http://u:pw@h:1/c");
+        assert_eq!(at("https://www.wikidata.org/wiki/Special:EntityData/Q2", "//www.wikidata.org/wiki/Special:EntityData/Q2.ttl").unwrap(), "https://www.wikidata.org/wiki/Special:EntityData/Q2.ttl");
+        assert_eq!(at("http://example.com/a/b", "//other.example.com/c").unwrap(), "http://other.example.com/c");
+        assert_eq!(at("https://example.com/x", "//other.example.com:8443/y?q=1").unwrap(), "https://other.example.com:8443/y?q=1");
+        // Above the root, another scheme, or a broken Location is refused.
+        assert!(at("http://h/a/b", "../../../c").is_err());
+        assert!(at("http://h/a/b", "ftp://h/c").is_err());
+        assert!(at("http://h/a/b", "http://[bad").is_err());
+    }
+
+    #[test]
+    fn host_loopback_off_refuses_loopback_link_local_and_host_names_only() {
+        let refused = |u: &str| refused_destination(&u.parse().unwrap()).is_some();
+        for u in [
+            "http://127.0.0.1/x",
+            "http://127.1.2.3/x",
+            "http://localhost/x",
+            "http://app.localhost/x",
+            "http://LOCALHOST./x",
+            "http://host.docker.internal:8999/x",
+            "http://host.kiri.internal/x",
+            "http://gateway.docker.internal/x",
+            "http://0.0.0.0/x",
+            "http://[::1]/x",
+            "http://[::]/x",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[fe80::1]/x",
+            "http://[::ffff:127.0.0.1]/x",
+            "http://[::ffff:169.254.169.254]/x",
+            "http://224.0.0.1/x",
+            "http://255.255.255.255/x",
+        ] {
+            assert!(refused(u), "{u} must be refused with KIRI_HOST_LOOPBACK=off");
+        }
+        // Public addresses, private LAN addresses, and names that only look
+        // like the host names are still fetched (the flag is about loopback).
+        for u in [
+            "http://93.184.216.34/x",
+            "http://10.0.0.5/x",
+            "http://192.168.1.10/x",
+            "http://[2606:4700:4700::1111]/x",
+            "http://example.com/x",
+            "http://host.docker.internal.example.com/x",
+            "http://notlocalhost/x",
+        ] {
+            assert!(!refused(u), "{u} must still be fetched with KIRI_HOST_LOOPBACK=off");
+        }
+    }
+
+    /// `KIRI_HOST_LOOPBACK=off` also keeps a build's host-side `ADD <url>` /
+    /// URL-context fetch away from the host's loopback and link-local
+    /// addresses, as it does for a container's own connections (#995).
+    #[test]
+    fn host_loopback_off_refuses_host_names_and_loopback_addresses() {
+        const CHILD: &str = "KIRI_TEST_BUILDFETCH_HOST_LOOPBACK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "daemon::buildfetch::tests::host_loopback_off_refuses_host_names_and_loopback_addresses", "--test-threads=1"])
+                .env("KIRI_HOST_LOOPBACK", "off")
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"), "the child test did not run");
+            return;
+        }
+        // A listener on the host's loopback that a refused fetch must not reach.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (a2, s2) = (accepted.clone(), stop.clone());
+        let srv = std::thread::spawn(move || {
+            while !s2.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Ok((mut c, _)) = l.accept() {
+                    a2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = c.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        for url in [
+            format!("http://127.0.0.1:{port}/x"),
+            format!("http://localhost:{port}/x"),
+            format!("http://host.docker.internal:{port}/x"),
+            format!("http://host.kiri.internal:{port}/x"),
+            format!("http://gateway.docker.internal:{port}/x"),
+            "http://[::1]:9/x".to_owned(),
+            "http://169.254.169.254/latest/meta-data/".to_owned(),
+            "http://0.0.0.0:9/x".to_owned(),
+            "http://[fe80::1]:9/x".to_owned(),
+        ] {
+            let mut out = Vec::new();
+            let e = get(&url, &mut out, &Cancel::default()).expect_err(&url);
+            assert!(e.to_string().contains("KIRI_HOST_LOOPBACK"), "{url}: {e}");
+            assert!(out.is_empty(), "{url}");
+        }
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        srv.join().unwrap();
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0, "a refused fetch reached the host's loopback listener");
+
+        // A redirect to the host's loopback is refused at the hop too: the
+        // server lives on a non-loopback local address (when there is one),
+        // so the first hop is allowed and the second must not be dialled.
+        if let Some(lan) = non_loopback_ipv4() {
+            let loopback = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            loopback.set_nonblocking(true).unwrap();
+            let lo_port = loopback.local_addr().unwrap().port();
+            let stop2 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (a3, s3) = (accepted.clone(), stop2.clone());
+            let lo_srv = std::thread::spawn(move || {
+                while !s3.load(std::sync::atomic::Ordering::SeqCst) {
+                    if let Ok((mut c, _)) = loopback.accept() {
+                        a3.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let _ = c.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok");
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let redir = std::net::TcpListener::bind((lan, 0)).unwrap();
+            redir.set_nonblocking(true).unwrap();
+            let redir_port = redir.local_addr().unwrap().port();
+            let answer = format!("HTTP/1.1 302 Found\r\nConnection: close\r\nLocation: http://127.0.0.1:{lo_port}/x\r\nContent-Length: 0\r\n\r\n");
+            let s4 = stop2.clone();
+            let redir_srv = std::thread::spawn(move || {
+                while !s4.load(std::sync::atomic::Ordering::SeqCst) {
+                    if let Ok((mut c, _)) = redir.accept() {
+                        use std::io::Read as _;
+                        let mut buf = [0u8; 1024];
+                        let _ = c.set_read_timeout(Some(Duration::from_millis(500)));
+                        let _ = c.read(&mut buf);
+                        let _ = c.write_all(answer.as_bytes());
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let mut out = Vec::new();
+            let e = get(&format!("http://{lan}:{redir_port}/r"), &mut out, &Cancel::default()).expect_err("redirect to loopback");
+            assert!(e.to_string().contains("KIRI_HOST_LOOPBACK"), "{e}");
+            stop2.store(true, std::sync::atomic::Ordering::SeqCst);
+            lo_srv.join().unwrap();
+            redir_srv.join().unwrap();
+            assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0, "a redirect reached the host's loopback listener");
+        }
+    }
+
+    /// A local non-loopback IPv4 address (none on a host without a network).
+    fn non_loopback_ipv4() -> Option<std::net::Ipv4Addr> {
+        let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        s.connect("192.0.2.1:9").ok()?;
+        match s.local_addr().ok()?.ip() {
+            std::net::IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => Some(v4),
+            _ => None,
+        }
     }
 }
