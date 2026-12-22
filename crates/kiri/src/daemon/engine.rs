@@ -9039,6 +9039,26 @@ impl Engine {
         vm.is_none_or(|v| v.is_disconnected())
     }
 
+    /// Which of our Docker-visible containers holds `(port, proto, ip)` on the
+    /// host, for a friendly "in use by container ..." bind error. Best effort:
+    /// the holder can be gone by the time we look, so `None` keeps Docker's
+    /// plain words. Internal containerd/CRI tasks (`spec.owner.is_some()`) are
+    /// skipped so Docker errors never leak internal `ctrd:` identifiers.
+    fn port_holder(&self, port: u16, proto: &str, ip: &str, exclude: &str) -> Option<String> {
+        let name = {
+            let st = self.lock();
+            st.containers
+                .values()
+                .find(|c| {
+                    c.id.as_str() != exclude
+                        && c.spec.owner.is_none()
+                        && c.forwards.as_ref().is_some_and(|fw| fw.holds_port(port, proto, ip))
+                })
+                .map(|c| c.name.clone())
+        };
+        name.map(|n| format!("container \"{n}\""))
+    }
+
     fn start_container_ports(
         &self,
         vm: Option<&Arc<VmLink>>,
@@ -9052,7 +9072,7 @@ impl Engine {
             return (fixture.publish)(id, ports, target_ip, default_ip);
         }
         let vm = vm.ok_or_else(|| io::Error::other("the VM stopped"))?;
-        super::ports::start(vm.clone(), id, ports, target_ip, default_ip)
+        super::ports::start_with_holder(vm.clone(), id, ports, target_ip, default_ip, &|port, proto, ip| self.port_holder(port, proto, ip, id))
     }
 
     fn detach_guest_net(&self, vm: Option<&Arc<VmLink>>, id: &str, n: u32, bridge: &str, ip: [u8; 4]) -> io::Result<()> {
@@ -17185,6 +17205,29 @@ mod exit_forwards_tests {
         let id = engine.create(Some(name.into()), spec, &image).unwrap();
         engine.lock().containers.get_mut(&id).unwrap().status = Status::Running;
         (engine, id, dir)
+    }
+
+    /// A bind error can name the container that holds the port, without
+    /// blaming the container doing the bind or another protocol/address.
+    #[test]
+    fn port_holder_names_our_container_holding_the_port() {
+        let (engine, id, _dir) = engine_running("holder-a");
+        let binding = super::super::ports::Binding { container_port: 80, proto: "tcp".into(), host_ip: "".into(), host_port: 8000 };
+        engine.mark_running_with_ports_for_test(&id, [172, 17, 0, 2], vec![(binding, "0.0.0.0".into(), 8000)]);
+
+        assert!(engine.port_holder(8000, "tcp", "0.0.0.0", "another-id").is_some_and(|h| h.contains("holder-a")), "the holder's name");
+        assert_eq!(engine.port_holder(8000, "tcp", "0.0.0.0", &id), None, "never blame the container binding the port");
+        assert_eq!(engine.port_holder(8000, "udp", "0.0.0.0", "another-id"), None, "tcp and udp are different ports");
+        assert_eq!(engine.port_holder(8000, "tcp", "::", "another-id"), None, "IPv4 and IPv6 wildcards are different listeners");
+        assert_eq!(engine.port_holder(8001, "tcp", "0.0.0.0", "another-id"), None);
+        assert!(engine.port_holder(8000, "tcp", "127.0.0.1", "another-id").is_some(), "a wildcard covers a concrete address");
+
+        // Internal containerd/CRI tasks must never leak into Docker error messages.
+        engine.lock().containers.get_mut(&id).unwrap().spec.owner = Some(super::Owner {
+            namespace: "k8s.io".into(),
+            id: "pod-1".into(),
+        });
+        assert_eq!(engine.port_holder(8000, "tcp", "0.0.0.0", "another-id"), None, "owned ctrd/CRI tasks stay hidden from Docker errors");
     }
 
     /// `Event::Exited` must drop (unpublish + close listeners + join threads)

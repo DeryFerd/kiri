@@ -1161,6 +1161,9 @@ t port-many "50" bash -c "for i in \$(seq 50); do curl -s -m 5 -o /dev/null -w '
 t port-parallel "20" bash -c "for i in \$(seq 20); do curl -s -m 10 -o /dev/null -w '%{http_code}\n' http://localhost:18180 & done; wait"
 t port-big "10485760" bash -c "$D exec pub sh -c 'head -c 10485760 /dev/urandom > /usr/share/nginx/html/big.bin' && curl -s -m 30 -o /dev/null -w '%{size_download}' http://localhost:18180/big.bin"
 t port-clash "port is already allocated" $D run -d --name pub2 -p 18180:80 nginx:alpine
+# The holder is one of our own containers: name it, so the user knows what to
+# stop or which service's port to change (#1542, extending #176).
+t port-clash-names-container 'in use by container "pub"' $D run -d --name pub3 -p 18180:80 nginx:alpine
 t port-publish-all "80/tcp ->" bash -c "$D run -d --name puball -P nginx:alpine >/dev/null; $D port puball"
 t port-ipv6-listed "[::]:18180" $D port pub 80
 t port-ipv6-curl "Welcome to nginx" curl -sg -m 5 'http://[::1]:18180'
@@ -1174,7 +1177,7 @@ t port-exposed-stopped '{}' bash -c "$D stop -t 1 pubx >/dev/null; $D inspect -f
 # Exposed ports keep their protocol from the image and --expose, UDP and SCTP
 # included, in both Config.ExposedPorts and NetworkSettings.Ports (#620).
 t inspect-exposed-udp '{"132/sctp":{},"53/tcp":{},"53/udp":{},"5353/udp":{}} {"132/sctp":null,"53/tcp":null,"53/udp":null,"5353/udp":null}' bash -c "$D create --name pubudp-base alpine true >/dev/null && $D commit -c 'EXPOSE 53/udp 132/sctp' pubudp-base kiri-exp-udp:1 >/dev/null && $D run -d --name pubudp --expose 53 --expose 5353/udp kiri-exp-udp:1 sleep 60 >/dev/null && out=\$($D inspect -f '{{json .Config.ExposedPorts}} {{json .NetworkSettings.Ports}}' pubudp); $D rm -f pubudp pubudp-base >/dev/null 2>&1; $D rmi kiri-exp-udp:1 >/dev/null 2>&1; echo \"\$out\""
-$D rm -f pub pub2 puball pub6 pubx >/dev/null
+$D rm -f pub pub2 pub3 puball pub6 pubx >/dev/null
 code port-closed-after-stop 7 curl -s -m 2 http://localhost:18180
 # Spawning kiri-forge worker while a container publishes a host port must not
 # inherit that listening socket (#1089): recreating the container on the same
