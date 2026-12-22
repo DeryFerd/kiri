@@ -180,6 +180,21 @@ fn an_in_place_rewrite_is_seen() {
 }
 
 #[test]
+fn a_binary_without_an_execute_bit_is_not_ready() {
+    let n = Node::new("noexec");
+    n.file("etc/cni/net.d/10-calico.conflist", CALICO, 0o644);
+    n.bins("opt/cni/bin", &["calico", "bandwidth"]);
+    // A CNI installer that copied the binary without its execute bit yet.
+    n.file("opt/cni/bin/portmap", "#!/bin/sh\n", 0o644);
+    let cni = n.cni("etc/cni/net.d", &["opt/cni/bin"]);
+    let e = cni.network().unwrap_err();
+    assert!(e.contains("plugin \"portmap\"") && e.contains("is not executable"), "{e}");
+    // Made executable: the network is ready again.
+    fs::set_permissions(n.root.join("opt/cni/bin/portmap"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(kinds(&cni.network().unwrap()), ["calico", "bandwidth", "portmap"]);
+}
+
+#[test]
 fn a_missing_binary_is_not_ready_and_never_falls_through() {
     let n = Node::new("missing");
     n.file("etc/cni/net.d/05-cilium.conflist", CILIUM, 0o644);

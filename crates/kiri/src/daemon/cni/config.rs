@@ -20,7 +20,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::{Map, Value};
@@ -162,6 +162,12 @@ pub fn find_plugin(kind: &str, bin_dirs: &[PathBuf], trust: &Trust) -> Result<Pl
             Walk::Refused(why) => format!("plugin {kind:?}: {why}"),
             Walk::Missing => format!("plugin {kind:?}: {} is gone", path.display()),
         })?;
+        // A file without an execute bit cannot be run, whatever its owner:
+        // say so here, as the network is checked, rather than at exec. The
+        // bit is read from the descriptor that would run, as the checks above.
+        if m.permissions().mode() & 0o111 == 0 {
+            return Err(format!("plugin {kind:?}: {} is not executable", path.display()));
+        }
         return Ok(Plugin { kind: kind.to_owned(), path, file });
     }
     let dirs: Vec<String> = bin_dirs.iter().map(|d| d.display().to_string()).collect();
