@@ -1454,6 +1454,8 @@ code bind-mount-missing 125 $D run --rm --mount type=bind,source=/kiri/does/not/
 # Made 0755, each folder on the way too, as Docker makes them: on a Linux
 # host the daemon's umask (0027) must not shut out the user whose mount it is.
 t bind-v-creates "made 755 755" bash -c "$D run --rm -v $BIND/new/dir:/n alpine true && [ -d $BIND/new/dir ] && perl -e 'print q(made); printf q( %o), (stat)[2] & 07777 for @ARGV' $BIND/new $BIND/new/dir"
+# A source gone since the container was created is made again at its start.
+t bind-v-gone-at-start "made" bash -c "$D create --name bvgone -v $BIND/gone/dir:/n alpine true >/dev/null && $D run --rm -v $BIND:/b alpine rm -rf /b/gone && $D start -a bvgone && [ -d $BIND/gone/dir ] && echo made; $D rm -f bvgone >/dev/null"
 t bind-file "from the mac" $D run --rm -v "$BIND/hello.txt:/etc/greeting" alpine cat /etc/greeting
 code bind-recreate 0 env D="$D" bash "$(dirname "$0")/bind-recreate.sh"
 # A folder renamed, deleted or replaced on the Mac leaves a running

@@ -220,6 +220,8 @@ crates/kiri-win/src/ports.rs::before_container_op_syncs_immediately_without_two_
 crates/kiri-win/src/serve.rs::retire_if_ignores_trailing_exhaustion_from_replaced_bridge_and_delivers_eof_under_full_ctl_queue	#1049	trailing EMFILE close frames from an already-retired WSL bridge could retire its newly spawned replacement, and a full control queue could drop client half-close EOF
 crates/kiri-win/src/diag.rs::save_report_falls_back_when_shell_desktop_is_missing_or_unmounted	#1050	save_report failed when SHGetKnownFolderPath(FOLDERID_Desktop) returned None or a non-existent unmounted OneDrive Desktop folder instead of falling back to %USERPROFILE%\Desktop, %USERPROFILE%, and temp_dir
 bind-v-creates	#651	on a Linux host a folder made for a missing bind-mount source was 0750 (the service's umask), so its own user could not look into it; Docker makes it 0755
+bind-v-gone-at-start	#1577	a missing -v source was made when the container was created and never again, so a container whose folder had gone (one under /run, after a reboot) did not start; Docker makes it at every start
+crates/kiri/src/daemon/api.rs::a_bind_source_gone_since_create_is_made_again_at_start	#1577	the daemon dropped the mount line's create word once it had made the folder itself, so no later start knew a -v source may be made; a --mount one must still be refused
 bind-create-0200	#651	a file a container makes with mode 0200 in a bind mount must be readable from the host by its owner; the check also runs as a plain user now
 body-too-large-answered	#651	a request body over 8 MiB to an endpoint that does not stream it got no answer: the connection was dropped
 body-too-large-chunked	#651	the same with a chunked body: an empty reply where a 413 belongs

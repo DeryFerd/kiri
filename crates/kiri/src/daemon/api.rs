@@ -2971,7 +2971,8 @@ fn check_image_volume_line(line: &str) -> Result<(), Error> {
 /// Revalidates stored `spec.mounts` and `spec.mount_info` at container `start`
 /// and `docker cp` time, refusing stale pre-fix `/mnt/mac` shares, symlink
 /// escapes, tab-smuggled `Destination` fields, and disallowed volume drivers,
-/// while refreshing Mac bind symlinks and Linux/WSL socket paths.
+/// while refreshing Mac bind symlinks and Linux/WSL socket paths and making
+/// a `-v` bind's folder again if it has gone.
 /// Image volume lines are kept only for a container the containerd or CRI
 /// service owns (`owned`): Docker's API never makes one.
 pub(super) fn revalidate_and_refresh_mounts(
@@ -2984,7 +2985,9 @@ pub(super) fn revalidate_and_refresh_mounts(
     if !owned && guest.iter().any(|l| is_image_volume_line(l)) {
         return Err(Error::BadRequest("an image volume mount on a Docker container".into()));
     }
-    revalidate_mounts_for_selinux(engine, guest, info, super::binds::engine_socket, cfg!(target_os = "macos"), selinux_relabels)
+    let fresh = revalidate_mounts_for_selinux(engine, guest, info, super::binds::engine_socket, cfg!(target_os = "macos"), selinux_relabels)?;
+    remake_bind_sources(&fresh, info)?;
+    Ok(fresh)
 }
 
 #[cfg(test)]
@@ -3701,6 +3704,36 @@ fn prepare_bind_source_at(
     Ok(())
 }
 
+/// Makes a `-v` bind's source again when it has gone since the container was
+/// created, as Docker does at every start: a folder under /run is not there
+/// after a reboot, and a container with a restart policy must still come back.
+/// A `--mount` bind's is refused instead, there as at create.
+fn remake_bind_sources(guest: &[String], info: &[Value]) -> Result<(), Error> {
+    for m in info.iter().filter(|m| m["Type"] == "bind") {
+        let (Some(src), Some(dst)) = (m["Source"].as_str(), m["Destination"].as_str()) else { continue };
+        let guest_src = guest.iter().find_map(|line| {
+            let mut f = line.split('\t');
+            let line_src = f.next()?;
+            (f.next() == Some(dst) && f.next().is_some_and(|words| words.split(',').any(|w| w == "create"))).then_some(line_src)
+        });
+        let Some(guest_src) = guest_src else {
+            continue;
+        };
+        // Pre-upgrade containers on macOS can still carry VM-local `/opt` or
+        // `/usr/local` lines (without `/mnt/mac/`); let the guest make those
+        // inside the VM instead of attempting `mkdir` on the Mac.
+        if cfg!(target_os = "macos") && !guest_src.starts_with("/mnt/mac/") {
+            continue;
+        }
+        // `None` is a path of the VM's own: the guest makes that one.
+        let here = if cfg!(target_os = "macos") { mac_source(src)? } else { Some(src.to_owned()) };
+        if let Some(here) = here {
+            prepare_bind_source(src, &here, true)?;
+        }
+    }
+    Ok(())
+}
+
 /// Validates `VolumeOptions.Subpath` against Go's `filepath.IsLocal` rules
 /// plus separator and wire control-character guards:
 /// - must be relative (no leading `/`)
@@ -3914,7 +3947,9 @@ fn mounts_for_selinux(
                 }
                 prepare_bind_source(src, &here, create_missing)?;
                 // After a missing source was made, so its links are followed too.
-                let base_flags = bind_extra(false);
+                // `create` stays with the line: a source gone by a later start
+                // is made again then (see `remake_bind_sources`).
+                let base_flags = bind_extra(create_missing);
                 out.guest.push(format!("{}\t{dst}\t{}", guest_bind_source(src)?, flag(&base_flags)));
                 out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": mode, "RW": !ro, "Propagation": info_prop}));
             }
@@ -9936,6 +9971,41 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A `-v` source gone since the container was created (a folder under
+    /// /run, after a reboot) is made again at the next start, as Docker does;
+    /// a `--mount` one's is not, so its start still fails.
+    #[test]
+    fn a_bind_source_gone_since_create_is_made_again_at_start() {
+        let (root, engine) = engine_in("bind-source-gone", false);
+        let at = |name: &str| root.join(name).to_str().unwrap().to_owned();
+        let (v, mount, ro) = (at("run/v"), at("run/mount"), at("run/ro"));
+        std::fs::create_dir_all(&mount).unwrap();
+        let body = json!({"HostConfig": {
+            "Binds": [format!("{v}:/v"), format!("{ro}:/ro:ro")],
+            "Mounts": [{"Type": "bind", "Source": mount, "Target": "/m"}],
+        }});
+        let made = mounts(&body, &engine, &test_image("bind-source-gone:1")).unwrap();
+        assert!(std::path::Path::new(&v).is_dir(), "made at create");
+        std::fs::remove_dir_all(root.join("run")).unwrap();
+        revalidate_and_refresh_mounts(&engine, &made.guest, &made.info, false, false).unwrap();
+        for (path, there) in [(&v, true), (&ro, true), (&mount, false)] {
+            assert_eq!(std::path::Path::new(path).is_dir(), there, "{path}");
+        }
+        // On macOS, a pre-upgrade container with a VM-local `/opt` or `/usr/local`
+        // bind line (no `/mnt/mac/` prefix) must not try to `mkdir` on the Mac.
+        if cfg!(target_os = "macos") {
+            let vm_local_guest = vec!["/opt/kiri-preupgrade-vm-only-nonexistent\t/vm-opt\tcreate".to_owned()];
+            let vm_local_info = vec![json!({
+                "Type": "bind",
+                "Source": "/opt/kiri-preupgrade-vm-only-nonexistent",
+                "Destination": "/vm-opt",
+            })];
+            revalidate_and_refresh_mounts(&engine, &vm_local_guest, &vm_local_info, false, false)
+                .expect("pre-upgrade VM-local /opt bind must not fail on macOS");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn signals_like_docker() {
         for (raw, n) in [
@@ -12907,15 +12977,15 @@ mod resources_disk_tests {
         .unwrap();
         assert_eq!(m.info[0]["Mode"], "z");
         assert_eq!(m.info[0]["RW"], true);
-        assert!(m.guest[0].ends_with("\t/shared\trelabel=z"), "{:?}", m.guest[0]);
+        assert!(m.guest[0].ends_with("\t/shared\tcreate,relabel=z"), "{:?}", m.guest[0]);
         assert_eq!(m.info[1]["Mode"], "ro,Z");
         assert_eq!(m.info[1]["RW"], false);
-        assert!(m.guest[1].ends_with("\t/priv\trelabel=Z,ro"), "{:?}", m.guest[1]);
+        assert!(m.guest[1].ends_with("\t/priv\tcreate,relabel=Z,ro"), "{:?}", m.guest[1]);
 
         // `--volumes-from` keeps shared `relabel=z` while stripping private `relabel=Z`.
         let borrowed = volumes_from_mounts(&m.guest, &m.info, false);
-        assert!(borrowed[0].0.ends_with("\t/shared\trelabel=z"), "{:?}", borrowed[0].0);
-        assert!(borrowed[1].0.ends_with("\t/priv\tro"), "private relabel=Z stripped: {:?}", borrowed[1].0);
+        assert!(borrowed[0].0.ends_with("\t/shared\tcreate,relabel=z"), "{:?}", borrowed[0].0);
+        assert!(borrowed[1].0.ends_with("\t/priv\tcreate,ro"), "private relabel=Z stripped: {:?}", borrowed[1].0);
 
         // 2. Conflicting `:z,Z` / `:Z,z` fails with Docker's `invalid mode: ...` error.
         for bad_mode in ["z,Z", "Z,z"] {
