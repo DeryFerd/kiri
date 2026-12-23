@@ -66,7 +66,7 @@ pub(crate) enum Cmd {
     Run(String, Vec<String>),
     Container { action: String, id: String, name: String },
     RemoveVolume(String),
-    RemoveNetwork(String),
+    RemoveNetwork { id: String, name: String },
     About,
     Ports { id: String, ports: Value },
     Env { id: String, env: Vec<String> },
@@ -373,8 +373,16 @@ fn engine(rx: &Receiver<Cmd>, tx: Sender<Cmd>) {
             Ok(Cmd::RemoveVolume(name)) => {
                 crate::win::spawn_logged("kiri-rm-vol", move || act(expect_ok(client::request("DELETE", &format!("/volumes/{}", path_escape(&name)), None))));
             }
-            Ok(Cmd::RemoveNetwork(id)) => {
-                crate::win::spawn_logged("kiri-rm-net", move || act(expect_ok(client::request("DELETE", &format!("/networks/{id}"), None))));
+            Ok(Cmd::RemoveNetwork { id, name }) => {
+                crate::win::spawn_logged("kiri-rm-net", move || {
+                    match expect_ok(client::request("DELETE", &format!("/networks/{id}"), None)) {
+                        Ok(()) => {
+                            emit(json!({"type": "networkremoved", "id": id, "name": name}).to_string());
+                            send(Cmd::Refresh);
+                        }
+                        Err(e) => act(Err(e)),
+                    }
+                });
             }
             Ok(Cmd::Ports { id, ports }) => {
                 crate::win::spawn_logged("kiri-set-ports", move || act(set_ports(&id, ports)));
@@ -2210,7 +2218,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
             send(Cmd::Env { id: c.id, env });
         }
         "rmvol" => send(Cmd::RemoveVolume(c.name)),
-        "rmnet" => send(Cmd::RemoveNetwork(c.id)),
+        "rmnet" => send(Cmd::RemoveNetwork { id: c.id, name: c.name }),
         "about" => send(Cmd::About),
         // Settings → Builds and the first-run question; with a value, switches.
         "buildwith" => {

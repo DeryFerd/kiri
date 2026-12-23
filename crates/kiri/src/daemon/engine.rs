@@ -8036,6 +8036,13 @@ impl Engine {
         self.emit("network", action, &net.id, attrs, None);
     }
 
+    fn emit_network_lifecycle(&self, action: &str, net: &super::network::Network) {
+        let mut attrs = serde_json::Map::new();
+        attrs.insert("name".into(), net.name.clone().into());
+        attrs.insert("type".into(), net.driver.clone().into());
+        self.emit("network", action, &net.id, attrs, None);
+    }
+
     /// The guest bridges of the container's other networks that are
     /// user-defined, whose names its embedded DNS resolves.
     fn user_network_bridges(&self, spec: &Spec) -> Vec<String> {
@@ -8954,6 +8961,7 @@ impl Engine {
     pub fn network_create(&self, name: &str, settings: super::network::Settings) -> Result<super::network::Network, String> {
         let n = self.lock_networks().create(name, settings)?;
         self.sync_internal_subnets();
+        self.emit_network_lifecycle("create", &n);
         Ok(n)
     }
 
@@ -8963,6 +8971,9 @@ impl Engine {
         let n = self.lock_networks().find(key).cloned();
         self.lock_networks().remove(key)?;
         self.sync_internal_subnets();
+        if let Some(ref n) = n {
+            self.emit_network_lifecycle("destroy", n);
+        }
         if let Some(n) = n.filter(|n| !n.bridge.is_empty()) {
             if let Some(vm) = self.awake() {
                 let _ = vm.remove_bridge(&n.bridge);
@@ -18908,5 +18919,42 @@ mod random_tests {
         assert_eq!(super::event_level("container", "die", "app", "137"), Level::Warn);
         assert_eq!(super::event_level("container", "start", "app", ""), Level::Info);
         assert_eq!(super::event_level("image", "pull", "alpine", ""), Level::Info);
+    }
+
+    #[test]
+    fn network_create_and_remove_emit_lifecycle_events() {
+        let root = std::env::temp_dir().join(format!("kiri-net-events-{}", super::random_hex(6)));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = super::boot_without_vm(&root);
+        let (_, events) = engine.subscribe();
+
+        let created = engine
+            .network_create("temp-net", super::super::network::Settings::default())
+            .unwrap();
+        engine.network_remove(&created.id).unwrap();
+
+        let net_events: Vec<(String, String, String, String, bool)> = events
+            .try_iter()
+            .filter(|e| e["Type"] == "network")
+            .map(|e| {
+                (
+                    e["Action"].as_str().unwrap_or("").to_owned(),
+                    e["Actor"]["ID"].as_str().unwrap_or("").to_owned(),
+                    e["Actor"]["Attributes"]["name"].as_str().unwrap_or("").to_owned(),
+                    e["Actor"]["Attributes"]["type"].as_str().unwrap_or("").to_owned(),
+                    e["Actor"]["Attributes"].get("container").is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            net_events,
+            vec![
+                ("create".into(), created.id.clone(), "temp-net".into(), "bridge".into(), false),
+                ("destroy".into(), created.id, "temp-net".into(), "bridge".into(), false),
+            ]
+        );
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

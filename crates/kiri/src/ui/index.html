@@ -10952,6 +10952,12 @@ window.kiri = {
         paintEngine();
         if (ui.openAfter && ui.containers.some((c) => c.Id === ui.openAfter)) { openDetail(ui.openAfter); ui.openAfter = null; openedTab(); }
         break;
+      case "networkremoved":
+        ui.networks = ui.networks.filter((n) => n.Id !== e.id);
+        // Bulk removal shows its own summary.
+        if (e.name) toast("ok", tr("Removed {name}", { name: e.name }));
+        render();
+        break;
       case "volumesizes":
         ui.volSizes = e.sizes && typeof e.sizes === "object" ? e.sizes : {};
         ui.volSizesInFlight = Math.max(0, ui.volSizesInFlight - 1);
@@ -11360,7 +11366,7 @@ $("content").addEventListener("click", (ev) => {
     render();
   }
   else if (t("[data-usbbeta]")) setPref("usbBetaClosed", true);
-  else if ((el = t("[data-rmnet]"))) { const id = el.dataset.rmnet, n = ui.networks.find((x) => x.Id === id); confirmRemove(tr("Remove network {name}?", { name: esc(n?.Name || short(id)) }), "", tr("Remove"), () => send("rmnet", { id })); }
+  else if ((el = t("[data-rmnet]"))) { const id = el.dataset.rmnet, n = ui.networks.find((x) => x.Id === id); confirmRemove(tr("Remove network {name}?", { name: esc(n?.Name || short(id)) }), "", tr("Remove"), () => send("rmnet", { id, name: n?.Name || short(id) })); }
   else if ((el = t("[data-listenpub]"))) publishListening(el.dataset.listenpub);
   else if ((el = t("[data-open]"))) send("open", { name: el.dataset.open });
   else if ((el = t("[data-portmore]"))) openPortMenu(el.closest("[data-portmenu]") || el, el.dataset.portmore);

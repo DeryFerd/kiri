@@ -656,6 +656,8 @@ crates/kiri/src/singleflight.rs::two_requests_during_one_query_give_exactly_one_
 crates/kiri/src/daemon/health.rs::start_interval_is_capped_by_remaining_start_period	#1052	Health::next_wait slept the full start_interval (5s by default) even when less of start_period remained, delaying the first probe and regular interval past start_period
 health-start-interval-capped	#1052	a healthcheck with --health-interval 2s --health-start-period 2s waited 5s (default start_interval) instead of probing within the 2s start_period
 tests/ui/volume-network-used.js	#1062	Volumes and Networks views lacked a Used by column showing attached containers per state and container names in tooltips
+tests/ui/network-remove.js	#1545	a successful network removal left the deleted row in the list and showed no confirmation
+crates/kiri/src/daemon/engine.rs::network_create_and_remove_emit_lifecycle_events	#1545	network_create and network_remove emitted no Docker network create or destroy events so UI lists waited for periodic refresh
 tests/ui/window-script-types.js	#1033	setRail passed a boolean to setAttribute("aria-pressed"), dgTime called global isNaN on a Date, and [data-smore] chained void closeMenu()/showMenu() with ||
 tests/ui/logs-sort-order.js	#1081	Container and Compose log views could only display lines oldest-first without a toggle to view newest lines at the top
 crates/kiri/src/fontconfig.rs::bypass_stamp_persists_while_unchanged_and_retires_when_rebuilt_or_removed	#1078	stale or corrupt user ~/.cache/fontconfig files on Linux trapped WebKitWebProcess in a 100% CPU loop before first paint with a blank window and no diagnostic warning

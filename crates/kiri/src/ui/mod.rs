@@ -98,7 +98,7 @@ enum Cmd {
     /// `start`, `stop`, `restart`, `pause`, `unpause`, `remove`, or `rename` to `name`.
     Container { action: String, id: String, name: String },
     RemoveVolume(String),
-    RemoveNetwork(String),
+    RemoveNetwork { id: String, name: String },
     /// Settings → About: the engine's details.
     About,
     /// Settings → Domains: turn `*.kiri.local` on or off (asks for the password).
@@ -121,7 +121,7 @@ impl Cmd {
             Cmd::Run(name, _) => ("run", name.clone()),
             Cmd::Container { action, id, .. } => (action.as_str(), id.chars().take(12).collect()),
             Cmd::RemoveVolume(name) => ("rmvol", name.clone()),
-            Cmd::RemoveNetwork(id) => ("rmnet", id.chars().take(12).collect()),
+            Cmd::RemoveNetwork { id, .. } => ("rmnet", id.chars().take(12).collect()),
             Cmd::Ports { id, .. } => ("ports", id.chars().take(12).collect()),
             Cmd::Env { id, .. } => ("env", id.chars().take(12).collect()),
             Cmd::Domains(on) => ("domains", on.to_string()),
@@ -434,7 +434,16 @@ fn engine(rx: Receiver<Cmd>, tx: Sender<Cmd>) {
                 }
                 emit_docker_state();
             }),
-            Ok(Cmd::RemoveNetwork(id)) => spawn_op(move || act("rmnet", expect_ok(client::request("DELETE", &format!("/networks/{id}"), None)))),
+            Ok(Cmd::RemoveNetwork { id, name }) => {
+                let tx = tx.clone();
+                spawn_op(move || match expect_ok(client::request("DELETE", &format!("/networks/{id}"), None)) {
+                    Ok(()) => {
+                        emit(serde_json::json!({"type": "networkremoved", "id": id, "name": name}).to_string());
+                        let _ = tx.send(Cmd::Refresh);
+                    }
+                    Err(e) => act("rmnet", Err(e)),
+                });
+            }
             Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => {
                 quit_with(
                     stop_on_quit(),
@@ -3791,7 +3800,7 @@ fn handle_with(
         }
         "container" => tx.send(Cmd::Container { action: msg.action, id: msg.id, name: msg.name }),
         "rmvol" => tx.send(Cmd::RemoveVolume(msg.name)),
-        "rmnet" => tx.send(Cmd::RemoveNetwork(msg.id)),
+        "rmnet" => tx.send(Cmd::RemoveNetwork { id: msg.id, name: msg.name }),
         "ports" => tx.send(Cmd::Ports { id: msg.id, ports: msg.ports }),
         // A container's page: what it listens on, when it publishes nothing.
         "listening" => {
