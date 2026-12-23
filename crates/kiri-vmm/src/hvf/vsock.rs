@@ -14,10 +14,14 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::mem::GuestMemory;
-use super::virtio::{VIRTIO_F_VERSION_1, VirtQueue, VirtioDevice, VirtioMmio};
+use super::virtio::{VIRTIO_F_VERSION_1, VirtQueue, VirtioDevice};
 
 pub const HOST_CID: u64 = 2;
 pub const GUEST_CID: u64 = 3;
+
+/// The device's queue to the guest, and the one from it.
+const RX: usize = 0;
+const TX: usize = 1;
 
 const HDR_LEN: usize = 44;
 const TYPE_STREAM: u16 = 1;
@@ -243,6 +247,7 @@ pub struct VsockHost {
     inner: Arc<Mutex<VsockInner>>,
     wake_w: OwnedFd,
     next_ephemeral: AtomicU32,
+    guest_stopped: AtomicBool,
     stop: Arc<AtomicBool>,
 }
 
@@ -257,6 +262,7 @@ impl VsockHost {
             })),
             wake_w,
             next_ephemeral: AtomicU32::new(0x4000_0000),
+            guest_stopped: AtomicBool::new(false),
             stop: Arc::new(AtomicBool::new(false)),
         });
         Ok((host, wake_r))
@@ -276,9 +282,6 @@ impl VsockHost {
     }
 
     pub fn connect(&self, guest_port: u32, timeout: Duration) -> io::Result<OwnedFd> {
-        if self.stop.load(Ordering::Acquire) {
-            return Err(io::Error::new(io::ErrorKind::NotConnected, "VM is stopping"));
-        }
         let (host_fd, vmm_fd) = make_socketpair()?;
         let host_port = self.next_ephemeral.fetch_add(1, Ordering::Relaxed);
         let key = ConnKey { host_port, guest_port };
@@ -289,6 +292,10 @@ impl VsockHost {
         });
         {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            // Checked with `inner` locked, so whoever closes the connections finds this one or it is not made.
+            if self.stopped() {
+                return Err(io::Error::new(io::ErrorKind::NotConnected, "VM is stopping"));
+            }
             g.conns.insert(
                 key,
                 Conn {
@@ -323,9 +330,16 @@ impl VsockHost {
 
         let deadline = Instant::now() + timeout;
         let mut res = pending.result.lock().unwrap_or_else(|e| e.into_inner());
-        while res.is_none() {
-            if self.stop.load(Ordering::Acquire) {
+        loop {
+            // Checked before returning any answer, whose connection closes with the guest.
+            if self.stopped() {
+                drop(res);
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.conns.remove(&key);
                 return Err(io::Error::new(io::ErrorKind::NotConnected, "VM stopped"));
+            }
+            if let Some(res) = res.take() {
+                return res;
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -337,9 +351,28 @@ impl VsockHost {
             let (guard, _) = pending.cv.wait_timeout(res, left.min(Duration::from_millis(50))).unwrap_or_else(|e| e.into_inner());
             res = guard;
         }
-        res.take().unwrap()
     }
 
+    fn stopped(&self) -> bool {
+        self.guest_stopped.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire)
+    }
+
+    /// The guest has stopped, so the I/O worker closes every connection, each as
+    /// soon as all that the guest had sent on it is in the host's socket.
+    pub fn set_guest_stopped(&self) {
+        self.guest_stopped.store(true, Ordering::Release);
+        {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            for c in g.conns.values() {
+                if let Some(p) = &c.pending_dial {
+                    p.cv.notify_all();
+                }
+            }
+        }
+        self.wake();
+    }
+
+    /// Closes every connection at once, unread bytes and all, and ends the I/O worker.
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Release);
         {
@@ -372,6 +405,8 @@ impl VirtioVsock {
         let key = ConnKey { host_port: pkt.dst_port, guest_port: pkt.src_port };
 
         match pkt.op {
+            // Connections are closing or already closed after the guest stopped.
+            OP_REQUEST if self.host.stopped() => {}
             OP_REQUEST => {
                 if let Some(cb) = g.listeners.get(&pkt.dst_port).cloned() {
                     match make_socketpair() {
@@ -706,8 +741,7 @@ impl VirtioDevice for VirtioVsock {
     fn handle_queue(&mut self, queue_idx: usize, q: &mut VirtQueue, mem: &GuestMemory) -> bool {
         let mut signaled = false;
         match queue_idx {
-            // Queue 0: RX (host -> guest)
-            0 => {
+            RX => {
                 loop {
                     let pkt = {
                         let mut g = self.host.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -760,8 +794,7 @@ impl VirtioDevice for VirtioVsock {
                     self.host.wake();
                 }
             }
-            // Queue 1: TX (guest -> host)
-            1 => {
+            TX => {
                 while let Some(head) = q.pop_avail(mem) {
                     let chain = q.collect_chain(mem, head);
                     let mut raw = Vec::new();
@@ -938,11 +971,12 @@ fn process_conn_poll_event(
 
 /// Spawns the background vsock I/O worker that polls host socketpairs and
 /// delivers host->guest `OP_RW` / `OP_SHUTDOWN` / `OP_CREDIT_UPDATE` packets
-/// into the vsock RX virtqueue.
+/// into the vsock RX virtqueue. `serve_queue` runs the device's side of one
+/// of its queues, with the device locked.
 pub fn spawn_vsock_worker(
     host: Arc<VsockHost>,
     wake_r: OwnedFd,
-    vsock_mmio: Arc<Mutex<VirtioMmio<VirtioVsock>>>,
+    mut serve_queue: impl FnMut(usize) + Send + 'static,
 ) -> io::Result<JoinHandle<()>> {
     thread::Builder::new().name("kiri-vsock-io".into()).spawn(move || {
         let mut pollfds: Vec<libc::pollfd> = Vec::new();
@@ -954,13 +988,25 @@ pub fn spawn_vsock_worker(
             keys.clear();
             pollfds.push(libc::pollfd { fd: wake_r.as_raw_fd(), events: libc::POLLIN, revents: 0 });
 
+            let guest_stopped = host.guest_stopped.load(Ordering::Acquire);
+            if guest_stopped {
+                // Another vCPU may still be taking packets from the guest, or not have got to
+                // them. After this they are all in `to_host`, for the sweep below.
+                serve_queue(TX);
+            }
+
             let mut need_deliver = false;
             {
                 let mut g = host.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let VsockInner { conns, rx_packets, .. } = &mut *g;
+                if guest_stopped {
+                    // `true` from the drain: the host's end is gone too, so nobody reads the rest.
+                    conns.retain(|_, c| !drain_to_host(c) && !c.to_host.is_empty());
+                    rx_packets.clear();
+                }
                 for (&k, c) in conns.iter_mut() {
                     let mut ev = 0i16;
-                    if c.established && !c.host_sent_eof && rx_packets.len() < 128 {
+                    if !guest_stopped && c.established && !c.host_sent_eof && rx_packets.len() < 128 {
                         if c.peer_credit() > 0 {
                             ev |= libc::POLLIN;
                         } else if !c.credit_req_sent {
@@ -987,14 +1033,13 @@ pub fn spawn_vsock_worker(
                         keys.push(k);
                     }
                 }
-                if !rx_packets.is_empty() {
+                if !guest_stopped && !rx_packets.is_empty() {
                     need_deliver = true;
                 }
             }
 
             if need_deliver {
-                let mut m = vsock_mmio.lock().unwrap_or_else(|e| e.into_inner());
-                m.try_deliver_rx();
+                serve_queue(RX);
             }
 
             // SAFETY: valid `pollfds` slice; block until wake pipe or socket activity
@@ -1006,6 +1051,9 @@ pub fn spawn_vsock_worker(
             if pollfds[0].revents & libc::POLLIN != 0 {
                 let mut drain = [0u8; 64];
                 while unsafe { libc::read(wake_r.as_raw_fd(), drain.as_mut_ptr().cast(), drain.len()) } > 0 {}
+            }
+            if host.guest_stopped.load(Ordering::Acquire) {
+                continue;
             }
 
             let mut produced = false;
@@ -1047,8 +1095,7 @@ pub fn spawn_vsock_worker(
             }
 
             if produced {
-                let mut m = vsock_mmio.lock().unwrap_or_else(|e| e.into_inner());
-                m.try_deliver_rx();
+                serve_queue(RX);
             }
         }
     })
@@ -1057,6 +1104,236 @@ pub fn spawn_vsock_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc::{self, Receiver};
+
+    use super::super::on_stop;
+    use crate::Event;
+
+    const PORT: u32 = 1024;
+
+    struct WorkerGuard {
+        host: Arc<VsockHost>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl Drop for WorkerGuard {
+        fn drop(&mut self) {
+            self.host.shutdown();
+            if let Some(h) = self.thread.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    /// The host's side with its I/O worker running, and the device the guest talks to.
+    fn running_host() -> (Arc<VsockHost>, VirtioVsock, WorkerGuard) {
+        let (host, wake_r) = VsockHost::new().unwrap();
+        let h = spawn_vsock_worker(Arc::clone(&host), wake_r, |_| {}).unwrap();
+        let guest = VirtioVsock::new(Arc::clone(&host));
+        let guard = WorkerGuard { host: Arc::clone(&host), thread: Some(h) };
+        (host, guest, guard)
+    }
+
+    fn from_guest(op: u16, payload: &[u8]) -> VsockPacket {
+        VsockPacket {
+            src_cid: GUEST_CID,
+            dst_cid: HOST_CID,
+            src_port: 5000,
+            dst_port: PORT,
+            op,
+            flags: 0,
+            buf_alloc: 0,
+            fwd_cnt: 0,
+            payload: payload.to_vec(),
+        }
+    }
+
+    /// The guest connects to the host; returns the host's end, whose reads give up after 5 s.
+    fn guest_connects(host: &VsockHost, guest: &VirtioVsock) -> UnixStream {
+        let (tx, rx) = mpsc::channel();
+        host.listen(PORT, Arc::new(move |fd| tx.send(fd).unwrap()));
+        guest.handle_tx_packet(from_guest(OP_REQUEST, &[]));
+        let conn = UnixStream::from(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        // macOS refuses this once the other end has closed, and then no read waits.
+        let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+        conn
+    }
+
+    /// More than the 256 KiB socketpair buffer holds (while staying within `MAX_TO_HOST`),
+    /// so part of it stays buffered in `to_host` until the host reads.
+    fn guest_sends_past_socket_buf(host: &VsockHost, guest: &VirtioVsock) -> Vec<u8> {
+        let sent: Vec<u8> = (0..(HOST_BUF_ALLOC * 2)).map(|i| (i % 251) as u8).collect();
+        for chunk in sent.chunks(64 << 10) {
+            guest.handle_tx_packet(from_guest(OP_RW, chunk));
+        }
+        assert!(
+            host.inner.lock().unwrap().conns.values().any(|c| !c.to_host.is_empty()),
+            "expected excess bytes to remain buffered in to_host"
+        );
+        sent
+    }
+
+    /// Runs what the engine runs when the VM stops by itself.
+    fn vm_stops(host: &Arc<VsockHost>, reason: &Arc<Mutex<Option<String>>>) -> Receiver<Event> {
+        let (tx, events) = mpsc::channel();
+        let on_stop = on_stop(Arc::clone(reason), Arc::default(), Arc::clone(host), tx);
+        on_stop(Some("failed to remap".into()));
+        events
+    }
+
+    /// The daemon learns that the VM is gone from the agent's connection closing, and asks why
+    /// right then, so the connection stays open until the reason is there.
+    #[test]
+    fn a_vm_that_stops_itself_closes_the_agents_connection() {
+        let (host, guest, _guard) = running_host();
+        let mut agent = guest_connects(&host, &guest);
+        let reason: Arc<Mutex<Option<String>>> = Arc::default();
+        let unrecorded = reason.lock().unwrap();
+        let stopping = thread::spawn({
+            let (host, reason) = (Arc::clone(&host), Arc::clone(&reason));
+            move || vm_stops(&host, &reason)
+        });
+        let (long, short) = (agent.read_timeout().unwrap(), Duration::from_millis(100));
+        agent.set_read_timeout(Some(short)).unwrap();
+        let early = agent.read(&mut [0; 16]).map_err(|e| e.kind());
+        assert_eq!(early, Err(io::ErrorKind::WouldBlock), "no reason yet");
+        agent.set_read_timeout(long).unwrap();
+
+        drop(unrecorded);
+
+        assert_eq!(agent.read(&mut [0; 16]).expect("still open"), 0);
+        let why = reason.lock().unwrap().clone();
+        assert_eq!(
+            why.as_deref(),
+            Some("VM stopped with error: failed to remap")
+        );
+        let event = stopping.join().unwrap().try_recv();
+        assert!(matches!(event, Ok(Event::Stopped(Some(_)))));
+    }
+
+    /// Whatever the guest itself had left unread.
+    #[test]
+    fn what_a_guest_sent_before_it_stopped_is_still_read() {
+        let (host, guest, _guard) = running_host();
+        let mut conn = guest_connects(&host, &guest);
+        conn.write_all(b"unread by the guest").unwrap();
+        let sent = guest_sends_past_socket_buf(&host, &guest);
+
+        vm_stops(&host, &Arc::default());
+
+        let mut got = Vec::new();
+        conn.read_to_end(&mut got).expect("still open");
+        assert_eq!(got.len(), sent.len());
+        assert!(got == sent);
+    }
+
+    /// Another vCPU can stop the VM while one takes a packet, with the device locked, and
+    /// before the guest's last packet is taken.
+    #[test]
+    fn packets_on_their_way_when_the_guest_stops_are_still_read() {
+        let (host, wake_r) = VsockHost::new().unwrap();
+        let guest = Arc::new(VirtioVsock::new(Arc::clone(&host)));
+        let device = Arc::new(Mutex::new(Vec::new()));
+        let serve_queue = {
+            let (device, guest) = (Arc::clone(&device), Arc::clone(&guest));
+            move |queue| {
+                if queue == TX {
+                    let mut sent = device.lock().unwrap();
+                    sent.drain(..).for_each(|p| guest.handle_tx_packet(p));
+                }
+            }
+        };
+        let h = spawn_vsock_worker(Arc::clone(&host), wake_r, serve_queue).unwrap();
+        let _guard = WorkerGuard { host: Arc::clone(&host), thread: Some(h) };
+        let mut conn = guest_connects(&host, &guest);
+        let mut sent = device.lock().unwrap();
+
+        vm_stops(&host, &Arc::default());
+
+        // Long enough for a worker that doesn't wait for the device to close the connection.
+        thread::sleep(Duration::from_millis(100));
+        guest.handle_tx_packet(from_guest(OP_RW, b"taken, "));
+        sent.push(from_guest(OP_RW, b"queued"));
+        drop(sent);
+        let mut got = String::new();
+        conn.read_to_string(&mut got).expect("still open");
+        assert_eq!(got, "taken, queued");
+    }
+
+    /// `poll` returns at once for a socket whose other end has closed, so keeping one spins the worker.
+    #[test]
+    fn a_stopped_guests_connection_goes_when_its_reader_does() {
+        let (host, guest, _guard) = running_host();
+        let conn = guest_connects(&host, &guest);
+        guest_sends_past_socket_buf(&host, &guest);
+
+        vm_stops(&host, &Arc::default());
+        drop(conn);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !host.inner.lock().unwrap().conns.is_empty() {
+            assert!(Instant::now() < deadline, "still kept");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A dial the guest had not answered, one made after it stopped, and a connection it had
+    /// asked for. After `shutdown` no worker is left to close one.
+    #[test]
+    fn nothing_connects_to_or_from_a_stopped_guest() {
+        let (host, guest, _guard) = running_host();
+        let dial = |host: &VsockHost| {
+            let dialled = host.connect(7000, Duration::from_secs(5));
+            dialled.unwrap_err().kind()
+        };
+        let waiting = thread::spawn({
+            let host = Arc::clone(&host);
+            move || dial(&host)
+        });
+        while host.inner.lock().unwrap().conns.is_empty() {
+            assert!(!waiting.is_finished(), "gave up before the guest stopped");
+            thread::yield_now();
+        }
+
+        vm_stops(&host, &Arc::default());
+
+        assert_eq!(waiting.join().unwrap(), io::ErrorKind::NotConnected);
+        assert_eq!(dial(&host), io::ErrorKind::NotConnected);
+        host.listen(PORT, Arc::new(|_| panic!("accepted a stopped guest")));
+        guest.handle_tx_packet(from_guest(OP_REQUEST, &[]));
+        host.shutdown();
+        assert_eq!(dial(&host), io::ErrorKind::NotConnected);
+        guest.handle_tx_packet(from_guest(OP_REQUEST, &[]));
+        assert!(host.inner.lock().unwrap().conns.is_empty());
+    }
+
+    /// The connection is closed already, so its end is no use to the caller.
+    #[test]
+    fn a_dial_answered_as_the_guest_stops_fails() {
+        let (host, _guest, _guard) = running_host();
+        let dialling = thread::spawn({
+            let host = Arc::clone(&host);
+            move || host.connect(7000, Duration::from_secs(5))
+        });
+        let dial = loop {
+            assert!(!dialling.is_finished(), "gave up before the guest stopped");
+            if let Some(c) = host.inner.lock().unwrap().conns.values().next() {
+                break c.pending_dial.clone().unwrap();
+            }
+            thread::yield_now();
+        };
+        let mut answer = dial.result.lock().unwrap();
+
+        host.set_guest_stopped();
+
+        *answer = Some(Ok(dial.host_end.lock().unwrap().take().unwrap()));
+        drop(answer);
+        let dialled = dialling.join().unwrap();
+        assert_eq!(dialled.unwrap_err().kind(), io::ErrorKind::NotConnected);
+    }
 
     #[test]
     fn vsock_packet_roundtrip_preserves_header_and_payload() {

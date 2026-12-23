@@ -246,9 +246,11 @@ impl<D: VirtioDevice> VirtioMmio<D> {
     }
 
     pub fn try_deliver_rx(&mut self) {
-        if let Some(q) = self.queues.get_mut(0)
-            && self.dev.handle_queue(0, q, &self.mem)
-        {
+        self.serve_queue(0);
+    }
+
+    pub fn serve_queue(&mut self, queue_idx: usize) {
+        if self.handle_queue_only(queue_idx) {
             self.irq.raise(IRQ_VRING);
         }
     }
@@ -314,12 +316,7 @@ impl<D: VirtioDevice> VirtioMmio<D> {
                     q.ready = v32 != 0;
                 }
             }
-            0x050 => {
-                let qidx = v32 as usize;
-                if self.handle_queue_only(qidx) {
-                    self.irq.raise(IRQ_VRING);
-                }
-            }
+            0x050 => self.serve_queue(v32 as usize),
             0x064 => {
                 self.irq.ack(v32);
             }
