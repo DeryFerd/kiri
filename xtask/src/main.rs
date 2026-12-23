@@ -1591,17 +1591,17 @@ mod tests {
     #[test]
     fn pinned_forge_urls_and_checksums_cover_all_targets() {
         let cases = [
-            ("darwin-arm64", cli_pins::FORGE_DARWIN_ARM64, "4adf4d9d83c18d215920472f382714bd8b70d7d98c65431609eb92343ce8f89d"),
-            ("darwin-x86_64", cli_pins::FORGE_DARWIN_X86_64, "a86c30b349ca3e3be6fed2bcbf4f95a0cc464cf5372b0772a74e4b9858a85925"),
-            ("linux-aarch64", cli_pins::FORGE_LINUX_AARCH64, "93c9314e678a431f8c911bfcdd9fd6ad143089292e3d2357b6136debb472bfa9"),
-            ("linux-x86_64", cli_pins::FORGE_LINUX_X86_64, "b8da0457c4dc5a3d794327e71e8974d0600aa0e225f66ed68c28dc590dbf7ae7"),
+            ("darwin-arm64", cli_pins::FORGE_DARWIN_ARM64, "7f47453dc3544b4c196b80593ac5d3f06c535317b4cd9f3c8350543373684989"),
+            ("darwin-x86_64", cli_pins::FORGE_DARWIN_X86_64, "a7f806c122d6bcb21792c7dfe909d5565369d09d282f4346b438ec9e229dbd53"),
+            ("linux-aarch64", cli_pins::FORGE_LINUX_AARCH64, "e7c4f36d61306305f35ec69d730461c57cbf2c12aa01c077c79af4c606166961"),
+            ("linux-x86_64", cli_pins::FORGE_LINUX_X86_64, "d04a71d509112e3a895ac457f072b9d32dcbcede8f0378c0c855fa122740c5f6"),
         ];
         for (pair, (ver, sum), want_sum) in cases {
-            assert_eq!(ver, "0.1.1");
+            assert_eq!(ver, "0.1.5");
             assert_eq!(sum, want_sum);
             assert_eq!(
                 cli_pins::forge_url(ver, pair),
-                format!("https://download.runkiri.com/forge/0.1.1/kiri-forge-0.1.1-{pair}.tar.gz")
+                format!("https://download.runkiri.com/forge/0.1.5/kiri-forge-0.1.5-{pair}.tar.gz")
             );
         }
     }
