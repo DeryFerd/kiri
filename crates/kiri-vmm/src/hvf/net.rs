@@ -88,23 +88,16 @@ impl VirtioDevice for VirtioNet {
             }
             // Queue 1: TX (guest -> host)
             1 => {
+                const MAX_NET_TX_BYTES: usize = NET_HDR_LEN + 65_536;
                 let mut had_tx = false;
                 while let Some(head) = q.pop_avail(mem) {
                     let chain = q.collect_chain(mem, head);
-                    let mut raw = Vec::new();
-                    for d in chain {
-                        let len = d.len as usize;
-                        if len > 0 {
-                            let start = raw.len();
-                            raw.resize(start + len, 0);
-                            if mem.read_bytes(d.addr, &mut raw[start..]).is_err() {
-                                raw.truncate(start);
-                            }
-                        }
-                    }
+                    let raw = super::virtio::read_chain_bounded(&chain, mem, MAX_NET_TX_BYTES, false);
                     q.push_used(mem, head, 0);
                     signaled = true;
-                    if raw.len() > NET_HDR_LEN {
+                    if let Some(raw) = raw
+                        && raw.len() > NET_HDR_LEN
+                    {
                         self.host.from_guest(&raw[NET_HDR_LEN..]);
                         had_tx = true;
                     }

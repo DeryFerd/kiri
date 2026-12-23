@@ -13,7 +13,7 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::Duration;
 
 use kiri_proto::USB_PORT;
@@ -35,14 +35,22 @@ pub fn listen() -> io::Result<OwnedFd> {
 /// Attaches every pending connection. A failed one is logged and closed;
 /// the Mac sees the connection end.
 pub fn accept(listener: &OwnedFd) {
+    let mut rejected = 0usize;
     loop {
-        // SAFETY: accept4 on a listening socket we own; the fd is owned immediately.
-        let fd = unsafe { libc::accept4(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC) };
-        if fd < 0 {
-            return;
-        }
-        // SAFETY: a fresh descriptor from accept4.
-        let sock = unsafe { OwnedFd::from_raw_fd(fd) };
+        let sock = match super::transport::accept_host(listener, libc::SOCK_CLOEXEC) {
+            Ok(Some(sock)) => {
+                rejected = 0;
+                sock
+            }
+            Ok(None) => {
+                rejected += 1;
+                if rejected >= 64 {
+                    return;
+                }
+                continue;
+            }
+            Err(_) => return,
+        };
         if let Err(e) = attach(sock) {
             eprintln!("kiri-init: usb: {e}");
         }

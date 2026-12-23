@@ -1349,9 +1349,24 @@ fn manifest(store: &kiri_image::Store, i: &Image) -> Option<(Vec<u8>, String)> {
     Some((bytes, digest))
 }
 
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// `/v2/<token>/<registry>/<repo…>/manifests/<tag|digest>` or `…/blobs/<digest>`.
 fn parse(path: &str, token: &str) -> Option<(String, String, bool, String)> {
-    let rest = path.strip_prefix("/v2/")?.strip_prefix(token)?.strip_prefix('/')?;
+    let after_v2 = path.strip_prefix("/v2/")?;
+    let (got_token, rest) = after_v2.split_once('/')?;
+    if !ct_eq(got_token.as_bytes(), token.as_bytes()) {
+        return None;
+    }
     let (registry, rest) = rest.split_once('/')?;
     let (repo, kind, reference) = if let Some((repo, r)) = rest.rsplit_once("/manifests/") {
         (repo, true, r)

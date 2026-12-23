@@ -3228,6 +3228,14 @@ pub(super) fn check_vm_mount_source_opts(raw: &str, allow_gpu_bridge: bool) -> i
     check_vm_mount_source_for(raw, !super::transport::is_host_process(), Path::new("/"), allow_gpu_bridge)
 }
 
+/// Re-validates a kernel-resolved or canonicalized bind source `resolved`
+/// while preserving the requested `raw` path's origin (`from_mac`), so a
+/// concurrent symlink swap cannot cross the `/mnt/mac/` boundary in either
+/// direction.
+pub(super) fn check_vm_mount_source_resolved(raw: &str, resolved: &Path, allow_gpu_bridge: bool) -> io::Result<()> {
+    check_vm_mount_source_resolved_for(raw, resolved, !super::transport::is_host_process(), Path::new("/"), allow_gpu_bridge)
+}
+
 fn check_vm_mount_source_for(raw: &str, in_vm: bool, vm_root: &Path, allow_gpu_bridge: bool) -> io::Result<()> {
     if !raw.starts_with('/') {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("mount source {raw:?} must be absolute")));
@@ -3235,9 +3243,11 @@ fn check_vm_mount_source_for(raw: &str, in_vm: bool, vm_root: &Path, allow_gpu_b
     if !in_vm {
         return Ok(());
     }
-    let deny = |why: &str| io::Error::new(io::ErrorKind::PermissionDenied, format!("mount source {raw}: {why}"));
     if raw.split('/').any(|c| c == "..") {
-        return Err(deny("mount source cannot contain '..'"));
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("mount source {raw}: mount source cannot contain '..'"),
+        ));
     }
     let base = if vm_root == Path::new("/") {
         PathBuf::from("/")
@@ -3250,6 +3260,44 @@ fn check_vm_mount_source_for(raw: &str, in_vm: bool, vm_root: &Path, allow_gpu_b
         base.join(raw.trim_start_matches('/'))
     };
     let resolved = resolve_deepest_mount_path(&disk_raw)?;
+    check_vm_mount_source_resolved_for(raw, &resolved, in_vm, vm_root, allow_gpu_bridge)
+}
+
+pub(super) fn check_vm_mount_source_resolved_for(
+    raw: &str,
+    resolved: &Path,
+    in_vm: bool,
+    vm_root: &Path,
+    allow_gpu_bridge: bool,
+) -> io::Result<()> {
+    if !raw.starts_with('/') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("mount source {raw:?} must be absolute")));
+    }
+    if !resolved.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("resolved mount source {resolved:?} must be absolute"),
+        ));
+    }
+    if !in_vm {
+        return Ok(());
+    }
+    let deny = |why: &str| io::Error::new(io::ErrorKind::PermissionDenied, format!("mount source {raw}: {why}"));
+    if raw.split('/').any(|c| c == "..")
+        || resolved.components().any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(deny("mount source cannot contain '..'"));
+    }
+    let base = if vm_root == Path::new("/") {
+        PathBuf::from("/")
+    } else {
+        fs::canonicalize(vm_root).unwrap_or_else(|_| lexical_normalize(vm_root))
+    };
+    let disk_raw = if vm_root == Path::new("/") {
+        PathBuf::from(raw)
+    } else {
+        base.join(raw.trim_start_matches('/'))
+    };
     let mnt = base.join("mnt");
     let mnt_mac = base.join("mnt/mac");
     if resolved == base || resolved == mnt || resolved == mnt_mac {
@@ -3562,7 +3610,7 @@ fn parse_mount_lines_opts<'a>(
                     }
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("mount source {src}: non-UTF-8 canonical path")));
                 };
-                if let Err(e) = check_vm_mount_source_opts(s, gpu_bridge) {
+                if let Err(e) = check_vm_mount_source_resolved(src, &real, gpu_bridge) {
                     if let Some(path) = &loop_mount {
                         super::volmount::release_loop(path);
                     }
@@ -4296,10 +4344,13 @@ pub(super) fn apply_mount_labeled(
             let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
             let proc_fd = format!("/proc/self/fd/{}", fd.as_raw_fd());
             let real = fs::read_link(&proc_fd)?;
-            let Some(real_str) = real.to_str() else {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "mount source resolved to non-UTF-8 path"));
+            let Some(src_str) = src_path.to_str() else {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "mount source is non-UTF-8"));
             };
-            check_vm_mount_source_opts(real_str, m.gpu_bridge)?;
+            if real.to_str().is_none() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "mount source resolved to non-UTF-8 path"));
+            }
+            check_vm_mount_source_resolved(src_str, &real, m.gpu_bridge)?;
             if m.gpu_bridge {
                 let mut st: libc::stat = unsafe { std::mem::zeroed() };
                 // SAFETY: fstat on an owned O_PATH descriptor.

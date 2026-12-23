@@ -2347,25 +2347,19 @@ impl VirtioDevice for VirtioFs {
     }
 
     fn handle_queue(&mut self, queue_idx: usize, q: &mut VirtQueue, mem: &GuestMemory) -> bool {
+        const MAX_FUSE_IN_BYTES: usize = 1024 * 1024 + 4096;
         if queue_idx > 1 {
             return false;
         }
         let mut signaled = false;
         while let Some(head) = q.pop_avail(mem) {
             let chain = q.collect_chain(mem, head);
-            let mut in_buf = Vec::new();
-            let mut out_descs = Vec::new();
-            for d in chain {
-                if d.flags & VRING_DESC_F_WRITE != 0 {
-                    out_descs.push(d);
-                } else if d.len > 0 {
-                    let start = in_buf.len();
-                    in_buf.resize(start + d.len as usize, 0);
-                    if mem.read_bytes(d.addr, &mut in_buf[start..]).is_err() {
-                        in_buf.truncate(start);
-                    }
-                }
-            }
+            let out_descs: Vec<_> = chain.iter().copied().filter(|d| d.flags & VRING_DESC_F_WRITE != 0).collect();
+            let Some(in_buf) = super::virtio::read_chain_bounded(&chain, mem, MAX_FUSE_IN_BYTES, true) else {
+                q.push_used(mem, head, 0);
+                signaled = true;
+                continue;
+            };
 
             let mut written = 0u32;
             if let Some(reply) = self.handle_fuse(&in_buf) {

@@ -162,7 +162,7 @@ impl VirtioBlk {
     }
 
     fn punch_hole(&self, byte_off: u64, byte_len: u64) {
-        let start = (byte_off + APFS_BLOCK_SIZE - 1) & !(APFS_BLOCK_SIZE - 1);
+        let start = byte_off.saturating_add(APFS_BLOCK_SIZE - 1) & !(APFS_BLOCK_SIZE - 1);
         let end = byte_off.saturating_add(byte_len) & !(APFS_BLOCK_SIZE - 1);
         if end <= start {
             return;
@@ -232,47 +232,97 @@ impl VirtioDevice for VirtioBlk {
                 let sector = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
                 match req_type {
                     VIRTIO_BLK_T_IN => {
-                        let mut off = sector.saturating_mul(SECTOR_SIZE);
-                        let mut ok = true;
+                        const MAX_BLK_REQ_BYTES: usize = 16 * 1024 * 1024;
+                        const BLK_IO_CHUNK: usize = 1024 * 1024;
+                        let cap_bytes = self.capacity_sectors.saturating_mul(SECTOR_SIZE);
+                        let mut total_req = 0usize;
+                        let mut ok = sector.checked_mul(SECTOR_SIZE).is_some();
                         for d in data_descs {
                             if d.flags & VRING_DESC_F_WRITE == 0 {
                                 ok = false;
                                 break;
                             }
-                            let len = d.len as usize;
-                            if off.saturating_add(len as u64) > self.capacity_sectors.saturating_mul(SECTOR_SIZE) {
+                            let Some(next) = total_req.checked_add(d.len as usize) else {
+                                ok = false;
+                                break;
+                            };
+                            if next > MAX_BLK_REQ_BYTES {
                                 ok = false;
                                 break;
                             }
-                            let mut buf = vec![0u8; len];
-                            if !self.pread_exact(off, &mut buf) || mem.write_bytes(d.addr, &buf).is_err() {
-                                ok = false;
-                                break;
+                            total_req = next;
+                        }
+                        let mut off = sector.saturating_mul(SECTOR_SIZE);
+                        if ok && off.checked_add(total_req as u64).is_none_or(|end| end > cap_bytes) {
+                            ok = false;
+                        }
+                        if ok && total_req > 0 {
+                            let mut buf = vec![0u8; total_req.min(BLK_IO_CHUNK)];
+                            'in_descs: for d in data_descs {
+                                let len = d.len as usize;
+                                let mut pos = 0usize;
+                                while pos < len {
+                                    let n = (len - pos).min(buf.len());
+                                    let Some(dst) = d.addr.checked_add(pos as u64) else {
+                                        ok = false;
+                                        break 'in_descs;
+                                    };
+                                    if !self.pread_exact(off, &mut buf[..n]) || mem.write_bytes(dst, &buf[..n]).is_err() {
+                                        ok = false;
+                                        break 'in_descs;
+                                    }
+                                    off += n as u64;
+                                    pos += n;
+                                    written_bytes = written_bytes.saturating_add(n as u32);
+                                }
                             }
-                            off += len as u64;
-                            written_bytes = written_bytes.saturating_add(len as u32);
                         }
                         status = if ok { VIRTIO_BLK_S_OK } else { VIRTIO_BLK_S_IOERR };
                     }
                     VIRTIO_BLK_T_OUT => {
-                        let mut off = sector.saturating_mul(SECTOR_SIZE);
-                        let mut ok = true;
+                        const MAX_BLK_REQ_BYTES: usize = 16 * 1024 * 1024;
+                        const BLK_IO_CHUNK: usize = 1024 * 1024;
+                        let cap_bytes = self.capacity_sectors.saturating_mul(SECTOR_SIZE);
+                        let mut total_req = 0usize;
+                        let mut ok = sector.checked_mul(SECTOR_SIZE).is_some();
                         for d in data_descs {
                             if d.flags & VRING_DESC_F_WRITE != 0 {
                                 ok = false;
                                 break;
                             }
-                            let len = d.len as usize;
-                            if off.saturating_add(len as u64) > self.capacity_sectors.saturating_mul(SECTOR_SIZE) {
+                            let Some(next) = total_req.checked_add(d.len as usize) else {
+                                ok = false;
+                                break;
+                            };
+                            if next > MAX_BLK_REQ_BYTES {
                                 ok = false;
                                 break;
                             }
-                            let mut buf = vec![0u8; len];
-                            if mem.read_bytes(d.addr, &mut buf).is_err() || !self.pwrite_exact(off, &buf) {
-                                ok = false;
-                                break;
+                            total_req = next;
+                        }
+                        let mut off = sector.saturating_mul(SECTOR_SIZE);
+                        if ok && off.checked_add(total_req as u64).is_none_or(|end| end > cap_bytes) {
+                            ok = false;
+                        }
+                        if ok && total_req > 0 {
+                            let mut buf = vec![0u8; total_req.min(BLK_IO_CHUNK)];
+                            'out_descs: for d in data_descs {
+                                let len = d.len as usize;
+                                let mut pos = 0usize;
+                                while pos < len {
+                                    let n = (len - pos).min(buf.len());
+                                    let Some(src) = d.addr.checked_add(pos as u64) else {
+                                        ok = false;
+                                        break 'out_descs;
+                                    };
+                                    if mem.read_bytes(src, &mut buf[..n]).is_err() || !self.pwrite_exact(off, &buf[..n]) {
+                                        ok = false;
+                                        break 'out_descs;
+                                    }
+                                    off += n as u64;
+                                    pos += n;
+                                }
                             }
-                            off += len as u64;
                         }
                         status = if ok { VIRTIO_BLK_S_OK } else { VIRTIO_BLK_S_IOERR };
                     }
@@ -409,5 +459,60 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn virtio_blk_rejects_oversized_requests_without_allocating() {
+        use crate::hvf::RAM_BASE;
+        use crate::hvf::virtio::VRING_DESC_F_NEXT;
+
+        let path = std::env::temp_dir().join(format!("kiri-hvf-blk-cap-{}.img", std::process::id()));
+        let f = File::create(&path).unwrap();
+        // Sparse 64 MiB disk (> MAX_BLK_REQ_BYTES = 16 MiB).
+        f.set_len(64 << 20).unwrap();
+        drop(f);
+
+        let mut blk = VirtioBlk::open(&path).unwrap();
+        let mem = GuestMemory::new_for_test(64 * 1024);
+        let desc_gpa = RAM_BASE;
+        let avail_gpa = RAM_BASE + 0x1000;
+        let used_gpa = RAM_BASE + 0x2000;
+        let hdr_gpa = RAM_BASE + 0x3000;
+        let status_gpa = RAM_BASE + 0x3100;
+
+        for (req_type, data_flags) in [(VIRTIO_BLK_T_IN, VRING_DESC_F_WRITE), (VIRTIO_BLK_T_OUT, 0u16)] {
+            mem.write_u32(hdr_gpa, req_type).unwrap();
+            mem.write_u32(hdr_gpa + 4, 0).unwrap();
+            mem.write_bytes(hdr_gpa + 8, &0u64.to_le_bytes()).unwrap();
+            mem.write_bytes(status_gpa, &[0xff]).unwrap();
+
+            // desc 0: hdr -> desc 1: 32 MiB data (> 16 MiB cap) -> desc 2: status byte
+            mem.write_bytes(desc_gpa, &hdr_gpa.to_le_bytes()).unwrap();
+            mem.write_u32(desc_gpa + 8, 16).unwrap();
+            mem.write_u16(desc_gpa + 12, VRING_DESC_F_NEXT).unwrap();
+            mem.write_u16(desc_gpa + 14, 1).unwrap();
+
+            mem.write_bytes(desc_gpa + 16, &(RAM_BASE + 0x4000).to_le_bytes()).unwrap();
+            mem.write_u32(desc_gpa + 24, 32 << 20).unwrap();
+            mem.write_u16(desc_gpa + 28, data_flags | VRING_DESC_F_NEXT).unwrap();
+            mem.write_u16(desc_gpa + 30, 2).unwrap();
+
+            mem.write_bytes(desc_gpa + 32, &status_gpa.to_le_bytes()).unwrap();
+            mem.write_u32(desc_gpa + 40, 1).unwrap();
+            mem.write_u16(desc_gpa + 44, VRING_DESC_F_WRITE).unwrap();
+            mem.write_u16(desc_gpa + 46, 0).unwrap();
+
+            let mut q = VirtQueue::new_for_test(8, desc_gpa, avail_gpa, used_gpa);
+            mem.write_u16(avail_gpa + 4, 0).unwrap();
+            mem.write_u16(avail_gpa + 2, 1).unwrap();
+
+            assert!(blk.handle_queue(0, &mut q, &mem));
+            let mut st = [0u8; 1];
+            mem.read_bytes(status_gpa, &mut st).unwrap();
+            assert_eq!(st[0], VIRTIO_BLK_S_IOERR, "oversized blk request type {req_type} must return IOERR");
+        }
+
+        drop(blk);
+        let _ = std::fs::remove_file(&path);
     }
 }

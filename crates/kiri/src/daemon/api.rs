@@ -4100,13 +4100,15 @@ fn mounts_for_selinux(
     // `--volumes-from other[:ro]`: every volume and bind of the other
     // container (running or not) at the same path. A mount given here at
     // the same path wins, as in Docker.
+    let mut borrowed_guest = Vec::new();
+    let mut borrowed_info = Vec::new();
     for spec in strings(&host["VolumesFrom"]).unwrap_or_default() {
         let (name, ro) = parse_volumes_from(&spec)?;
         let id = engine.resolve(name).map_err(|e| missing_container(e, ""))?;
         let (guest, info) = engine.with(&id, |c| (c.spec.mounts.clone(), c.spec.mount_info.clone()))?;
         for (line, i) in volumes_from_mounts(&guest, &info, ro) {
             let dst = i["Destination"].as_str().unwrap_or_default().trim_end_matches('/').to_owned();
-            if out.info.iter().any(|m| m["Destination"].as_str().map(|d| d.trim_end_matches('/')) == Some(dst.as_str())) {
+            if out.info.iter().chain(borrowed_info.iter()).any(|m| m["Destination"].as_str().map(|d| d.trim_end_matches('/')) == Some(dst.as_str())) {
                 continue;
             }
             if selinux_relabels
@@ -4116,6 +4118,15 @@ fn mounts_for_selinux(
             {
                 super::selinux::check_relabel_source(bsrc, std::path::Path::new("/")).map_err(Error::BadRequest)?;
             }
+            borrowed_guest.push(line);
+            borrowed_info.push(i);
+        }
+    }
+    if !borrowed_guest.is_empty() {
+        // Validate borrowed donor mount lines at create time as well as start
+        // time so poisoned donor specs cannot be persisted into new containers.
+        let validated = revalidate_and_refresh_mounts(engine, &borrowed_guest, &borrowed_info, selinux_relabels, false)?;
+        for (line, i) in validated.into_iter().zip(borrowed_info.into_iter()) {
             // The volume is the other container's too: kept, never taken
             // with this one on `--rm`.
             if let Some(v) = i["Name"].as_str().filter(|_| i["Type"] == "volume")
@@ -7347,7 +7358,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    fn test_image(name: &str) -> kiri_image::Image {
+    pub(super) fn test_image(name: &str) -> kiri_image::Image {
         kiri_image::Image { mirror: None,
             name: name.into(), digest: "sha256:0123".into(), index_digest: None, config_digest: "sha256:0123".into(),
             layers: Vec::new(), size: 0, platform: format!("linux/{}", kiri_image::Platform::host_linux().architecture), created: String::new(), pulled_at: 0, config: Default::default(),
@@ -7942,7 +7953,11 @@ mod tests {
             "image": image.name, "image_id": image.config_digest, "entrypoint": [], "cmd": ["true"],
             "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
             "restart": {"name": "no", "max_retries": 0}, "volumes": ["named"], "anon_volumes": ["anon1"],
-            "mounts": ["/v/named\t/vol\tcreate,copyup", "/v/anon1\t/anon\tcreate,copyup", "/v/named\t/other\tcreate"],
+            "mounts": [
+                "/var/lib/kiri/volumes/named/_data\t/vol\tcreate,copyup",
+                "/var/lib/kiri/volumes/anon1/_data\t/anon\tcreate,copyup",
+                "/var/lib/kiri/volumes/named/_data\t/other\tcreate",
+            ],
             "mount_info": [
                 {"Type": "volume", "Name": "named", "Destination": "/vol", "RW": true},
                 {"Type": "volume", "Name": "anon1", "Destination": "/anon", "RW": true},
@@ -7959,7 +7974,7 @@ mod tests {
         let dsts: Vec<&str> = m.info.iter().filter_map(|i| i["Destination"].as_str()).collect();
         assert_eq!(dsts, ["/other", "/vol", "/anon"]);
         assert_eq!(m.info[0]["Type"], "tmpfs", "the mount given here wins");
-        assert_eq!(m.guest[1], "/v/named\t/vol\tcreate,copyup,ro");
+        assert_eq!(m.guest[1], "/var/lib/kiri/volumes/named/_data\t/vol\tcreate,copyup,ro");
         assert_eq!(m.volumes, ["named", "anon1"]);
         assert!(m.anon.is_empty(), "nothing of the other's is removed with this one");
 
@@ -13455,6 +13470,40 @@ mod ps_port_filter_tests {
         assert_eq!(out[1], "/var/lib/kiri/volumes/ulvol/_data\t/vol\tcreate,copyup\tnone\t/mnt/mac/usr-local/kiri-test-vol\t1000\t");
         assert_eq!(out[2], "/opt/kiri-preupgrade-vm-only-nonexistent\t/vmopt\t");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn volumes_from_rejects_poisoned_donor_mounts_at_create() {
+        let root = std::env::temp_dir().join(format!("kiri-vfrom-poison-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = super::super::engine::boot_without_vm(&root);
+        let img = super::tests::test_image("vfrom-poison:1");
+
+        // Inject a poisoned donor container carrying an internal `gpu_bridge` flag
+        // and a forged extra-tab bind line.
+        let mut donor_spec = super::super::engine::Spec::default();
+        donor_spec.image = img.name.clone();
+        donor_spec.mounts = vec!["/run/kiri/gpu.sock\t/gpu\tgpu_bridge".to_owned()];
+        donor_spec.mount_info = vec![json!({"Type": "bind", "Source": "/run/kiri/gpu.sock", "Destination": "/gpu"})];
+        engine.create(Some("donor-gpu".into()), donor_spec, &img).unwrap();
+
+        let body = json!({"HostConfig": {"VolumesFrom": ["donor-gpu"]}});
+        let err = super::mounts(&body, &engine, &img).err().expect("gpu_bridge donor must fail at create");
+        assert!(format!("{err:?}").contains("gpu_bridge"), "expected gpu_bridge rejection, got: {err:?}");
+
+        // Also reject a poisoned donor with forged 7-field driver options on a bind mount.
+        let mut donor2 = super::super::engine::Spec::default();
+        donor2.image = img.name.clone();
+        donor2.mounts = vec!["/tmp/a\t/a\t\tnone\t/mnt/mac\t1000\t".to_owned()];
+        donor2.mount_info = vec![json!({"Type": "bind", "Source": "/tmp/a", "Destination": "/a"})];
+        engine.create(Some("donor-forged".into()), donor2, &img).unwrap();
+
+        let body2 = json!({"HostConfig": {"VolumesFrom": ["donor-forged"]}});
+        assert!(super::mounts(&body2, &engine, &img).is_err(), "forged bind driver fields must fail at create");
+
+        drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }
 

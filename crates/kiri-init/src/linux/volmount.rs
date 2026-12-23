@@ -548,18 +548,42 @@ pub fn prepare_or_ensure(
             data: data.to_owned(),
         }));
     }
-    let mount = |flags: libc::c_ulong, data: Option<&CString>| {
+    let mount_with = |src_ptr: *const libc::c_char, flags: libc::c_ulong, data: Option<&CString>| {
         // SAFETY: valid NUL-terminated strings, or null for no data.
-        let r = unsafe { libc::mount(src.as_ptr(), target.as_ptr(), fstype.as_ptr(), flags, data.map_or(std::ptr::null(), |d| d.as_ptr().cast())) };
+        let r = unsafe { libc::mount(src_ptr, target.as_ptr(), fstype.as_ptr(), flags, data.map_or(std::ptr::null(), |d| d.as_ptr().cast())) };
         if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
     };
-    let result = if bind {
+    let result = if bind && !super::transport::is_host_process() {
+        // Inside the macOS VM, pin the bind device with O_PATH | O_CLOEXEC,
+        // re-verify its kernel-resolved path against the share guard while
+        // preserving `device`'s origin (`from_mac`), and mount through
+        // `/proc/self/fd/N` so a concurrent symlink/rename swap cannot cross
+        // the `/mnt/mac` boundary.
+        // Native Linux hosts mount by path below so untriggered autofs
+        // mountpoints still trigger `LOOKUP_AUTOMOUNT`.
+        pin_bind_device_with(device, |real| super::container::check_vm_mount_source_resolved(device, real, false)).and_then(
+            |(_pinned_fd, pinned_src)| {
+                // A bind takes no other flags at first; read-only is a remount.
+                mount_with(pinned_src.as_ptr(), flags & (libc::MS_BIND | libc::MS_REC), None).and_then(|()| {
+                    if flags & libc::MS_RDONLY != 0 {
+                        mount_with(pinned_src.as_ptr(), libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | (flags & libc::MS_REC), None)
+                    } else {
+                        Ok(())
+                    }
+                })
+            },
+        )
+    } else if bind {
         // A bind takes no other flags at first; read-only is a remount.
-        mount(flags & (libc::MS_BIND | libc::MS_REC), None).and_then(|()| {
-            if flags & libc::MS_RDONLY != 0 { mount(libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | (flags & libc::MS_REC), None) } else { Ok(()) }
+        mount_with(src.as_ptr(), flags & (libc::MS_BIND | libc::MS_REC), None).and_then(|()| {
+            if flags & libc::MS_RDONLY != 0 {
+                mount_with(src.as_ptr(), libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | (flags & libc::MS_REC), None)
+            } else {
+                Ok(())
+            }
         })
     } else {
-        mount(flags, (!data.is_empty()).then_some(&data_c))
+        mount_with(src.as_ptr(), flags, (!data.is_empty()).then_some(&data_c))
     };
     result.map_err(|e| {
         // As Docker's mount error: `mount src:target, flags: 0x…, data: …: errno`,
@@ -575,6 +599,43 @@ pub fn prepare_or_ensure(
         io::Error::new(e.kind(), format!("error while mounting volume '{path}': {msg}"))
     })?;
     Ok(None)
+}
+
+/// Opens a bind-volume `device` path with `O_PATH | O_CLOEXEC` (atomically
+/// resolving symlinks once into a pinned kernel descriptor), verifies the
+/// kernel-resolved `/proc/self/fd/N` path is live and passes `check`, and
+/// returns the owned fd alongside `/proc/self/fd/N` for `mount(2)`.
+fn pin_bind_device_with(
+    device: &str,
+    check: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<(OwnedFd, CString)> {
+    let dev_c = CString::new(device).map_err(|_| invalid("volume option contains NUL"))?;
+    // SAFETY: valid NUL-terminated path; O_PATH | O_CLOEXEC pins the resolved inode.
+    let raw_fd = unsafe { libc::open(dev_c.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fresh descriptor owned immediately.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let proc_fd = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    let real = fs::read_link(&proc_fd)?;
+    if !real.is_absolute() {
+        return Err(invalid("volume bind device did not resolve to an absolute path"));
+    }
+    let Some(real_str) = real.to_str() else {
+        return Err(invalid("volume bind device resolved to non-UTF-8 path"));
+    };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstat on an owned O_PATH descriptor.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if st.st_nlink == 0 && real_str.ends_with(" (deleted)") {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "volume bind device was unlinked"));
+    }
+    check(&real)?;
+    let pinned_c = CString::new(proc_fd).map_err(|_| invalid("volume fd path contains NUL"))?;
+    Ok((fd, pinned_c))
 }
 
 /// Mounts the volume at `path` unless something already is: `kind` is the
@@ -894,5 +955,88 @@ mod tests {
         let text = fs::read_to_string(&log_path).unwrap();
         assert!(text == "A1\nA2\nB1\nB2\n" || text == "B1\nB2\nA1\nA2\n", "interleaved under lock: {text:?}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pin_bind_device_validates_resolved_inode_and_survives_path_swap() {
+        let vm = std::env::temp_dir().join(format!("kiri-volmount-pin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&vm);
+        let vm_vol = vm.join("var/lib/kiri/volumes/v1/_data");
+        let mac_user = vm.join("mnt/mac/Users/alice");
+        let mac_proj = mac_user.join("proj");
+        let safe = vm_vol.join("safe");
+        fs::create_dir_all(&safe).unwrap();
+        fs::create_dir_all(&mac_proj).unwrap();
+
+        // 1. VM path swapped to a symlink into `/mnt/mac/Users/alice` MUST be rejected
+        //    even though the resolved target itself is under an allowed Mac share root
+        //    (origin `raw` is not under `/mnt/mac/`).
+        let vm_to_mac = vm_vol.join("x");
+        std::os::unix::fs::symlink(&mac_user, &vm_to_mac).unwrap();
+        let err = pin_bind_device_with(vm_to_mac.to_str().unwrap(), |real| {
+            super::super::container::check_vm_mount_source_resolved_for(
+                "/var/lib/kiri/volumes/v1/_data/x",
+                real,
+                true,
+                &vm,
+                false,
+            )
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+
+        // 2. Mac share path swapped to a symlink into the VM store MUST be rejected
+        //    (origin `raw` is under `/mnt/mac/`, so escaping to VM paths is forbidden).
+        let mac_to_vm = mac_proj.join("escape");
+        std::os::unix::fs::symlink(&safe, &mac_to_vm).unwrap();
+        let err = pin_bind_device_with(mac_to_vm.to_str().unwrap(), |real| {
+            super::super::container::check_vm_mount_source_resolved_for(
+                "/mnt/mac/Users/alice/proj/escape",
+                real,
+                true,
+                &vm,
+                false,
+            )
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+
+        // 3. Valid Mac share directory passes the real guard.
+        let (mac_fd, _) = pin_bind_device_with(mac_proj.to_str().unwrap(), |real| {
+            super::super::container::check_vm_mount_source_resolved_for(
+                "/mnt/mac/Users/alice/proj",
+                real,
+                true,
+                &vm,
+                false,
+            )
+        })
+        .unwrap();
+        drop(mac_fd);
+
+        // 4. A valid VM directory pins to `/proc/self/fd/N` and keeps pointing at the
+        //    original inode even after the path is swapped to a symlink into `/mnt/mac`.
+        let (fd, proc_path) = pin_bind_device_with(safe.to_str().unwrap(), |real| {
+            super::super::container::check_vm_mount_source_resolved_for(
+                "/var/lib/kiri/volumes/v1/_data/safe",
+                real,
+                true,
+                &vm,
+                false,
+            )
+        })
+        .unwrap();
+        let proc_str = proc_path.to_str().unwrap();
+        assert!(proc_str.starts_with("/proc/self/fd/"), "{proc_str}");
+        let orig_ino = fs::metadata(&safe).unwrap().ino();
+        let moved = vm_vol.join("safe-moved");
+        fs::rename(&safe, &moved).unwrap();
+        std::os::unix::fs::symlink(&mac_user, &safe).unwrap();
+        // The path now resolves to `/mnt/mac/Users/alice`, but the pinned fd still points to `safe`'s inode.
+        assert_eq!(fs::canonicalize(&safe).unwrap(), fs::canonicalize(&mac_user).unwrap());
+        assert_eq!(fs::metadata(proc_str).unwrap().ino(), orig_ino);
+        assert_eq!(fs::read_link(proc_str).unwrap(), fs::canonicalize(&moved).unwrap());
+        drop(fd);
+        let _ = fs::remove_dir_all(&vm);
     }
 }

@@ -19,7 +19,7 @@ const VIRTIO_BALLOON_F_MUST_TELL_HOST: u64 = 1 << 0;
 const VIRTIO_BALLOON_F_DEFLATE_ON_OOM: u64 = 1 << 2;
 const VIRTIO_BALLOON_F_REPORTING: u64 = 1 << 5;
 
-const VRING_DESC_F_NEXT: u16 = 1;
+pub(super) const VRING_DESC_F_NEXT: u16 = 1;
 pub const VRING_DESC_F_WRITE: u16 = 2;
 const VRING_DESC_F_INDIRECT: u16 = 4;
 
@@ -50,16 +50,21 @@ pub struct VirtQueue {
 }
 
 impl VirtQueue {
+    #[cfg(test)]
+    pub(super) fn new_for_test(num: u16, desc_addr: u64, avail_addr: u64, used_addr: u64) -> Self {
+        Self { num, ready: true, desc_addr, avail_addr, used_addr, last_avail_idx: 0, used_idx: 0 }
+    }
+
     fn reset(&mut self) {
         *self = Self::default();
     }
 
     fn read_desc(&self, mem: &GuestMemory, table_addr: u64, idx: u16) -> Option<Desc> {
-        let off = table_addr + (idx as u64) * 16;
+        let off = table_addr.checked_add((idx as u64).checked_mul(16)?)?;
         let addr = mem.read_u64(off)?;
-        let len = mem.read_u32(off + 8)?;
-        let flags = mem.read_u16(off + 12)?;
-        let next = mem.read_u16(off + 14)?;
+        let len = mem.read_u32(off.checked_add(8)?)?;
+        let flags = mem.read_u16(off.checked_add(12)?)?;
+        let next = mem.read_u16(off.checked_add(14)?)?;
         Some(Desc { addr, len, flags, next })
     }
 
@@ -67,7 +72,7 @@ impl VirtQueue {
         if !self.ready || self.num == 0 {
             return None;
         }
-        let avail_idx = mem.read_u16(self.avail_addr + 2)?;
+        let avail_idx = mem.read_u16(self.avail_addr.checked_add(2)?)?;
         // Acquire fence AFTER loading avail.idx and BEFORE reading ring[slot],
         // so Apple Silicon weak memory ordering cannot hoist ring/descriptor
         // loads ahead of the guest's release store to avail.idx.
@@ -76,7 +81,8 @@ impl VirtQueue {
             return None;
         }
         let ring_slot = (self.last_avail_idx % self.num) as u64;
-        let head = mem.read_u16(self.avail_addr + 4 + ring_slot * 2)?;
+        let head_addr = self.avail_addr.checked_add(4)?.checked_add(ring_slot.checked_mul(2)?)?;
+        let head = mem.read_u16(head_addr)?;
         self.last_avail_idx = self.last_avail_idx.wrapping_add(1);
         Some(head)
     }
@@ -88,7 +94,7 @@ impl VirtQueue {
         while steps < 512 {
             let Some(d) = self.read_desc(mem, self.desc_addr, idx) else { break };
             if d.flags & VRING_DESC_F_INDIRECT != 0 {
-                let count = (d.len / 16) as u16;
+                let count = (d.len / 16).min(512) as u16;
                 let mut i = 0u16;
                 while i < count && out.len() < 512 {
                     let Some(id) = self.read_desc(mem, d.addr, i) else { break };
@@ -115,13 +121,52 @@ impl VirtQueue {
             return;
         }
         let slot = (self.used_idx % self.num) as u64;
-        let elem_addr = self.used_addr + 4 + slot * 8;
+        let Some(elem_addr) = self.used_addr.checked_add(4).and_then(|a| a.checked_add(slot.checked_mul(8)?)) else {
+            return;
+        };
+        let Some(len_addr) = elem_addr.checked_add(4) else { return };
+        let Some(idx_addr) = self.used_addr.checked_add(2) else { return };
         let _ = mem.write_u32(elem_addr, head as u32);
-        let _ = mem.write_u32(elem_addr + 4, len);
+        let _ = mem.write_u32(len_addr, len);
         std::sync::atomic::fence(Ordering::Release);
         self.used_idx = self.used_idx.wrapping_add(1);
-        let _ = mem.write_u16(self.used_addr + 2, self.used_idx);
+        let _ = mem.write_u16(idx_addr, self.used_idx);
     }
+}
+
+/// Reads guest descriptor payloads from `chain` into a single buffer, returning
+/// `None` without allocating if the combined byte length overflows or exceeds
+/// `max_bytes`, or if any descriptor GPA falls outside guest RAM.
+pub(super) fn read_chain_bounded(
+    chain: &[Desc],
+    mem: &GuestMemory,
+    max_bytes: usize,
+    skip_write_descs: bool,
+) -> Option<Vec<u8>> {
+    let mut total = 0usize;
+    for d in chain {
+        if skip_write_descs && (d.flags & VRING_DESC_F_WRITE != 0) {
+            continue;
+        }
+        total = total.checked_add(d.len as usize)?;
+        if total > max_bytes {
+            return None;
+        }
+    }
+    let mut out = vec![0u8; total];
+    let mut off = 0usize;
+    for d in chain {
+        if skip_write_descs && (d.flags & VRING_DESC_F_WRITE != 0) {
+            continue;
+        }
+        let len = d.len as usize;
+        if len == 0 {
+            continue;
+        }
+        mem.read_bytes(d.addr, &mut out[off..off + len]).ok()?;
+        off += len;
+    }
+    Some(out)
 }
 
 pub trait VirtioDevice: Send {
@@ -616,22 +661,11 @@ impl VirtioDevice for VirtioConsole {
             }
             // Queue 1: TX (guest -> host)
             1 => {
-                let mut chunk = Vec::new();
-                while let Some(head) = q.pop_avail(mem) {
-                    let chain = q.collect_chain(mem, head);
-                    for d in chain {
-                        if d.len > 0 {
-                            let start = chunk.len();
-                            chunk.resize(start + d.len as usize, 0);
-                            if mem.read_bytes(d.addr, &mut chunk[start..]).is_err() {
-                                chunk.truncate(start);
-                            }
-                        }
+                const MAX_CONSOLE_TX_BYTES: usize = 64 * 1024;
+                let flush = |chunk: &mut Vec<u8>| {
+                    if chunk.is_empty() {
+                        return;
                     }
-                    q.push_used(mem, head, 0);
-                    signaled = true;
-                }
-                if !chunk.is_empty() {
                     self.first_tx_seen.store(true, Ordering::Relaxed);
                     if let Some(fd) = &self.sink {
                         use std::os::fd::AsRawFd;
@@ -641,13 +675,27 @@ impl VirtioDevice for VirtioConsole {
                         }
                     }
                     if self.echo_stdout {
-                        let _ = std::io::stdout().write_all(&chunk);
+                        let _ = std::io::stdout().write_all(chunk);
                         let _ = std::io::stdout().flush();
                     }
                     if let Some(cb) = &self.on_output {
-                        cb(&chunk);
+                        cb(chunk);
                     }
+                    chunk.clear();
+                };
+                let mut chunk = Vec::new();
+                while let Some(head) = q.pop_avail(mem) {
+                    let chain = q.collect_chain(mem, head);
+                    if let Some(data) = read_chain_bounded(&chain, mem, MAX_CONSOLE_TX_BYTES, false) {
+                        if chunk.len().saturating_add(data.len()) > MAX_CONSOLE_TX_BYTES {
+                            flush(&mut chunk);
+                        }
+                        chunk.extend_from_slice(&data);
+                    }
+                    q.push_used(mem, head, 0);
+                    signaled = true;
                 }
+                flush(&mut chunk);
             }
             _ => {}
         }
@@ -1270,5 +1318,35 @@ mod tests {
         async_dev.join();
         unblocker.join().unwrap();
         assert!(t_stop.elapsed() < Duration::from_millis(300), "teardown took {:?}", t_stop.elapsed());
+    }
+
+    #[test]
+    fn virtqueue_bounds_descriptor_chains_and_checked_ring_offsets() {
+        use crate::hvf::RAM_BASE;
+        let mem = GuestMemory::new_for_test(64 * 1024);
+
+        // 1. Huge single descriptor (u32::MAX) and overflowing multi-descriptor chains
+        //    must be rejected before allocating any buffer.
+        let huge = [Desc { addr: RAM_BASE, len: u32::MAX, flags: 0, next: 0 }];
+        assert!(read_chain_bounded(&huge, &mem, 64 * 1024, false).is_none());
+        let overflow_sum = vec![Desc { addr: RAM_BASE, len: u32::MAX, flags: 0, next: 0 }; 512];
+        assert!(read_chain_bounded(&overflow_sum, &mem, 64 * 1024, false).is_none());
+
+        // 2. Valid bounded chain reads accurately, and skip_write_descs ignores writable ones.
+        mem.write_bytes(RAM_BASE, b"hello").unwrap();
+        mem.write_bytes(RAM_BASE + 16, b"world").unwrap();
+        let valid = [
+            Desc { addr: RAM_BASE, len: 5, flags: 0, next: 1 },
+            Desc { addr: RAM_BASE + 8, len: u32::MAX, flags: VRING_DESC_F_WRITE, next: 2 },
+            Desc { addr: RAM_BASE + 16, len: 5, flags: 0, next: 0 },
+        ];
+        assert_eq!(read_chain_bounded(&valid, &mem, 64, true).as_deref(), Some(&b"helloworld"[..]));
+        assert!(read_chain_bounded(&valid, &mem, 9, true).is_none());
+
+        // 3. Wrapping guest ring addresses near u64::MAX must never overflow-panic.
+        let mut q = VirtQueue::new_for_test(16, u64::MAX - 4, u64::MAX - 1, u64::MAX - 1);
+        assert_eq!(q.pop_avail(&mem), None);
+        assert!(q.collect_chain(&mem, 0).is_empty());
+        q.push_used(&mem, 0, 0);
     }
 }

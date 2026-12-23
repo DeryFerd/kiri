@@ -56,14 +56,22 @@ pub fn listen() -> io::Result<OwnedFd> {
 /// Accepts every pending copy and forks a child for each. `running` maps
 /// container ids to their init pids.
 pub fn accept(listener: &OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths) {
+    let mut rejected = 0usize;
     loop {
-        // SAFETY: accept4 on a listening socket we own; the fd is owned immediately.
-        let fd = unsafe { libc::accept4(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC) };
-        if fd < 0 {
-            return;
-        }
-        // SAFETY: a fresh descriptor from accept4.
-        let sock = unsafe { OwnedFd::from_raw_fd(fd) };
+        let sock = match super::transport::accept_host(listener, libc::SOCK_CLOEXEC) {
+            Ok(Some(sock)) => {
+                rejected = 0;
+                sock
+            }
+            Ok(None) => {
+                rejected += 1;
+                if rejected >= 64 {
+                    return;
+                }
+                continue;
+            }
+            Err(_) => return,
+        };
         let mut pair = [0; 2];
         // SAFETY: socketpair fills two descriptors, owned immediately.
         if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, pair.as_mut_ptr()) } != 0 {

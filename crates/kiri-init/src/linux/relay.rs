@@ -132,18 +132,34 @@ pub fn accept_framed(listener: &OwnedFd) -> Option<Relay> {
 }
 
 pub fn accept(listener: &OwnedFd) -> Option<Relay> {
-    // SAFETY: accept4 on a listening socket we own; the fd is owned immediately.
-    let fd = unsafe { libc::accept4(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) };
-    if fd < 0 {
-        let e = io::Error::last_os_error();
-        if !would_block(&e) {
-            note_fd_error("accept forwarded client", &e);
+    for _ in 0..64 {
+        match super::transport::accept_host(listener, libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) {
+            Ok(Some(host)) => {
+                return Some(Relay {
+                    host,
+                    target: None,
+                    connected: false,
+                    host_connecting: false,
+                    gpu_bridge: false,
+                    header: Vec::with_capacity(6),
+                    up: Pipe::new(),
+                    down: Pipe::new(),
+                    dead: false,
+                    udp: false,
+                    framed: false,
+                    udp_peer: None,
+                });
+            }
+            Ok(None) => continue,
+            Err(e) => {
+                if !would_block(&e) {
+                    note_fd_error("accept forwarded client", &e);
+                }
+                return None;
+            }
         }
-        return None;
     }
-    // SAFETY: `fd` is a fresh descriptor that nothing else owns.
-    let host = unsafe { OwnedFd::from_raw_fd(fd) };
-    Some(Relay { host, target: None, connected: false, host_connecting: false, gpu_bridge: false, header: Vec::with_capacity(6), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false, udp_peer: None })
+    None
 }
 
 fn read_into(fd: RawFd, buf: &mut Vec<u8>, max: usize) -> io::Result<usize> {

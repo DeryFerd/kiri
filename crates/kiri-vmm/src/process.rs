@@ -37,6 +37,7 @@ pub struct Config {
     pub nat_mac: Option<String>,
     pub nat_userspace: bool,
     pub host_loopback: bool,
+    pub router_port: Option<fn(u16) -> bool>,
     pub nested_virtualization: bool,
 }
 
