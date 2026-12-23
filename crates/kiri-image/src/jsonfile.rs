@@ -64,11 +64,33 @@ pub fn replace(path: &Path, bytes: &[u8], durable: Durable) -> io::Result<()> {
 pub fn replace_at(path: &Path, bytes: &[u8], durable: Durable, point: &str) -> io::Result<()> {
     let dir = parent(path);
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp = dir.join(format!("{name}.{}.{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
-    let result = File::create(&tmp).and_then(|mut f| {
-        f.write_all(bytes)?;
+    // The list holds container specs (env, bind paths) and the image index:
+    // private to the user whatever the umask, or the mode it already had
+    // when that is stricter (as daemon.json's save keeps it).
+    let mode = private_mode(fs::metadata(path).ok().as_ref());
+    let mut tmp = dir.join(format!("{name}.{}.{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let mut file = None;
+    for _ in 0..32 {
+        match create_private(&tmp, mode) {
+            Ok(f) => {
+                file = Some(f);
+                break;
+            }
+            // A temp left by an earlier run (its pid reused, or a link put
+            // there) is not written through: take the next name.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                tmp = dir.join(format!("{name}.{}.{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let Some(mut file) = file else {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free temporary name beside the list file"));
+    };
+    let result = (|| {
+        file.write_all(bytes)?;
         if durable == Durable::Now {
-            synced(&f)?;
+            synced(&file)?;
         }
         if !point.is_empty() {
             crate::fault::point(&format!("{point}-tmp"));
@@ -78,13 +100,49 @@ pub fn replace_at(path: &Path, bytes: &[u8], durable: Durable, point: &str) -> i
             crate::fault::point(&format!("{point}-renamed"));
         }
         Ok(())
-    });
+    })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     } else if durable == Durable::Now {
         sync_dir(dir);
     }
     result
+}
+
+/// The mode a list file is created with: 0600, or the file's own mode when
+/// that is stricter and still keeps owner-read (so a 0200 file does not stay
+/// unreadable). Nothing wider is kept.
+fn private_mode(existing: Option<&fs::Metadata>) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        existing
+            .map(|m| m.permissions().mode() & 0o600)
+            .filter(|m| (*m & 0o400) != 0)
+            .unwrap_or(0o600)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = existing;
+        0o600
+    }
+}
+
+/// Creates a new file only this user can read or write, whatever the umask.
+/// A link or file already at `path` is refused, never written through.
+fn create_private(path: &Path, mode: u32) -> io::Result<File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(mode);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+    }
+    opts.open(path)
 }
 
 /// Makes what [`replace`] last put at `path` durable: the file, then its
@@ -158,7 +216,7 @@ pub fn move_aside(path: &Path) -> io::Result<PathBuf> {
 /// in place would change every copy at once.
 pub fn keep_copy(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     let aside = copy_name(path);
-    let written = fs::OpenOptions::new().write(true).create_new(true).open(&aside).and_then(|mut f| {
+    let written = create_private(&aside, 0o600).and_then(|mut f| {
         f.write_all(bytes)?;
         f.sync_all()
     });
@@ -357,6 +415,49 @@ mod tests {
         assert_eq!(fs::read(&copy).unwrap(), b"[1,2");
         replace(&p, b"[1]", Durable::Now).unwrap();
         assert_eq!(fs::read(&copy).unwrap(), b"[1,2");
+        let _ = fs::remove_dir_all(d);
+    }
+
+    /// The list files hold container specs (env, bind paths) and the image
+    /// index: both are created private to the user (0600) whatever the umask,
+    /// like the store's staging files and the daemon's daemon.json. A file
+    /// already stricter than 0600 keeps its mode (provided owner-read is set).
+    #[cfg(unix)]
+    #[test]
+    fn list_files_are_private_whatever_the_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "KIRI_TEST_JSONFILE_UMASK_CHILD";
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        if let Some(base) = std::env::var_os(CHILD) {
+            let base = Path::new(&base);
+            // SAFETY: umask only changes this process's file-creation mask,
+            // and this process runs this test alone.
+            #[allow(unsafe_code)]
+            unsafe { libc::umask(0o000) };
+            let p = base.join("list.json");
+            replace(&p, b"[1,2]", Durable::Now).unwrap();
+            assert_eq!(mode(&p), 0o600, "replaced list file must be 0600 under umask 000");
+            assert_eq!(fs::read(&p).unwrap(), b"[1,2]");
+            replace(&p, b"[3]", Durable::Later).unwrap();
+            assert_eq!(mode(&p), 0o600, "replaced list file must stay 0600 under umask 000");
+            let copy = keep_copy(&p, b"[3").unwrap();
+            assert_eq!(mode(&copy), 0o600, "kept corrupt copy must be 0600 under umask 000");
+            assert_eq!(fs::read(&copy).unwrap(), b"[3");
+            // A list someone made stricter keeps that mode.
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o400)).unwrap();
+            replace(&p, b"[4]", Durable::Later).unwrap();
+            assert_eq!(mode(&p), 0o400, "a stricter existing mode must be kept");
+            // A write-only file (0200) without owner-read resets to 0600 so it remains readable.
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o200)).unwrap();
+            replace(&p, b"[5]", Durable::Later).unwrap();
+            assert_eq!(mode(&p), 0o600, "write-only existing mode must reset to 0600");
+            return;
+        }
+        let d = dir("umask");
+        let name = "jsonfile::tests::list_files_are_private_whatever_the_umask";
+        let child = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--test-threads=1"]).env(CHILD, &d).output().unwrap();
+        assert!(child.status.success(), "{}\n{}", String::from_utf8_lossy(&child.stdout), String::from_utf8_lossy(&child.stderr));
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"), "the child test did not run");
         let _ = fs::remove_dir_all(d);
     }
 
