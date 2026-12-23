@@ -1,13 +1,13 @@
 //! Virtio-MMIO v2 (modern) transport, split virtqueue engine, and Phase 0
 //! devices (`VirtioConsole` and `VirtioBalloon` with `VIRTIO_BALLOON_F_REPORTING`).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::ffi::GicApi;
-use super::mem::GuestMemory;
+use super::mem::{GuestMemory, ipa_in_ram};
 
 const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976; // "virt"
 const VIRTIO_MMIO_VERSION: u32 = 2;
@@ -24,6 +24,8 @@ const VRING_DESC_F_INDIRECT: u16 = 4;
 
 const IRQ_VRING: u32 = 1 << 0;
 const IRQ_CONFIG: u32 = 1 << 1;
+
+const VIRTIO_STATUS_DRIVER_OK: u32 = 4;
 
 const QUEUE_MAX: u16 = 256;
 
@@ -64,8 +66,11 @@ impl VirtQueue {
         if !self.ready || self.num == 0 {
             return None;
         }
-        std::sync::atomic::fence(Ordering::Acquire);
         let avail_idx = mem.read_u16(self.avail_addr + 2)?;
+        // Acquire fence AFTER loading avail.idx and BEFORE reading ring[slot],
+        // so Apple Silicon weak memory ordering cannot hoist ring/descriptor
+        // loads ahead of the guest's release store to avail.idx.
+        std::sync::atomic::fence(Ordering::Acquire);
         if avail_idx == self.last_avail_idx {
             return None;
         }
@@ -129,6 +134,7 @@ pub trait VirtioDevice: Send {
     fn write_config(&mut self, offset: u64, size: usize, val: u64) {
         let _ = (offset, size, val);
     }
+    fn reset(&mut self) {}
     fn handle_queue(&mut self, queue_idx: usize, q: &mut VirtQueue, mem: &GuestMemory) -> bool;
 }
 
@@ -180,6 +186,10 @@ impl<D: VirtioDevice> VirtioMmio<D> {
         unsafe {
             let _ = (self.gic.set_spi)(self.irq_intid, level);
         }
+    }
+
+    pub fn is_driver_ok(&self) -> bool {
+        self.status & VIRTIO_STATUS_DRIVER_OK != 0
     }
 
     pub fn signal_config_change(&mut self) {
@@ -275,6 +285,7 @@ impl<D: VirtioDevice> VirtioMmio<D> {
                     for q in &mut self.queues {
                         q.reset();
                     }
+                    self.dev.reset();
                 } else {
                     self.status = v32;
                 }
@@ -360,12 +371,11 @@ impl VirtioDevice for VirtioConsole {
         2
     }
 
-    fn read_config(&self, offset: u64, _size: usize) -> u64 {
-        match offset {
-            0 => 80, // cols
-            2 => 24, // rows
-            _ => 0,
-        }
+    fn read_config(&self, offset: u64, size: usize) -> u64 {
+        let mut cfg = [0u8; 4];
+        cfg[0..2].copy_from_slice(&80u16.to_le_bytes()); // cols
+        cfg[2..4].copy_from_slice(&24u16.to_le_bytes()); // rows
+        read_config_bytes(&cfg, offset, size)
     }
 
     fn handle_queue(&mut self, queue_idx: usize, q: &mut VirtQueue, mem: &GuestMemory) -> bool {
@@ -436,6 +446,101 @@ impl VirtioDevice for VirtioConsole {
     }
 }
 
+fn read_config_bytes(cfg: &[u8], offset: u64, size: usize) -> u64 {
+    let off = offset as usize;
+    let mut val = 0u64;
+    for i in 0..size.min(8) {
+        if let Some(&b) = cfg.get(off + i) {
+            val |= (b as u64) << (i * 8);
+        }
+    }
+    val
+}
+
+/// Tracks inflated 4 KiB guest PFNs across batches in 4-bit nibbles (one per
+/// 16 KiB Apple Silicon host page). As soon as all 4 sub-pages of a 16 KiB
+/// host page are inflated, even across separate 256-PFN guest requests, it
+/// becomes eligible for host reclaim.
+#[derive(Default)]
+struct BalloonPageTracker {
+    /// Each chunk holds 1024 host pages (512 bytes = 2 nibbles/byte = 16 MiB).
+    chunks: HashMap<u32, Box<[u8; 512]>>,
+}
+
+impl BalloonPageTracker {
+    fn clear(&mut self) {
+        self.chunks.clear();
+    }
+
+    fn record_inflate_in_ram(&mut self, pfns: &[u32], ram_size: usize) -> Vec<(u64, usize)> {
+        let valid: Vec<u32> = pfns
+            .iter()
+            .copied()
+            .filter(|&pfn| ipa_in_ram(u64::from(pfn) << 12, ram_size))
+            .collect();
+        self.record_inflate(&valid)
+    }
+
+    fn record_deflate_in_ram(&mut self, pfns: &[u32], ram_size: usize) {
+        let valid: Vec<u32> = pfns
+            .iter()
+            .copied()
+            .filter(|&pfn| ipa_in_ram(u64::from(pfn) << 12, ram_size))
+            .collect();
+        self.record_deflate(&valid);
+    }
+
+    fn record_inflate(&mut self, pfns: &[u32]) -> Vec<(u64, usize)> {
+        let mut completed_host_pfns = Vec::new();
+        for &pfn in pfns {
+            let host_pfn = pfn >> 2;
+            let sub_bit = 1u8 << (pfn & 3);
+            let chunk_idx = host_pfn >> 10;
+            let in_chunk = (host_pfn & 0x3ff) as usize;
+            let byte_idx = in_chunk >> 1;
+            let shift = (in_chunk & 1) * 4;
+            let chunk = self.chunks.entry(chunk_idx).or_insert_with(|| Box::new([0u8; 512]));
+            let prev_nibble = (chunk[byte_idx] >> shift) & 0x0f;
+            let next_nibble = prev_nibble | sub_bit;
+            if next_nibble != prev_nibble {
+                chunk[byte_idx] = (chunk[byte_idx] & !(0x0f << shift)) | (next_nibble << shift);
+                if next_nibble == 0x0f {
+                    completed_host_pfns.push(host_pfn);
+                }
+            }
+        }
+        if completed_host_pfns.is_empty() {
+            return Vec::new();
+        }
+        completed_host_pfns.sort_unstable();
+        completed_host_pfns.dedup();
+        completed_host_pfns
+            .chunk_by(|a, b| a.checked_add(1) == Some(*b))
+            .map(|run| (u64::from(run[0]) << 14, run.len() * 16384))
+            .collect()
+    }
+
+    fn record_deflate(&mut self, pfns: &[u32]) {
+        for &pfn in pfns {
+            let host_pfn = pfn >> 2;
+            let sub_bit = 1u8 << (pfn & 3);
+            let chunk_idx = host_pfn >> 10;
+            let in_chunk = (host_pfn & 0x3ff) as usize;
+            let byte_idx = in_chunk >> 1;
+            let shift = (in_chunk & 1) * 4;
+            let remove_chunk = if let Some(chunk) = self.chunks.get_mut(&chunk_idx) {
+                chunk[byte_idx] &= !(sub_bit << shift);
+                chunk.iter().all(|&b| b == 0)
+            } else {
+                false
+            };
+            if remove_chunk {
+                self.chunks.remove(&chunk_idx);
+            }
+        }
+    }
+}
+
 /// Virtio Balloon with `VIRTIO_BALLOON_F_REPORTING` (free page reporting) and
 /// traditional inflate/deflate queues.
 #[derive(Default)]
@@ -444,11 +549,12 @@ pub struct VirtioBalloon {
     pub num_pages: u32,
     /// Actual number of 4 KiB pages reported by the guest (`actual` config field).
     pub actual: u32,
+    tracker: BalloonPageTracker,
 }
 
 impl VirtioBalloon {
     pub fn new() -> Self {
-        Self { num_pages: 0, actual: 0 }
+        Self { num_pages: 0, actual: 0, tracker: BalloonPageTracker::default() }
     }
 }
 
@@ -466,18 +572,30 @@ impl VirtioDevice for VirtioBalloon {
         3
     }
 
-    fn read_config(&self, offset: u64, _size: usize) -> u64 {
-        match offset {
-            0 => self.num_pages as u64,
-            4 => self.actual as u64,
-            _ => 0,
-        }
+    fn read_config(&self, offset: u64, size: usize) -> u64 {
+        let mut cfg = [0u8; 8];
+        cfg[0..4].copy_from_slice(&self.num_pages.to_le_bytes());
+        cfg[4..8].copy_from_slice(&self.actual.to_le_bytes());
+        read_config_bytes(&cfg, offset, size)
     }
 
-    fn write_config(&mut self, offset: u64, _size: usize, val: u64) {
-        if offset == 4 {
-            self.actual = val as u32;
+    fn write_config(&mut self, offset: u64, size: usize, val: u64) {
+        let mut cfg = [0u8; 8];
+        cfg[0..4].copy_from_slice(&self.num_pages.to_le_bytes());
+        cfg[4..8].copy_from_slice(&self.actual.to_le_bytes());
+        let off = offset as usize;
+        for i in 0..size.min(8) {
+            let idx = off + i;
+            if (4..8).contains(&idx) {
+                cfg[idx] = ((val >> (i * 8)) & 0xff) as u8;
+            }
         }
+        self.actual = u32::from_le_bytes(cfg[4..8].try_into().unwrap());
+    }
+
+    fn reset(&mut self) {
+        self.actual = 0;
+        self.tracker.clear();
     }
 
     fn handle_queue(&mut self, queue_idx: usize, q: &mut VirtQueue, mem: &GuestMemory) -> bool {
@@ -489,7 +607,7 @@ impl VirtioDevice for VirtioBalloon {
                     let chain = q.collect_chain(mem, head);
                     let pfns =
                         balloon_request_pfns(&chain, |addr, buf| mem.read_bytes(addr, buf).is_ok());
-                    for (gpa, len) in balloon_runs(pfns) {
+                    for (gpa, len) in self.tracker.record_inflate_in_ram(&pfns, mem.size()) {
                         mem.reclaim(gpa, len);
                         if mem.fatal_error().is_some() {
                             return false;
@@ -502,6 +620,10 @@ impl VirtioDevice for VirtioBalloon {
             // Queue 1: traditional deflate
             1 => {
                 while let Some(head) = q.pop_avail(mem) {
+                    let chain = q.collect_chain(mem, head);
+                    let pfns =
+                        balloon_request_pfns(&chain, |addr, buf| mem.read_bytes(addr, buf).is_ok());
+                    self.tracker.record_deflate_in_ram(&pfns, mem.size());
                     q.push_used(mem, head, 0);
                     signaled = true;
                 }
@@ -560,6 +682,7 @@ fn balloon_request_pfns(chain: &[Desc], mut read: impl FnMut(u64, &mut [u8]) -> 
 
 /// Joins 4 KiB PFNs into runs of (guest physical address, length in bytes).
 /// Linux lists most of a request's pages in descending order, so sort first.
+#[cfg(test)]
 fn balloon_runs(mut pfns: Vec<u32>) -> Vec<(u64, usize)> {
     pfns.sort_unstable();
     pfns.dedup();
@@ -663,5 +786,71 @@ mod tests {
         });
         assert_eq!(pfns.len(), BALLOON_MAX_PFNS);
         assert_eq!(asked, [3000 * 4, (BALLOON_MAX_PFNS - 3000) * 4]);
+    }
+
+    #[test]
+    fn virtio_balloon_and_console_support_byte_offset_config_reads() {
+        let mut balloon = VirtioBalloon::new();
+        balloon.num_pages = 0x1234_5678;
+        balloon.actual = 0x9abc_def0;
+        assert_eq!(balloon.read_config(0, 4), 0x1234_5678);
+        assert_eq!(balloon.read_config(0, 1), 0x78);
+        assert_eq!(balloon.read_config(1, 1), 0x56);
+        assert_eq!(balloon.read_config(2, 1), 0x34);
+        assert_eq!(balloon.read_config(3, 1), 0x12);
+        assert_eq!(balloon.read_config(4, 1), 0xf0);
+        assert_eq!(balloon.read_config(5, 1), 0xde);
+        assert_eq!(balloon.read_config(6, 2), 0x9abc);
+
+        balloon.write_config(4, 1, 0x11);
+        balloon.write_config(5, 1, 0x22);
+        assert_eq!(balloon.actual, 0x9abc_2211);
+
+        let console = VirtioConsole::with_sink(Arc::new(Mutex::new(VecDeque::new())), None);
+        assert_eq!(console.read_config(0, 2), 80);
+        assert_eq!(console.read_config(0, 1), 80);
+        assert_eq!(console.read_config(1, 1), 0);
+        assert_eq!(console.read_config(2, 2), 24);
+        assert_eq!(console.read_config(2, 1), 24);
+    }
+
+    #[test]
+    fn balloon_tracks_fragmented_4k_pfns_across_batches_for_16k_reclaim() {
+        let mut tracker = BalloonPageTracker::default();
+        // Four 4 KiB PFNs belonging to one 16 KiB host page arriving in separate batches.
+        assert_eq!(tracker.record_inflate(&[0x100]), []);
+        assert_eq!(tracker.record_inflate(&[0x102]), []);
+        assert_eq!(tracker.record_inflate(&[0x101]), []);
+        assert_eq!(tracker.record_inflate(&[0x103]), [(0x100u64 << 12, 16384)]);
+        // Duplicate inflate of already-reclaimed page does not emit again.
+        assert_eq!(tracker.record_inflate(&[0x103]), []);
+
+        // Deflating one 4 KiB sub-page clears its bit so re-inflating reclaims again.
+        tracker.record_deflate(&[0x101]);
+        assert_eq!(tracker.record_inflate(&[0x101]), [(0x100u64 << 12, 16384)]);
+
+        // Unaligned 256-PFN batch boundary: boundary sub-pages are saved and
+        // reclaimed once the neighboring batch supplies the missing sub-pages.
+        let batch1: Vec<u32> = (534145..=534400).rev().collect();
+        let runs1 = tracker.record_inflate(&batch1);
+        assert_eq!(runs1, [(534148u64 << 12, 63 * 16384)]);
+        let runs2 = tracker.record_inflate(&[534144, 534401, 534402, 534403]);
+        assert_eq!(runs2, [(534144u64 << 12, 16384), (534400u64 << 12, 16384)]);
+
+        // Deflating all tracked pages frees chunks cleanly.
+        let mut all = vec![0x100, 0x101, 0x102, 0x103, 534144, 534401, 534402, 534403];
+        all.extend(534145..=534400);
+        tracker.record_deflate(&all);
+        assert!(tracker.chunks.is_empty());
+
+        // Out-of-RAM PFNs are ignored and allocate zero tracker chunks.
+        let ram_size = 64 << 20;
+        let base_pfn = (super::super::mem::RAM_BASE >> 12) as u32;
+        assert_eq!(tracker.record_inflate_in_ram(&[0, 1, 2, 3, u32::MAX - 3, u32::MAX], ram_size), []);
+        assert!(tracker.chunks.is_empty());
+        assert_eq!(
+            tracker.record_inflate_in_ram(&[base_pfn, base_pfn + 1, base_pfn + 2, base_pfn + 3], ram_size),
+            [(u64::from(base_pfn) << 12, 16384)]
+        );
     }
 }
