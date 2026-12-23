@@ -1,7 +1,8 @@
 //! CNI plugin runner on a checked file descriptor (Piece 4b-1, design N8).
 //!
 //! Spawns plugins via `std::process::Command` on `/proc/self/fd/<fd>` with an
-//! async-signal-safe `pre_exec` hook (`fcntl(fd, F_SETFD, 0)` + `umask(022)`),
+//! async-signal-safe `pre_exec` hook (`fcntl(fd, F_SETFD, 0)` + `umask(022)` +
+//! an empty signal mask),
 //! a clean CNI-only environment, capped stdout (1 MiB) / stderr (64 KiB),
 //! per-verb timeouts with process-group `SIGKILL`, and a concurrency cap of 8.
 
@@ -236,13 +237,21 @@ fn run_impl(inv: &Invocation<'_>) -> Result<Output, ExecError> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    // Async-signal-safe pre_exec: only fcntl(F_SETFD, 0) + umask(022), zero allocations.
+    // Async-signal-safe pre_exec: fcntl(F_SETFD, 0), umask(022) and an empty
+    // signal mask, zero allocations.
     unsafe {
         cmd.pre_exec(move || {
             if libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
                 return Err(io::Error::last_os_error());
             }
             libc::umask(0o022);
+            // The daemon blocks SIGINT/SIGTERM in its threads (daemon/mod.rs);
+            // a plugin starts with the default mask, as one run by kubelet.
+            let mut empty: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut empty);
+            if libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
             Ok(())
         });
     }
@@ -599,6 +608,59 @@ mod tests {
                 assert!(!s.contains("HOME="), "host env leaked: {s}");
                 assert!(s.ends_with("---STDIN---\n{\"cniVersion\":\"1.0.0\",\"type\":\"my-plugin\"}"), "got: {s}");
             }
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        /// The daemon blocks SIGINT/SIGTERM in its threads (daemon/mod.rs).
+        /// A CNI plugin starts with a clean signal mask, as one run by
+        /// kubelet would, so a blocked signal in the daemon's thread is not
+        /// inherited by the plugin (and anything it spawns).
+        #[test]
+        fn plugin_inherits_an_empty_signal_mask() {
+            let dir = mk_dir("sigmasks");
+            // bash inherits the mask (dash resets it), so it observes what
+            // the plugin process itself was given.
+            let (_, file) = write_exec_script(&dir, "mask", "#!/bin/bash\ngrep -E '^SigBlk:' /proc/self/status\n");
+            let runner = Runner::default();
+            let dirs = vec![dir.clone()];
+            let inv = Invocation {
+                plugin_type: "mask",
+                file: &file,
+                command: Command::Version,
+                container_id: "",
+                netns: "",
+                ifname: "",
+                cni_args: "",
+                bin_dirs: &dirs,
+                stdin: b"",
+                timeout_override: None,
+                on_spawn: None,
+                cancel: None,
+            };
+            // Block SIGINT and SIGTERM on this test thread, as the daemon
+            // blocks them before spawning its threads, and always restore via Drop.
+            struct MaskGuard(libc::sigset_t);
+            impl Drop for MaskGuard {
+                fn drop(&mut self) {
+                    // SAFETY: restores the saved signal mask for this thread.
+                    unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &self.0, std::ptr::null_mut()) };
+                }
+            }
+            let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+            let mut old: libc::sigset_t = unsafe { std::mem::zeroed() };
+            // SAFETY: zeroed sigsets and valid signal numbers for this thread.
+            unsafe {
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGINT);
+                libc::sigaddset(&mut set, libc::SIGTERM);
+                libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old);
+            }
+            let _restore = MaskGuard(old);
+            let out = runner.run(&inv).expect("run mask recorder");
+            drop(_restore);
+            assert_eq!(out.exit_code, Some(0));
+            let s = String::from_utf8(out.stdout).unwrap();
+            assert!(s.contains("SigBlk:\t0000000000000000\n"), "plugin inherited a blocked signal mask: {s}");
             let _ = fs::remove_dir_all(&dir);
         }
 

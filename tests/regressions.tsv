@@ -821,6 +821,7 @@ crates/kiri/src/daemon/engine.rs::internal_primary_with_open_extra_routes_ports_
 crates/kiri-win/src/ports.rs::detects_port_affecting_http_requests	#1013	kiri-win did not treat POST /networks/{id}/connect and /disconnect as port-affecting requests requiring /kiri/win-ports sync
 internal-port-unpublished	#1013	end-to-end --internal containers must keep -p ports unpublished until an open network connects and tear them down when it disconnects
 open-disconnect-to-internal-unpublishes	#1013	end-to-end disconnecting the open network from an open+internal container must tear down published ports instead of falling back to --internal
+crates/kiri/src/daemon/cni/exec.rs::plugin_inherits_an_empty_signal_mask	#1566	CNI plugins inherited blocked SIGINT and SIGTERM from daemon threads instead of starting with an empty signal mask
 tests/ui/container-menu-terminal.js	#1076	running containers overflow menu shows grouped Open in Terminal with tm-sep dividers across rows and detail header
 crates/kiri/src/update.rs::tls_handshake_errors_name_host_while_non_tls_errors_pass_through	#1278	Kiri update check failed with raw rustls errors (such as InvalidContentType) instead of a plain-language message naming the blocked host while keeping HTTP/non-TLS errors distinct
 crates/kiri/src/forge_mgr.rs::fetch_latest_release_formats_blocked_tls_handshake_and_preserves_http_500	#1278	Forge update check failed with raw rustls errors instead of the plain-language blocked-host message
