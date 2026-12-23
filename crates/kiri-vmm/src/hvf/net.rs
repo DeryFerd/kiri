@@ -81,6 +81,10 @@ impl VirtioDevice for VirtioNet {
                     q.push_used(mem, head, off as u32);
                     signaled = true;
                 }
+                if signaled {
+                    // Wake NAT worker in case socket POLLIN was paused while rx_frames was full.
+                    self.host.wake();
+                }
             }
             // Queue 1: TX (guest -> host)
             1 => {

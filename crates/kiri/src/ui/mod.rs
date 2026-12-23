@@ -2002,7 +2002,9 @@ fn builder_settings(save: Option<serde_json::Value>) {
 
 #[cfg(target_os = "macos")]
 fn vm_net(save: Option<serde_json::Value>) {
-    let userspace_nat = crate::daemon::engine::userspace_nat();
+    let info = client::get_background("/info").ok();
+    let running_hvf = info.as_ref().and_then(|i| i["KiriVmBackend"].as_str()) == Some("hvf");
+    let userspace_nat = crate::daemon::engine::userspace_nat() || running_hvf;
     let userspace_env = crate::daemon::engine::userspace_nat_env().is_some();
     let saved = if userspace_nat {
         None
@@ -2012,7 +2014,6 @@ fn vm_net(save: Option<serde_json::Value>) {
     let configured = crate::daemon::engine::vm_shared_nat_config();
     let env_override = crate::daemon::engine::shared_nat_env();
     let effective = env_override.or(configured).unwrap_or(true);
-    let info = client::get_background("/info").ok();
     let awake = info.as_ref().is_some_and(|i| i["KiriVmAwake"] == true);
     let running = info.as_ref().is_some_and(|i| awake || i["KiriStopped"] != true);
     let running_userspace_nat = awake && info.as_ref().and_then(|i| i["KiriVmUplink"]["nat"].as_str()) == Some("userspace");
@@ -2031,6 +2032,7 @@ fn vm_net(save: Option<serde_json::Value>) {
             "env": env_override.is_some(),
             "userspace_nat": userspace_nat,
             "userspace_env": userspace_env,
+            "hvf": running_hvf,
             "awake": awake,
             "running_shared_nat": running_shared_nat,
             "running_userspace_nat": running_userspace_nat,

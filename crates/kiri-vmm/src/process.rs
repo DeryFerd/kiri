@@ -135,6 +135,16 @@ pub struct VsockStream {
 /// What `Vm::listen` calls for each connection the agent makes.
 pub type Handler = Box<dyn Fn(VsockStream) + Send + Sync>;
 
+/// True when Kiri's native macOS Hypervisor.framework backend is active.
+pub fn hvf_active() -> bool {
+    false
+}
+
+/// Active backend name surfaced in `/info` and `kiri diag`.
+pub fn vmm_backend() -> &'static str {
+    "linux"
+}
+
 /// Rosetta is a macOS feature.
 pub fn rosetta_installed() -> bool {
     false

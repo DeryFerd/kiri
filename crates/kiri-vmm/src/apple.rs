@@ -654,10 +654,39 @@ fn is_transient_storage_lock_error(err: &io::Error) -> bool {
     lower.contains("storage device")
 }
 
+/// True when Kiri's native Apple Silicon Hypervisor.framework backend is active.
+pub fn hvf_active() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::hvf::enabled_by_env() && crate::hvf::is_supported()
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
+fn vmm_backend_for(hvf: bool) -> &'static str {
+    if hvf { "hvf" } else { "vz" }
+}
+
+/// Active macOS VMM backend name (`"hvf"` or `"vz"`), surfaced in `/info` and `kiri diag`.
+pub fn vmm_backend() -> &'static str {
+    vmm_backend_for(hvf_active())
+}
+
+#[cfg(any(target_arch = "aarch64", test))]
+fn rosetta_allowed(hvf: bool, vz_installed: bool) -> bool {
+    !hvf && vz_installed
+}
+
 /// Whether macOS has Rosetta for Linux installed
 /// (`softwareupdate --install-rosetta` adds it).
 #[cfg(target_arch = "aarch64")]
 pub fn rosetta_installed() -> bool {
+    if hvf_active() {
+        return false;
+    }
     // VZLinuxRosettaDirectoryShare arrived in macOS 13; on macOS 12 the
     // class does not exist, so check for it before touching it.
     if objc2::runtime::AnyClass::get(c"VZLinuxRosettaDirectoryShare").is_none() {
@@ -665,7 +694,7 @@ pub fn rosetta_installed() -> bool {
     }
     // SAFETY: a class method with no arguments.
     let availability = unsafe { VZLinuxRosettaDirectoryShare::availability() };
-    availability == VZLinuxRosettaAvailability::Installed
+    rosetta_allowed(false, availability == VZLinuxRosettaAvailability::Installed)
 }
 
 /// An Intel Mac has no Rosetta for Linux (the framework only has it on
@@ -682,7 +711,7 @@ pub fn rosetta_installed() -> bool {
 pub fn nested_virtualization_supported() -> bool {
     #[cfg(target_arch = "aarch64")]
     {
-        if crate::hvf::enabled_by_env() {
+        if hvf_active() {
             return false;
         }
         use objc2::ClassType;
@@ -1024,5 +1053,17 @@ mod tests {
 
         let other_err = io::Error::other("VM failed to start: Invalid kernel image");
         assert!(!is_transient_storage_lock_error(&other_err));
+    }
+
+    #[test]
+    fn hvf_backend_helpers_report_consistent_capabilities() {
+        assert_eq!(vmm_backend_for(true), "hvf");
+        assert_eq!(vmm_backend_for(false), "vz");
+        // Under HVF, Apple's VZ Rosetta directory share is unavailable so
+        // rosetta_installed() must report false (preserving BuildKit qemu-x86_64).
+        assert!(!rosetta_allowed(true, true));
+        assert!(!rosetta_allowed(true, false));
+        assert!(rosetta_allowed(false, true));
+        assert!(!rosetta_allowed(false, false));
     }
 }

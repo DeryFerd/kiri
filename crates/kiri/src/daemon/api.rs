@@ -827,6 +827,7 @@ fn info(engine: &Engine) -> Value {
         "RegistryConfig": super::daemon_json::info(),
         "KiriAgentMemory": engine.agent_rss().unwrap_or(0),
         "KiriVmAwake": engine.is_awake(),
+        "KiriVmBackend": kiri_vmm::vmm_backend(),
         "KiriVmUplink": engine.uplink_info(),
         "KiriStopped": engine.is_stopped(),
         "KiriMemoryCeiling": engine.memory().0,

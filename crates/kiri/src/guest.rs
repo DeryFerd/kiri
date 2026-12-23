@@ -312,8 +312,11 @@ impl Guest {
     fn vm_config(opts: &BootOptions) -> io::Result<Config> {
         let dir = guest_dir();
         let cmdline = Self::kernel_cmdline(opts);
-        let userspace_nat = opts.userspace_nat.unwrap_or_else(crate::daemon::engine::userspace_nat);
-        let shared_nat = !userspace_nat && opts.shared_nat.unwrap_or_else(crate::daemon::engine::shared_nat);
+        let (shared_nat, userspace_nat) = crate::daemon::engine::effective_nat_modes(
+            opts.shared_nat.unwrap_or_else(crate::daemon::engine::shared_nat),
+            opts.userspace_nat.unwrap_or_else(crate::daemon::engine::userspace_nat),
+            kiri_vmm::hvf_active(),
+        );
         let nested_virtualization = opts.nested_virtualization.unwrap_or(false);
         let cfg = Config {
             cpus: opts.cpus.unwrap_or(2),

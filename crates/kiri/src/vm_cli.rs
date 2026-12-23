@@ -165,9 +165,12 @@ fn format_status(
     if let Some(info) = info {
         if info["KiriVmAwake"] == true {
             let mode = info["KiriVmUplink"]["mode"].as_str().unwrap_or("");
+            let running_hvf = info["KiriVmBackend"].as_str() == Some("hvf");
             let running_userspace = info["KiriVmUplink"]["nat"] == "userspace";
             let running_nat = mode != "host-egress" && !running_userspace;
-            let detail = if running_userspace {
+            let detail = if running_hvf && running_userspace {
+                "userspace NAT (Hypervisor.framework)"
+            } else if running_userspace {
                 "userspace NAT (VZFileHandleNetworkDeviceAttachment)"
             } else if running_nat {
                 "shared NAT (VZNATNetworkDeviceAttachment)"
@@ -175,16 +178,16 @@ fn format_status(
                 "host egress over vsock (shared NAT off)"
             };
             out.push_str(&format!("running VM: {detail}"));
-            if running_userspace != effective_userspace {
+            if !running_hvf && running_userspace != effective_userspace {
                 out.push_str(&format!(" - restart Kiri to apply userspace NAT {}", on_off(effective_userspace)));
-            } else if !effective_userspace && running_nat != effective_nat {
+            } else if !running_hvf && !effective_userspace && running_nat != effective_nat {
                 out.push_str(&format!(" - restart Kiri to apply shared NAT {}", on_off(effective_nat)));
             }
             if let Some(running_nested) = info["KiriNestedVirtualization"].as_bool() {
                 if running_nested {
                     out.push_str(", /dev/kvm enabled");
                 }
-                if nested_supported && running_nested != effective_nested {
+                if !running_hvf && nested_supported && running_nested != effective_nested {
                     out.push_str(&format!(
                         " - restart Kiri to apply nested virtualization {}",
                         on_off(effective_nested)
@@ -421,6 +424,23 @@ mod tests {
         );
         assert!(running.contains("userspace NAT: on (set by KIRI_USERSPACE_NAT)"), "{running}");
         assert!(running.contains("running VM: userspace NAT (VZFileHandleNetworkDeviceAttachment)\n"), "{running}");
+
+        // Under HVF, userspace NAT is always active and nested virtualization
+        // is unsupported regardless of vm.json, so status names
+        // Hypervisor.framework and never nags to restart.
+        let running_hvf = format_status(
+            None,
+            None,
+            (None, None),
+            Some(true),
+            None,
+            true,
+            reason,
+            path,
+            Some(&json!({"KiriVmAwake": true, "KiriVmBackend": "hvf", "KiriVmUplink": {"mode": "dhcp", "nat": "userspace"}, "KiriNestedVirtualization": false})),
+        );
+        assert!(running_hvf.contains("running VM: userspace NAT (Hypervisor.framework)\n"), "{running_hvf}");
+        assert!(!running_hvf.contains("restart Kiri"), "{running_hvf}");
 
         let unsupported = format_status(None, None, (None, None), None, None, false, reason, path, None);
         assert!(unsupported.contains("unsupported on this Mac (requires Apple M3 or newer and macOS 15 or newer)"), "{unsupported}");

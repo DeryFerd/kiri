@@ -159,7 +159,12 @@ pub fn shared_nat_active() -> bool {
     match SHARED_NAT_STATE.load(Ordering::Relaxed) {
         1 => false,
         2 => true,
-        _ => super::engine::shared_nat(),
+        _ => super::engine::effective_nat_modes(
+            super::engine::shared_nat(),
+            super::engine::userspace_nat(),
+            kiri_vmm::hvf_active(),
+        )
+        .0,
     }
 }
 
@@ -181,7 +186,12 @@ pub fn userspace_nat_active() -> bool {
     match USERSPACE_NAT_STATE.load(Ordering::Relaxed) {
         1 => false,
         2 => true,
-        _ => super::engine::userspace_nat(),
+        _ => super::engine::effective_nat_modes(
+            super::engine::shared_nat(),
+            super::engine::userspace_nat(),
+            kiri_vmm::hvf_active(),
+        )
+        .1,
     }
 }
 
@@ -198,6 +208,8 @@ struct HostPort53Guard;
 impl HostPort53Guard {
     fn acquire() -> Self {
         HOST_PORT_53_BINDS.fetch_add(1, Ordering::Relaxed);
+        #[cfg(target_os = "macos")]
+        kiri_vmm::usernet::enter_skip_loopback_dns();
         Self
     }
 }
@@ -205,6 +217,8 @@ impl HostPort53Guard {
 impl Drop for HostPort53Guard {
     fn drop(&mut self) {
         HOST_PORT_53_BINDS.fetch_sub(1, Ordering::Relaxed);
+        #[cfg(target_os = "macos")]
+        kiri_vmm::usernet::leave_skip_loopback_dns();
     }
 }
 

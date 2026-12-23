@@ -700,6 +700,15 @@ pub fn userspace_nat_env() -> Option<bool> {
     std::env::var("KIRI_USERSPACE_NAT").ok().and_then(|v| parse_bool_env(&v))
 }
 
+/// Resolves effective `(shared_nat, userspace_nat)` for VM boot:
+/// userspace NAT (and the native HVF backend, which always runs `usernet.rs`)
+/// replaces macOS shared NAT (`InternetSharing` / `vmnet`).
+pub fn effective_nat_modes(shared_nat_cfg: bool, userspace_nat_cfg: bool, hvf_active: bool) -> (bool, bool) {
+    let userspace = userspace_nat_cfg || hvf_active;
+    let shared = shared_nat_cfg && !userspace;
+    (shared, userspace)
+}
+
 /// Whether the macOS VM's network card sits behind Kiri's own userspace NAT
 /// rather than shared NAT (`KIRI_USERSPACE_NAT`, else `vm.json`'s
 /// `userspace_nat`, else `false`). The VM then has `eth0` without
@@ -3664,10 +3673,9 @@ impl Engine {
         if recovery && !self.lock().containers.values().any(recover_after_vm_loss) {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "VM recovery was canceled"));
         }
-        let (ceiling, cpus, disk_cfg, shared_nat, balloon, swap) = (memory_ceiling(), vm_cpus(), vm_disk_gb_config(), shared_nat(), balloon_enabled(), vm_swap_mib());
-        // Kiri's userspace NAT replaces shared NAT (InternetSharing) when on.
-        let userspace_nat = userspace_nat();
-        let shared_nat = shared_nat && !userspace_nat;
+        let (ceiling, cpus, disk_cfg, shared_nat_cfg, balloon, swap) = (memory_ceiling(), vm_cpus(), vm_disk_gb_config(), shared_nat(), balloon_enabled(), vm_swap_mib());
+        // Kiri's userspace NAT (and the native HVF backend) replaces shared NAT (InternetSharing).
+        let (shared_nat, userspace_nat) = effective_nat_modes(shared_nat_cfg, userspace_nat(), kiri_vmm::hvf_active());
         let want_nested = nested_virtualization();
         let active_nested = if want_nested && !nested_virtualization_supported() {
             crate::diag::warn!(
@@ -5668,6 +5676,7 @@ impl Engine {
                     *self.last_shrink.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     *self.memory_status.lock().unwrap_or_else(|e| e.into_inner()) = BalloonStatusTracker::asleep();
                     super::ports::set_shared_nat_active(None);
+                    super::ports::set_userspace_nat_active(None);
                 }
                 self.changed.notify_all();
                 if is_agent {
@@ -18739,5 +18748,19 @@ mod random_tests {
                 "system_u:object_r:container_file_t:s0:c10,c20".into(),
             )
         );
+    }
+
+    #[test]
+    fn hvf_forces_userspace_nat_and_disables_shared_nat() {
+        use super::effective_nat_modes;
+        // Under HVF, shared_nat must be false and userspace_nat true even when
+        // KIRI_USERSPACE_NAT is not explicitly set, avoiding 600ms vmnet stalls.
+        assert_eq!(effective_nat_modes(true, false, true), (false, true));
+        assert_eq!(effective_nat_modes(false, false, true), (false, true));
+        assert_eq!(effective_nat_modes(true, true, true), (false, true));
+        // Under Virtualization.framework (hvf_active = false), existing behavior stays intact.
+        assert_eq!(effective_nat_modes(true, false, false), (true, false));
+        assert_eq!(effective_nat_modes(false, false, false), (false, false));
+        assert_eq!(effective_nat_modes(true, true, false), (false, true));
     }
 }

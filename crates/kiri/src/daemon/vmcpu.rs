@@ -58,11 +58,17 @@ mod imp {
     /// The VM's CPU time so far, in nanoseconds.
     #[allow(deprecated)] // libc's mach_timebase_info, which points to the mach2 crate
     pub fn cpu_ns() -> Option<u64> {
-        let mut pid = VM_PID.load(Ordering::Relaxed);
-        if pid == 0 || !is_ours(pid) {
-            pid = find()?;
-            VM_PID.store(pid, Ordering::Relaxed);
-        }
+        let pid = if kiri_vmm::hvf_active() {
+            // Native HVF runs vCPU threads in-process; avoid scanning all host PIDs.
+            std::process::id() as i32
+        } else {
+            let mut pid = VM_PID.load(Ordering::Relaxed);
+            if pid == 0 || !is_ours(pid) {
+                pid = find()?;
+                VM_PID.store(pid, Ordering::Relaxed);
+            }
+            pid
+        };
         let ticks = cpu_of(pid)?;
         // rusage times are in Mach time units: nanoseconds on Intel, not on Apple silicon.
         let mut tb = libc::mach_timebase_info { numer: 0, denom: 0 };
