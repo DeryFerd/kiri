@@ -13,6 +13,7 @@ use super::ffi::{
     hv_vcpu_t, hv_vcpus_exit,
 };
 use super::fs::VirtioFs;
+use super::mem::{GuestMemory, ipa_in_ram};
 use super::net::VirtioNet;
 use super::rng::VirtioRng;
 use super::virtio::{VirtioBalloon, VirtioConsole, VirtioMmio};
@@ -92,6 +93,7 @@ pub type StopCallback = Box<dyn FnOnce(Option<String>) + Send>;
 
 pub struct VmShared {
     pub stop: AtomicBool,
+    pub mem: Arc<GuestMemory>,
     pub vcpus_ready: Barrier,
     pub vcpu_ids: Mutex<Vec<hv_vcpu_t>>,
     pub wake_slots: Vec<CpuWakeSlot>,
@@ -118,9 +120,10 @@ impl VmShared {
         for slot in &self.wake_slots {
             slot.notify_stop();
         }
-        let ids = self.vcpu_ids.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let ids = self.vcpu_ids.lock().unwrap_or_else(|e| e.into_inner());
         if !ids.is_empty() {
-            // SAFETY: valid slice of live `hv_vcpu_t` handles.
+            // SAFETY: mutex held across `hv_vcpus_exit` so no sibling vCPU can
+            // destroy its handle until the call returns.
             unsafe {
                 let _ = hv_vcpus_exit(ids.as_ptr(), ids.len() as u32);
             }
@@ -335,17 +338,20 @@ pub fn run_vcpu(cpu_idx: usize, shared: Arc<VmShared>) -> io::Result<()> {
             hv_err("set X3", hv_vcpu_set_reg(vcpu, HV_REG_X3, 0))?;
         }
 
+        let mut last_ram_fault: Option<(u64, u64, usize)> = None;
         while !shared.stop.load(Ordering::Acquire) {
             hv_err("hv_vcpu_run", unsafe { hv_vcpu_run(vcpu) })?;
             // SAFETY: `exit_ptr` was validated non-null and stays valid for the lifetime of `vcpu`.
             let exit = unsafe { exit_ptr.read() };
             match exit.reason {
                 HV_EXIT_REASON_CANCELED => {
+                    last_ram_fault = None;
                     if shared.stop.load(Ordering::Acquire) {
                         break;
                     }
                 }
                 HV_EXIT_REASON_VTIMER_ACTIVATED => {
+                    last_ram_fault = None;
                     // With hardware `hv_gic`, the framework routes vtimer PPIs directly;
                     // unmask in case a host exit fires.
                     unsafe {
@@ -358,6 +364,7 @@ pub fn run_vcpu(cpu_idx: usize, shared: Arc<VmShared>) -> io::Result<()> {
                     match ec {
                         // WFI / WFE trapped
                         0x01 => {
+                            last_ram_fault = None;
                             let mut pc = 0u64;
                             unsafe {
                                 let _ = hv_vcpu_get_reg(vcpu, HV_REG_PC, &mut pc);
@@ -366,12 +373,14 @@ pub fn run_vcpu(cpu_idx: usize, shared: Arc<VmShared>) -> io::Result<()> {
                         }
                         // HVC64 (PSCI / SMCCC). Note: ELR_EL2 already points past HVC.
                         0x16 => {
+                            last_ram_fault = None;
                             if !handle_psci(vcpu, &shared) {
                                 break;
                             }
                         }
                         // SMC64 (if anything invokes SMC instead of HVC). Advance PC by 4.
                         0x17 => {
+                            last_ram_fault = None;
                             let mut pc = 0u64;
                             unsafe {
                                 let _ = hv_vcpu_get_reg(vcpu, HV_REG_PC, &mut pc);
@@ -381,13 +390,72 @@ pub fn run_vcpu(cpu_idx: usize, shared: Arc<VmShared>) -> io::Result<()> {
                                 break;
                             }
                         }
+                        // Instruction Abort from lower EL
+                        0x20 => {
+                            let ipa = exit.exception.physical_address;
+                            if shared.mem.contains_ipa(ipa) {
+                                shared.mem.wait_for_reclaim();
+                                let mut pc = 0u64;
+                                unsafe {
+                                    let _ = hv_vcpu_get_reg(vcpu, HV_REG_PC, &mut pc);
+                                }
+                                if shared.mem.fatal_error().is_none()
+                                    && should_retry_ram_abort(&mut last_ram_fault, ipa, pc)
+                                {
+                                    continue;
+                                }
+                                if let Some(msg) = ram_abort_error(
+                                    ipa,
+                                    shared.mem.size(),
+                                    shared.mem.fatal_error(),
+                                    "instruction abort",
+                                    cpu_idx,
+                                    esr,
+                                ) {
+                                    return Err(io::Error::other(msg));
+                                }
+                            }
+                            let mut pc = 0u64;
+                            unsafe {
+                                let _ = hv_vcpu_get_reg(vcpu, HV_REG_PC, &mut pc);
+                            }
+                            return Err(io::Error::other(format!(
+                                "cpu{cpu_idx}: unhandled instruction abort ec={ec:#x} esr={esr:#x} pc={pc:#x} ipa={ipa:#x}"
+                            )));
+                        }
                         // Data Abort from lower EL (MMIO)
                         0x24 => {
+                            let ipa = exit.exception.physical_address;
+                            // Never dispatch a guest RAM IPA fault to MMIO: wait for any
+                            // concurrent reclaim window first so benign reads (such as
+                            // load_unaligned_zeropad) retry cleanly once remapped.
+                            if shared.mem.contains_ipa(ipa) {
+                                shared.mem.wait_for_reclaim();
+                                let mut pc = 0u64;
+                                unsafe {
+                                    let _ = hv_vcpu_get_reg(vcpu, HV_REG_PC, &mut pc);
+                                }
+                                if shared.mem.fatal_error().is_none()
+                                    && should_retry_ram_abort(&mut last_ram_fault, ipa, pc)
+                                {
+                                    continue;
+                                }
+                                if let Some(msg) = ram_abort_error(
+                                    ipa,
+                                    shared.mem.size(),
+                                    shared.mem.fatal_error(),
+                                    "data abort",
+                                    cpu_idx,
+                                    esr,
+                                ) {
+                                    return Err(io::Error::other(msg));
+                                }
+                            }
+                            last_ram_fault = None;
                             let isv = (esr >> 24) & 1 != 0;
                             if !isv {
                                 return Err(io::Error::other(format!(
-                                    "cpu{cpu_idx}: data abort without ISV at ipa={:#x} esr={esr:#x}",
-                                    exit.exception.physical_address
+                                    "cpu{cpu_idx}: data abort without ISV at ipa={ipa:#x} esr={esr:#x}"
                                 )));
                             }
                             let sas = ((esr >> 22) & 3) as usize;
@@ -396,7 +464,6 @@ pub fn run_vcpu(cpu_idx: usize, shared: Arc<VmShared>) -> io::Result<()> {
                             let srt = ((esr >> 16) & 0x1f) as u32;
                             let sf64 = (esr >> 15) & 1 != 0;
                             let wnr = (esr >> 6) & 1 != 0;
-                            let ipa = exit.exception.physical_address;
 
                             if wnr {
                                 let mut val = 0u64;
@@ -406,6 +473,9 @@ pub fn run_vcpu(cpu_idx: usize, shared: Arc<VmShared>) -> io::Result<()> {
                                     }
                                 }
                                 shared.mmio_write(ipa, size, val);
+                                if let Some(err) = shared.mem.fatal_error() {
+                                    return Err(io::Error::other(format!("cpu{cpu_idx}: {err}")));
+                                }
                             } else {
                                 let mut val = shared.mmio_read(ipa, size);
                                 if sse {
@@ -458,11 +528,98 @@ pub fn run_vcpu(cpu_idx: usize, shared: Arc<VmShared>) -> io::Result<()> {
         Ok(())
     })();
 
-    unsafe {
-        let _ = hv_vcpu_destroy(vcpu);
+    // Remove this vCPU from `vcpu_ids` before signaling siblings and destroying
+    // it so `hv_vcpus_exit` never receives an already-destroyed vCPU handle.
+    {
+        let mut ids = shared.vcpu_ids.lock().unwrap_or_else(|e| e.into_inner());
+        ids.retain(|&id| id != vcpu);
     }
     if let Err(ref e) = result {
         shared.request_stop_with(Some(e.to_string()));
     }
+    unsafe {
+        let _ = hv_vcpu_destroy(vcpu);
+    }
     result
+}
+
+const MAX_RAM_ABORT_RETRIES: usize = 4;
+
+/// Tracks consecutive guest RAM aborts at the same `(ipa, pc)` so a transient
+/// fault during a concurrent reclaim window retries without advancing PC while
+/// a permanently unmapped page still fails promptly.
+fn should_retry_ram_abort(last: &mut Option<(u64, u64, usize)>, ipa: u64, pc: u64) -> bool {
+    match last {
+        Some((prev_ipa, prev_pc, count)) if *prev_ipa == ipa && *prev_pc == pc => {
+            if *count >= MAX_RAM_ABORT_RETRIES {
+                return false;
+            }
+            *count += 1;
+            true
+        }
+        _ => {
+            *last = Some((ipa, pc, 1));
+            true
+        }
+    }
+}
+
+/// Returns a fatal error message when a guest abort IPA lies inside guest RAM
+/// `[RAM_BASE, RAM_BASE + ram_size)`, preventing unmapped RAM faults from
+/// falling through to MMIO dispatch.
+fn ram_abort_error(
+    ipa: u64,
+    ram_size: usize,
+    fatal: Option<&str>,
+    kind: &str,
+    cpu_idx: usize,
+    esr: u64,
+) -> Option<String> {
+    if !ipa_in_ram(ipa, ram_size) {
+        return None;
+    }
+    Some(match fatal {
+        Some(err) => format!("cpu{cpu_idx}: {err} ({kind} at ipa={ipa:#x} esr={esr:#x})"),
+        None => format!("cpu{cpu_idx}: unmapped guest RAM {kind} at ipa={ipa:#x} esr={esr:#x}"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hvf::mem::RAM_BASE;
+
+    #[test]
+    fn ram_abort_error_guards_guest_ram_and_preserves_mmio() {
+        let ram_size = 512 * 1024 * 1024;
+        // MMIO below RAM_BASE is not treated as a RAM abort.
+        assert_eq!(ram_abort_error(0x0a00_0000, ram_size, None, "data abort", 0, 0x9300_0047), None);
+        // Address at or past RAM end is outside guest RAM.
+        assert_eq!(ram_abort_error(RAM_BASE + ram_size as u64, ram_size, None, "data abort", 0, 0x9300_0047), None);
+
+        // Unmapped RAM abort with ISV=1 must return an error instead of falling through to MMIO.
+        let msg = ram_abort_error(RAM_BASE + 0x4000, ram_size, None, "data abort", 1, 0x9300_0047).unwrap();
+        assert!(msg.contains("unmapped guest RAM data abort"));
+
+        // When GuestMemory recorded a fatal remap error, surface that root cause.
+        let fatal_msg = ram_abort_error(
+            RAM_BASE + 0x4000,
+            ram_size,
+            Some("failed to remap guest memory"),
+            "data abort",
+            1,
+            0x9300_0047,
+        )
+        .unwrap();
+        assert!(fatal_msg.contains("failed to remap guest memory"));
+
+        // Consecutive retries at the same (ipa, pc) stop after MAX_RAM_ABORT_RETRIES.
+        let mut last = None;
+        for _ in 0..MAX_RAM_ABORT_RETRIES {
+            assert!(should_retry_ram_abort(&mut last, RAM_BASE + 0x4000, 0x1000));
+        }
+        assert!(!should_retry_ram_abort(&mut last, RAM_BASE + 0x4000, 0x1000));
+        // A different (ipa, pc) starts a fresh transient retry budget.
+        assert!(should_retry_ram_abort(&mut last, RAM_BASE + 0x8000, 0x1004));
+    }
 }

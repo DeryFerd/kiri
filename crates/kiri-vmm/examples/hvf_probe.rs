@@ -39,6 +39,7 @@ fn main() -> std::io::Result<()> {
                     "free" => ReclaimMode::MadvFree,
                     "reusable" => ReclaimMode::MadvFreeReusable,
                     "unmap-reusable" => ReclaimMode::UnmapReusable,
+                    "unmap-free" => ReclaimMode::UnmapFree,
                     "remap" => ReclaimMode::RemapZero,
                     other => panic!("unknown --reclaim {other}"),
                 };
@@ -73,13 +74,14 @@ fn main() -> std::io::Result<()> {
 
     let sample_vmmap = move |tag: &str| {
         let elapsed_ms = boot_t0.elapsed().as_millis();
-        let (reclaimed_mib, calls, errs) = {
+        let (reclaimed_mib, calls, errs, page_stats) = {
             let g = mem_for_cb.lock().unwrap_or_else(|e| e.into_inner());
-            g.as_ref().map_or((0, 0, 0), |m| {
+            g.as_ref().map_or((0, 0, 0, String::new()), |m| {
                 (
                     m.reclaimed_bytes.load(Ordering::Relaxed) >> 20,
                     m.reclaim_calls.load(Ordering::Relaxed),
                     m.reclaim_errors.load(Ordering::Relaxed),
+                    query_ram_pages(m.base_addr(), m.size()),
                 )
             })
         };
@@ -99,7 +101,7 @@ fn main() -> std::io::Result<()> {
             }
         }
         println!(
-            "[t={elapsed_ms:>6}ms] SAMPLE {tag:<22} | {fp:<36} | reclaimed={reclaimed_mib}MiB calls={calls} errs={errs} | {total}"
+            "[t={elapsed_ms:>6}ms] SAMPLE {tag:<22} | {fp:<36} | {page_stats} | reclaimed={reclaimed_mib}MiB calls={calls} errs={errs} | {total}"
         );
     };
 
@@ -149,4 +151,63 @@ fn main() -> std::io::Result<()> {
         boot_t0.elapsed().as_millis(),
     );
     res
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn query_ram_pages(base: usize, size: usize) -> String {
+    const VM_PAGE_QUERY_PAGE_PRESENT: i32 = 0x0001;
+    const VM_PAGE_QUERY_PAGE_DIRTY: i32 = 0x0008;
+    const VM_PAGE_QUERY_PAGE_PAGED_OUT: i32 = 0x0010;
+    const VM_PAGE_QUERY_PAGE_REUSABLE: i32 = 0x0800;
+    const PAGE_SIZE: usize = 16384;
+
+    unsafe extern "C" {
+        static mach_task_self_: u32;
+        fn mach_vm_page_range_query(
+            target_map: u32,
+            address: u64,
+            size: u64,
+            dispositions: u64,
+            dispositions_count: *mut u64,
+        ) -> i32;
+    }
+
+    let pages = size / PAGE_SIZE;
+    let mut disp = vec![0i32; pages];
+    let mut count = pages as u64;
+    let kr = unsafe {
+        mach_vm_page_range_query(
+            mach_task_self_,
+            base as u64,
+            size as u64,
+            disp.as_mut_ptr() as u64,
+            &mut count,
+        )
+    };
+    if kr != 0 {
+        return format!("mach_query_err={kr}");
+    }
+    let (mut present, mut dirty, mut paged_out, mut reusable) = (0usize, 0usize, 0usize, 0usize);
+    for &d in &disp[..count as usize] {
+        if d & VM_PAGE_QUERY_PAGE_PRESENT != 0 {
+            present += 1;
+        }
+        if d & VM_PAGE_QUERY_PAGE_DIRTY != 0 {
+            dirty += 1;
+        }
+        if d & VM_PAGE_QUERY_PAGE_PAGED_OUT != 0 {
+            paged_out += 1;
+        }
+        if d & VM_PAGE_QUERY_PAGE_REUSABLE != 0 {
+            reusable += 1;
+        }
+    }
+    let to_mib = |p: usize| (p * PAGE_SIZE) >> 20;
+    format!(
+        "ram_present={}MiB dirty={}MiB paged_out={}MiB reusable={}MiB",
+        to_mib(present),
+        to_mib(dirty),
+        to_mib(paged_out),
+        to_mib(reusable),
+    )
 }

@@ -491,6 +491,9 @@ impl VirtioDevice for VirtioBalloon {
                         balloon_request_pfns(&chain, |addr, buf| mem.read_bytes(addr, buf).is_ok());
                     for (gpa, len) in balloon_runs(pfns) {
                         mem.reclaim(gpa, len);
+                        if mem.fatal_error().is_some() {
+                            return false;
+                        }
                     }
                     q.push_used(mem, head, 0);
                     signaled = true;
@@ -509,6 +512,9 @@ impl VirtioDevice for VirtioBalloon {
                     let chain = q.collect_chain(mem, head);
                     for d in chain {
                         mem.reclaim(d.addr, d.len as usize);
+                        if mem.fatal_error().is_some() {
+                            return false;
+                        }
                     }
                     q.push_used(mem, head, 0);
                     signaled = true;

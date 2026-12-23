@@ -1,7 +1,7 @@
 //! Kiri's native ARM64 `Hypervisor.framework` VMM backend.
 //!
 //! Phase 1 provides hardware GICv3 (macOS 15+ via `dlsym`), guest RAM with
-//! live `UnmapReusable` (`hv_vm_unmap` + `madvise(MADV_FREE_REUSABLE)` +
+//! live `UnmapFree` (`hv_vm_unmap` + per-page `madvise(MADV_FREE)` +
 //! `hv_vm_map`) host reclaim, pure-Rust FDT generation, PSCI 1.0 SMP boot,
 //! `virtio-console`, `virtio-rng`, `virtio-blk` (with APFS `F_PUNCHHOLE`),
 //! `virtio-vsock`, and `virtio-balloon` (`VIRTIO_BALLOON_F_REPORTING`).
@@ -36,7 +36,7 @@ use ffi::{
     hv_vm_get_max_vcpu_count, os_release,
 };
 use fs::VirtioFs;
-use mem::{AllocKind, GuestMemory, RAM_BASE, ReclaimMode};
+use mem::{AllocKind, DEFAULT_RECLAIM_MODE, GuestMemory, RAM_BASE, ReclaimMode};
 use net::{NetHost, VirtioLink, VirtioNet, parse_mac, spawn_net_worker};
 use rng::VirtioRng;
 use vcpu::{CpuStart, CpuWakeSlot, VmShared, run_vcpu};
@@ -231,7 +231,7 @@ impl HvfVm {
         let res = (|| -> io::Result<Self> {
             let layout = setup_hardware_gic()?;
             let ram_bytes = cfg.memory_mib << 20;
-            let mem = Arc::new(GuestMemory::new(ram_bytes as usize, AllocKind::Mmap, ReclaimMode::UnmapReusable)?);
+            let mem = Arc::new(GuestMemory::new(ram_bytes as usize, AllocKind::Mmap, DEFAULT_RECLAIM_MODE)?);
             let (kernel_gpa, initrd_start, initrd_end) = load_kernel_and_initrd(&mem, &cfg.kernel, &cfg.initrd)?;
 
             let spi_start = layout.spi_base.max(32);
@@ -393,6 +393,7 @@ impl HvfVm {
             let (stop_why, stop_closing) = (Arc::clone(&stop_reason), Arc::clone(&closing));
             let shared = Arc::new(VmShared {
                 stop: AtomicBool::new(false),
+                mem: Arc::clone(&mem),
                 vcpus_ready: Barrier::new(cpus),
                 vcpu_ids: Mutex::new(Vec::with_capacity(cpus)),
                 wake_slots,
@@ -657,6 +658,7 @@ impl Phase0Vm {
 
             let shared = Arc::new(VmShared {
                 stop: AtomicBool::new(false),
+                mem: Arc::clone(&mem),
                 vcpus_ready: Barrier::new(cpus),
                 vcpu_ids: Mutex::new(Vec::with_capacity(cpus)),
                 wake_slots,

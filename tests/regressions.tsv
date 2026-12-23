@@ -962,3 +962,6 @@ crates/kiri-vmm/src/usernet.rs::udp_dns_flows_expire_faster_and_cap_evicts_oldes
 connect-twice-created	#1569	Connecting a created container to a network it was already on answered 409, where Docker succeeds, so Testcontainers exposeHostPorts failed
 crates/kiri/src/daemon/engine.rs::connecting_a_stopped_container_to_its_network_again_changes_nothing	#1569	A container that is not running, connected again to a network it is on, must stay as it was, without an event; a running one is still refused
 crates/kiri-vmm/src/hvf/virtio.rs::balloon_runs_join_a_requests_pages_in_any_order	#1547	HVF balloon inflate only joined ascending PFNs, so descending Linux batches returned almost nothing to macOS
+crates/kiri-vmm/src/hvf/mem.rs::remap_with_retries_recovers_transient_failure_and_reports_permanent_error	#1547	HVF reclaim ignored failed hv_vm_map after unmap instead of retrying and recording a fatal VM stop error
+crates/kiri-vmm/src/hvf/mem.rs::advise_free_each_page_issues_one_call_per_host_page	#1547	HVF UnmapReusable left guest-dirtied pages dirty in macOS so they compressed/swapped instead of advising MADV_FREE per 16 KiB host page
+crates/kiri-vmm/src/hvf/vcpu.rs::ram_abort_error_guards_guest_ram_and_preserves_mmio	#1547	HVF vCPU loop dispatched unmapped guest RAM data aborts with ISV=1 to MMIO instead of failing immediately
