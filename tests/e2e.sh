@@ -3207,37 +3207,56 @@ KQ=$(printf %q "$KIRI")
 # their plain names, as a --platform run would pull them from Docker Hub.
 kiri_fetch alpine:latest linux/amd64
 kiri_fetch node:22-alpine linux/amd64
-# On a Mac, Kiri's VM runs them with Rosetta. On a Linux host or in WSL the
-# host's kernel runs them: natively on an amd64 machine, elsewhere only with
-# an emulator registered for them (binfmt_misc, qemu-user-static), as with
-# Docker; without one the kernel answers "exec format error".
-if [ "$SYS" != mac ] && [ "$($D version -f '{{.Server.Arch}}' 2>/dev/null)" != amd64 ] &&
+# On a Mac with Virtualization.framework, Kiri's VM runs them with Rosetta.
+# Under Hypervisor.framework (where Apple's Rosetta share is unavailable) or on
+# a Linux host / WSL, amd64 containers run natively on amd64 or via a
+# registered binfmt_misc emulator; without one the kernel answers "exec format
+# error".
+VM_BACKEND=$(curl -fsS --unix-socket "$SOCK" http://localhost/info 2>/dev/null | python3 -c "import json,sys; print(json.load(sys.stdin).get('KiriVmBackend',''))" 2>/dev/null || true)
+HVF_NO_AMD64=""
+if [ "$VM_BACKEND" = hvf ] && [ "$($D version -f '{{.Server.Arch}}' 2>/dev/null)" != amd64 ] &&
+  $D run --rm --platform linux/amd64 alpine true 2>&1 | grep -q 'exec format error'; then
+  HVF_NO_AMD64="Apple Rosetta is unavailable under Hypervisor.framework"
+elif [ "$SYS" != mac ] && [ "$($D version -f '{{.Server.Arch}}' 2>/dev/null)" != amd64 ] &&
   $D run --rm --platform linux/amd64 alpine true 2>&1 | grep -q 'exec format error'; then
   # shellcheck disable=SC2034 # read through `missing`
   NO_AMD64="no amd64 emulator on this host (binfmt_misc)"
 fi
-needs amd64 t rosetta-uname "x86_64" $D run --rm --platform linux/amd64 alpine uname -m
-if [ "$SYS" = mac ] && [ "$($D version -f '{{.Server.Arch}}')" = arm64 ]; then
+hvf_or_amd64() {
+  if [ -n "$HVF_NO_AMD64" ]; then
+    skip "$2" "$HVF_NO_AMD64"
+  else
+    needs amd64 "$@"
+  fi
+}
+hvf_or_amd64 t rosetta-uname "x86_64" $D run --rm --platform linux/amd64 alpine uname -m
+if [ "$SYS" = mac ] && [ "$($D version -f '{{.Server.Arch}}')" = arm64 ] && [ "$VM_BACKEND" != hvf ]; then
   t rosetta-login-profile "login-profile-loaded" $D run --rm --pull never --network none --platform linux/amd64 alpine sh -c '
     echo "export KIRI_1313_PROFILE=profile-loaded" > /etc/profile.d/kiri-1313.sh &&
     su -l root -s /bin/sh -c '\''test "$KIRI_1313_PROFILE" = profile-loaded'\'' &&
     echo login-profile-loaded'
+elif [ "$VM_BACKEND" = hvf ]; then
+  skip rosetta-login-profile "Apple Rosetta is unavailable under Hypervisor.framework"
 else
   skip rosetta-login-profile "Rosetta on Apple silicon only"
 fi
-needs amd64 t rosetta-binary "x86-64" bash -c "$D run --rm --platform linux/amd64 alpine sh -c 'apk add -q --no-cache file >/dev/null 2>&1; file /bin/busybox'"
+hvf_or_amd64 t rosetta-binary "x86-64" bash -c "$D run --rm --platform linux/amd64 alpine sh -c 'apk add -q --no-cache file >/dev/null 2>&1; file /bin/busybox'"
 t rosetta-inspect "linux/amd64" $D image inspect -f '{{.Os}}/{{.Architecture}}' alpine
 # A repository with an amd64 image only, run with no --platform: the run's own
 # pull finds no arm64 image and takes the amd64 one.
 AMD64_ONLY=$(kiri_image_remote amd64/alpine:3.22)
-needs amd64 t rosetta-amd64-only-repo "x86_64" $D run --rm "$AMD64_ONLY" uname -m
-needs amd64 t rosetta-node "v22" $D run --rm --platform linux/amd64 node:22-alpine node --version
+hvf_or_amd64 t rosetta-amd64-only-repo "x86_64" $D run --rm "$AMD64_ONLY" uname -m
+hvf_or_amd64 t rosetta-node "v22" $D run --rm --platform linux/amd64 node:22-alpine node --version
 # Rosetta on macOS 15 stops on startup entries it doesn't know ("unhandled
 # auxillary vector type 29", #199): the kernel gives AT_HWCAP3 (29) only when
 # it says something, which it never does in Kiri's VM. alpine is the amd64
 # image here, so on Apple silicon this reads what Rosetta was handed. On a
 # Linux host the kernel is the host's, not Kiri's.
-only mac t rosetta-no-auxv-29 "no type 29" $D run --rm alpine sh -c 'od -An -v -tu8 -w16 /proc/self/auxv | awk "\$1 == 29 { n++ } END { print n ? \"type 29 given\" : \"no type 29\" }"'
+if [ "$VM_BACKEND" = hvf ]; then
+  skip rosetta-no-auxv-29 "Apple Rosetta is unavailable under Hypervisor.framework"
+else
+  only mac t rosetta-no-auxv-29 "no type 29" $D run --rm alpine sh -c 'od -An -v -tu8 -w16 /proc/self/auxv | awk "\$1 == 29 { n++ } END { print n ? \"type 29 given\" : \"no type 29\" }"'
+fi
 # Rosetta on macOS 14 looks up arm64 vDSO symbols through DT_HASH ("Failed to
 # find vdso DT_HASH", #344): the guest kernel links its vDSO with
 # --hash-style=both so PT_DYNAMIC carries both DT_HASH (4) and DT_GNU_HASH
@@ -3254,7 +3273,9 @@ only mac t rosetta-vdso-dt-hash "DT_HASH+DT_GNU_HASH" $D run --rm python:3.13-al
 # container of it: an amd64 container runs under Rosetta, which makes
 # $HOME/.cache/rosetta before anything in it can look (rosetta-layers.py).
 RL=$(printf %q "$(cd "$(dirname "$0")" && pwd)/rosetta-layers.py")
-if [ -x "$KIRI" ]; then
+if [ "$VM_BACKEND" = hvf ]; then
+  only mac skip rosetta-cache-build "Apple Rosetta is unavailable under Hypervisor.framework"
+elif [ -x "$KIRI" ]; then
 only mac t rosetta-cache-build "BUILD-CLEAN" bash -c "d=\$(mktemp -d) && e=\$(mktemp) && printf 'FROM alpine\nRUN echo hi > /hi\nRUN adduser -D app\nUSER app\nRUN echo x > /tmp/x\n' > \"\$d/Dockerfile\" && $KQ build -q --builder kiri --platform linux/amd64 -t kiri-test/rosetta-build \"\$d\" >/dev/null 2>\"\$e\" && n=\$($D image inspect -f '{{len .RootFS.Layers}}' alpine) && r=\$($D save kiri-test/rosetta-build | python3 $RL \"\$n\") && { [ \"\$r\" = BUILD-CLEAN ] && ! grep -q 'falling back' \"\$e\" && echo BUILD-CLEAN || echo \"\${r/BUILD-CLEAN/layers clean}; \$(cat \"\$e\")\"; }; rm -rf \"\$d\" \"\$e\"; $D rmi kiri-test/rosetta-build >/dev/null 2>&1"
 else
   only mac skip_setup rosetta-cache-build "no kiri CLI found: set KIRI=/path/to/kiri"

@@ -343,7 +343,7 @@ impl Guest {
             host_loopback: crate::daemon::ports::host_loopback(),
             // The Mac's folders a bind mount may name: /mnt/mac in the guest.
             share: opts.data_disk.then(mac_share),
-            rosetta_tag: opts.data_disk.then(|| "rosetta".to_owned()),
+            rosetta_tag: (opts.data_disk && !kiri_vmm::hvf_active()).then(|| "rosetta".to_owned()),
             nested_virtualization,
         };
         if !cfg.kernel.is_file() {

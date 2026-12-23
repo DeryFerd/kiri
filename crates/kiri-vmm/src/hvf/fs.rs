@@ -663,8 +663,14 @@ impl VirtioFs {
         }
         let want_trunc = (mflags & libc::O_TRUNC) != 0;
         let extra = if allow_symlink { MAC_O_SYMLINK } else { 0 };
-        let open_flags =
-            (mflags & !(libc::O_CREAT | libc::O_TRUNC)) | MAC_O_NOFOLLOW_ANY | libc::O_NONBLOCK | libc::O_CLOEXEC | extra;
+        // Strip `O_NOFOLLOW`: Darwin rejects `O_NOFOLLOW | O_NOFOLLOW_ANY` with
+        // EINVAL, while `O_NOFOLLOW_ANY` already rejects symlinks in every
+        // component (including the leaf when `allow_symlink` is false).
+        let open_flags = (mflags & !(libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW))
+            | MAC_O_NOFOLLOW_ANY
+            | libc::O_NONBLOCK
+            | libc::O_CLOEXEC
+            | extra;
         let mut best_err: Option<i32> = None;
         let record_err = |best: &mut Option<i32>, e: i32| {
             if best.is_none() || (*best == Some(LINUX_ENOENT) && e != LINUX_ENOENT) {
@@ -3323,6 +3329,50 @@ mod tests {
             0,
             "SETATTR on host-renamed Unix socket must not let stale ENOENT hide EOPNOTSUPP fallback"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fuse_open_with_o_nofollow_succeeds_on_regular_file_and_rejects_symlink() {
+        let base = std::env::temp_dir().join(format!("kiri-hvf-fs-nofollow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("share");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("reg.txt"), b"hello-nofollow").unwrap();
+        std::os::unix::fs::symlink("reg.txt", root.join("link.txt")).unwrap();
+
+        let mut fs = VirtioFs::new(Share {
+            tag: "kiri-mac".into(),
+            dirs: vec![crate::ShareDir { name: "work".into(), dir: root.clone() }],
+        });
+        let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 1, ROOT_INODE, b"work\0")).unwrap();
+        let dir_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+
+        // Linux tools such as SQLite, GNU cp -p/-a, and docker cp pass O_NOFOLLOW
+        // when opening regular files. Darwin rejects O_NOFOLLOW | O_NOFOLLOW_ANY
+        // with EINVAL unless O_NOFOLLOW is stripped when adding O_NOFOLLOW_ANY.
+        let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 2, dir_ino, b"reg.txt\0")).unwrap();
+        let reg_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        let open_flags = LINUX_O_NOFOLLOW; // O_RDONLY | O_NOFOLLOW
+        let rep = fs.handle_fuse(&make_hdr(FUSE_OPEN, 3, reg_ino, &open_flags.to_le_bytes())).unwrap();
+        let err = i32::from_le_bytes(rep[4..8].try_into().unwrap());
+        assert_eq!(err, 0, "FUSE_OPEN(O_RDONLY | O_NOFOLLOW) on regular file must succeed, got err={err}");
+        let fh = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        let mut rbody = Vec::new();
+        rbody.extend_from_slice(&fh.to_le_bytes());
+        rbody.extend_from_slice(&0u64.to_le_bytes());
+        rbody.extend_from_slice(&64u32.to_le_bytes());
+        let rep = fs.handle_fuse(&make_hdr(FUSE_READ, 4, reg_ino, &rbody)).unwrap();
+        assert_eq!(&rep[16..], b"hello-nofollow");
+        let _ = fs.handle_fuse(&make_hdr(FUSE_RELEASE, 5, reg_ino, &fh.to_le_bytes()));
+
+        // O_NOFOLLOW_ANY alone still rejects opening a symlink with ELOOP.
+        let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 6, dir_ino, b"link.txt\0")).unwrap();
+        let sym_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        let rep = fs.handle_fuse(&make_hdr(FUSE_OPEN, 7, sym_ino, &open_flags.to_le_bytes())).unwrap();
+        let sym_err = i32::from_le_bytes(rep[4..8].try_into().unwrap());
+        assert_eq!(sym_err, -LINUX_ELOOP, "FUSE_OPEN(O_NOFOLLOW) on symlink must return -ELOOP, got {sym_err}");
 
         let _ = std::fs::remove_dir_all(&base);
     }
