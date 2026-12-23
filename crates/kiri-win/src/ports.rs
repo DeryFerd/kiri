@@ -36,8 +36,9 @@ const BACKOFF_ADDR_IN_USE: Duration = Duration::from_secs(15);
 const UDP_IDLE: Duration = Duration::from_secs(60);
 /// Read timeout on UDP sockets so the loop can check `stop` and reap idle sessions.
 const UDP_POLL: Duration = Duration::from_millis(250);
-/// Poll interval on non-blocking `TcpListener::accept` so `stop()` joins within ~100ms
-/// without needing a self-connect that could hang if the bound IP disappeared.
+/// Pause after an `accept` that failed for a reason other than "no connection
+/// yet", so a listener whose address has gone does not spin. Off Windows, where
+/// only the tests run, it is also how often an idle listener looks again.
 const TCP_ACCEPT_POLL: Duration = Duration::from_millis(100);
 /// Maximum concurrent UDP client sessions per published UDP port.
 const MAX_UDP_SESSIONS: usize = 1024;
@@ -212,6 +213,129 @@ fn wake_connect_addr(bound: SocketAddr) -> SocketAddr {
     }
 }
 
+/// How a TCP listener's thread sleeps until a connection arrives or `stop()`.
+///
+/// The thread used to try a non-blocking `accept` every 100 ms. A published
+/// port has one listener per Windows interface address, so seven ports on a
+/// host with five addresses made 350 socket calls a second with nothing
+/// connecting. Where a network filter driver makes each call cost milliseconds,
+/// that held `kiri-win.exe` near one full core and made every other program's
+/// socket calls queue behind them: a loopback connection took 0.3 s.
+///
+/// Here the listener signals an event when a connection is pending, and the
+/// thread waits in the kernel on that event and a stop event: no calls at all
+/// while idle, and `stop()` still needs no self-connect, which could hang if
+/// the bound address has gone.
+#[cfg(windows)]
+mod accept_wait {
+    use std::io;
+    use std::net::{TcpListener, TcpStream};
+    use std::os::windows::io::AsRawSocket;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::Networking::WinSock::{FD_ACCEPT, SOCKET, WSAEventSelect};
+    use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects};
+
+    #[derive(Debug)]
+    pub struct AcceptWait {
+        stop: HANDLE,
+        ready: HANDLE,
+    }
+
+    impl AcceptWait {
+        /// Makes `listener` non-blocking and has it signal `ready` whenever a
+        /// connection is waiting to be accepted.
+        pub fn new(listener: &TcpListener) -> io::Result<Self> {
+            // SAFETY: no security attributes and no name; both events are
+            // manual-reset and start unsignalled.
+            let (stop, ready) = unsafe { (CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()), CreateEventW(std::ptr::null(), 1, 0, std::ptr::null())) };
+            // Owns whichever handle was made, so an error below closes it.
+            let wait = AcceptWait { stop, ready };
+            if wait.stop == 0 || wait.ready == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: a live listening socket and a live event handle.
+            if unsafe { WSAEventSelect(listener.as_raw_socket() as SOCKET, wait.ready, FD_ACCEPT as i32) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(wait)
+        }
+
+        /// Sleeps until a connection may be pending or `wake()` was called.
+        /// Call it only after `accept` said there is none: that call is what
+        /// arms the listener to signal the next one.
+        pub fn wait(&self) {
+            let handles = [self.stop, self.ready];
+            // SAFETY: two live event handles owned by `self`.
+            let woke = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+            if woke == WAIT_OBJECT_0 + 1 {
+                // Reset before the caller accepts: a connection that arrives
+                // from here on is either taken by that accept or signals again.
+                // SAFETY: a live event handle.
+                unsafe { ResetEvent(self.ready) };
+            } else if woke != WAIT_OBJECT_0 {
+                std::thread::sleep(super::TCP_ACCEPT_POLL);
+            }
+        }
+
+        pub fn wake(&self) {
+            // SAFETY: a live event handle.
+            unsafe { SetEvent(self.stop) };
+        }
+
+        /// An accepted socket inherits the listener's event and non-blocking
+        /// mode; a relay thread needs it blocking. The event has to go first:
+        /// while it is set, Windows refuses to make the socket blocking.
+        pub fn make_blocking(&self, client: &TcpStream) -> io::Result<()> {
+            // SAFETY: a live connected socket; no event and no events clears the association.
+            if unsafe { WSAEventSelect(client.as_raw_socket() as SOCKET, 0, 0) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            client.set_nonblocking(false)
+        }
+    }
+
+    impl Drop for AcceptWait {
+        fn drop(&mut self) {
+            for h in [self.stop, self.ready] {
+                if h != 0 {
+                    // SAFETY: a handle this struct made and nothing else closes.
+                    unsafe { CloseHandle(h) };
+                }
+            }
+        }
+    }
+}
+
+/// Off Windows only the tests run: look again every `TCP_ACCEPT_POLL`.
+#[cfg(not(windows))]
+mod accept_wait {
+    use std::io;
+    use std::net::{TcpListener, TcpStream};
+
+    #[derive(Debug)]
+    pub struct AcceptWait;
+
+    impl AcceptWait {
+        pub fn new(listener: &TcpListener) -> io::Result<Self> {
+            listener.set_nonblocking(true)?;
+            Ok(AcceptWait)
+        }
+
+        pub fn wait(&self) {
+            std::thread::sleep(super::TCP_ACCEPT_POLL);
+        }
+
+        pub fn wake(&self) {}
+
+        pub fn make_blocking(&self, client: &TcpStream) -> io::Result<()> {
+            client.set_nonblocking(false)
+        }
+    }
+}
+
+use accept_wait::AcceptWait;
+
 /// Each connection's two sockets: shared, never `try_clone`d, because on Windows `shutdown` on a
 /// duplicate of a socket from `connect_timeout` can fail with `WSAENOTCONN`, losing the end of stream.
 type TcpConnMap = Mutex<HashMap<u64, (Arc<TcpStream>, Option<Arc<TcpStream>>)>>;
@@ -220,6 +344,10 @@ pub struct TcpForwarder {
     #[cfg_attr(not(test), allow(dead_code))]
     local_addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    wait: Arc<AcceptWait>,
+    /// How many times the listener's thread has called `accept`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    accept_calls: Arc<AtomicU64>,
     conns: Arc<TcpConnMap>,
     thread: Option<JoinHandle<()>>,
 }
@@ -231,18 +359,23 @@ impl TcpForwarder {
 
     pub fn start_with_limit(bind_addr: SocketAddr, target_addr: SocketAddr, max_conns: usize) -> io::Result<Self> {
         let listener = TcpListener::bind(bind_addr)?;
-        listener.set_nonblocking(true)?;
+        let wait = Arc::new(AcceptWait::new(&listener)?);
         let local_addr = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
+        let accept_calls = Arc::new(AtomicU64::new(0));
         let conns: Arc<TcpConnMap> = Arc::new(Mutex::new(HashMap::new()));
         let stop_loop = stop.clone();
+        let wait_loop = wait.clone();
+        let calls_loop = accept_calls.clone();
         let conns_loop = conns.clone();
         let thread = std::thread::Builder::new()
             .name(format!("kiri-win-tcp-{}", local_addr.port()))
-            .spawn(move || tcp_accept_loop(listener, target_addr, stop_loop, conns_loop, max_conns))?;
+            .spawn(move || tcp_accept_loop(listener, target_addr, stop_loop, wait_loop, calls_loop, conns_loop, max_conns))?;
         Ok(TcpForwarder {
             local_addr,
             stop,
+            wait,
+            accept_calls,
             conns,
             thread: Some(thread),
         })
@@ -253,12 +386,18 @@ impl TcpForwarder {
         self.local_addr
     }
 
+    #[cfg(test)]
+    fn accept_calls(&self) -> u64 {
+        self.accept_calls.load(Ordering::Relaxed)
+    }
+
     pub fn stop(mut self) {
         self.stop_inner();
     }
 
     fn stop_inner(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.wait.wake();
         let active: Vec<(Arc<TcpStream>, Option<Arc<TcpStream>>)> = self
             .conns
             .lock()
@@ -341,15 +480,18 @@ fn tcp_accept_loop(
     listener: TcpListener,
     target_addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    wait: Arc<AcceptWait>,
+    accept_calls: Arc<AtomicU64>,
     conns: Arc<TcpConnMap>,
     max_conns: usize,
 ) {
     static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
     while !stop.load(Ordering::SeqCst) {
+        accept_calls.fetch_add(1, Ordering::Relaxed);
         let (client, _) = match listener.accept() {
             Ok(pair) => pair,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(TCP_ACCEPT_POLL);
+                wait.wait();
                 continue;
             }
             Err(_) => {
@@ -364,7 +506,10 @@ fn tcp_accept_loop(
             let _ = client.shutdown(Shutdown::Both);
             break;
         }
-        let _ = client.set_nonblocking(false);
+        if wait.make_blocking(&client).is_err() {
+            let _ = client.shutdown(Shutdown::Both);
+            continue;
+        }
         enable_tcp_keepalive(&client);
         let client = Arc::new(client);
         let id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
@@ -1354,6 +1499,49 @@ mod tests {
         // Port is immediately free to bind again after stop().
         let rebound = TcpListener::bind(fwd_addr);
         assert!(rebound.is_ok(), "port should be released after TcpForwarder::stop()");
+    }
+
+    /// Off Windows the listener's thread still looks every `TCP_ACCEPT_POLL`;
+    /// nothing ships from there.
+    #[cfg(windows)]
+    #[test]
+    fn tcp_forwarder_makes_no_socket_calls_while_idle() {
+        let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in backend.incoming() {
+                let Ok(s) = s else { break };
+                std::thread::spawn(move || {
+                    let _ = copy_stream(&s, &s);
+                });
+            }
+        });
+        let fwd = TcpForwarder::start("127.0.0.1:0".parse().unwrap(), backend_addr).unwrap();
+        let fwd_addr = fwd.local_addr();
+
+        // The first accept finds nothing and the thread sleeps. Polling every
+        // 100 ms made about ten calls in this second.
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(fwd.accept_calls(), 1, "an idle listener must wait for a connection, not poll for one");
+
+        // A sleeping listener still wakes for each connection, and for nothing else.
+        for round in 0..3u8 {
+            let mut client = TcpStream::connect(fwd_addr).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            client.write_all(&[round; 16]).unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+            let mut got = Vec::new();
+            client.read_to_end(&mut got).unwrap();
+            assert_eq!(got, [round; 16]);
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        // One accept that takes each connection and one that finds none after it.
+        assert!(fwd.accept_calls() <= 1 + 3 * 2, "accept calls for 3 connections: {}", fwd.accept_calls());
+
+        let stop_began = Instant::now();
+        fwd.stop();
+        assert!(stop_began.elapsed() < Duration::from_secs(1), "stop() must wake a sleeping listener: {:?}", stop_began.elapsed());
+        assert!(TcpListener::bind(fwd_addr).is_ok(), "port should be released after stop()");
     }
 
     #[test]
