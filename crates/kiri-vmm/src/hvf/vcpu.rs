@@ -16,7 +16,7 @@ use super::fs::VirtioFs;
 use super::mem::{GuestMemory, ipa_in_ram};
 use super::net::VirtioNet;
 use super::rng::VirtioRng;
-use super::virtio::{VirtioBalloon, VirtioConsole, VirtioMmio};
+use super::virtio::{AsyncVirtioMmio, VirtioBalloon, VirtioConsole, VirtioMmio};
 use super::vsock::VirtioVsock;
 
 // ARM64 EL1h with DAIF masked (standard Linux boot PSTATE)
@@ -173,10 +173,10 @@ pub struct VmShared {
     pub console: Mutex<VirtioMmio<VirtioConsole>>,
     pub balloon: Mutex<VirtioMmio<VirtioBalloon>>,
     pub rng: Option<Mutex<VirtioMmio<VirtioRng>>>,
-    pub blk: Option<Mutex<VirtioMmio<VirtioBlk>>>,
+    pub blk: Option<AsyncVirtioMmio<VirtioBlk>>,
     pub vsock: Option<Arc<Mutex<VirtioMmio<VirtioVsock>>>>,
     pub net: Option<Arc<Mutex<VirtioMmio<VirtioNet>>>>,
-    pub fs: Option<Mutex<VirtioMmio<VirtioFs>>>,
+    pub fs: Option<AsyncVirtioMmio<VirtioFs>>,
     pub on_stop: Mutex<Option<StopCallback>>,
 }
 
@@ -188,6 +188,12 @@ impl VmShared {
     pub fn request_stop_with(&self, err: Option<String>) {
         self.stop.store(true, Ordering::Release);
         self.vcpus_ready.abort();
+        if let Some(blk) = &self.blk {
+            blk.shutdown();
+        }
+        if let Some(fs) = &self.fs {
+            fs.shutdown();
+        }
         if let Some(cb) = self.on_stop.lock().unwrap_or_else(|e| e.into_inner()).take() {
             cb(err);
         }
@@ -212,10 +218,10 @@ impl VmShared {
             MmioTarget::Console => self.console.lock().unwrap_or_else(|e| e.into_inner()).mmio_read(off, size),
             MmioTarget::Balloon => self.balloon.lock().unwrap_or_else(|e| e.into_inner()).mmio_read(off, size),
             MmioTarget::Rng => self.rng.as_ref().map_or(0, |r| r.lock().unwrap_or_else(|e| e.into_inner()).mmio_read(off, size)),
-            MmioTarget::Blk => self.blk.as_ref().map_or(0, |d| d.lock().unwrap_or_else(|e| e.into_inner()).mmio_read(off, size)),
+            MmioTarget::Blk => self.blk.as_ref().map_or(0, |d| d.mmio_read(off, size)),
             MmioTarget::Vsock => self.vsock.as_ref().map_or(0, |v| v.lock().unwrap_or_else(|e| e.into_inner()).mmio_read(off, size)),
             MmioTarget::Net => self.net.as_ref().map_or(0, |n| n.lock().unwrap_or_else(|e| e.into_inner()).mmio_read(off, size)),
-            MmioTarget::Fs => self.fs.as_ref().map_or(0, |f| f.lock().unwrap_or_else(|e| e.into_inner()).mmio_read(off, size)),
+            MmioTarget::Fs => self.fs.as_ref().map_or(0, |f| f.mmio_read(off, size)),
         }
     }
 
@@ -233,7 +239,7 @@ impl VmShared {
             }
             MmioTarget::Blk => {
                 if let Some(d) = &self.blk {
-                    d.lock().unwrap_or_else(|e| e.into_inner()).mmio_write(off, size, val);
+                    d.mmio_write(off, size, val);
                 }
             }
             MmioTarget::Vsock => {
@@ -248,7 +254,7 @@ impl VmShared {
             }
             MmioTarget::Fs => {
                 if let Some(f) = &self.fs {
-                    f.lock().unwrap_or_else(|e| e.into_inner()).mmio_write(off, size, val);
+                    f.mmio_write(off, size, val);
                 }
             }
         }

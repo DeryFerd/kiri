@@ -243,6 +243,7 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     }
     let t0 = Instant::now();
     raise_open_files();
+    kiri_vmm::set_vmm_config(engine::vm_vmm_config());
     // SIGINT/SIGTERM shut down cleanly: power the guest off, remove the socket.
     // Blocked before anything else starts a thread, so every thread inherits
     // it and one thread waits for them. A thread started before this (the

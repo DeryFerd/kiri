@@ -135,6 +135,14 @@ pub struct VsockStream {
 /// What `Vm::listen` calls for each connection the agent makes.
 pub type Handler = Box<dyn Fn(VsockStream) + Send + Sync>;
 
+/// Records the macOS `"vmm"` setting from `vm.json` (no-op on Linux).
+pub fn set_vmm_config(_vmm: Option<&str>) {}
+
+/// True when this host can run Kiri's native macOS Hypervisor.framework backend.
+pub fn hvf_supported() -> bool {
+    false
+}
+
 /// True when Kiri's native macOS Hypervisor.framework backend is active.
 pub fn hvf_active() -> bool {
     false

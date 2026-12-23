@@ -39,6 +39,9 @@ pub struct GuestMemory {
     size: usize,
     alloc_kind: AllocKind,
     reclaim_mode: ReclaimMode,
+    /// False only for unit-test `GuestMemory::new_for_test` allocations that
+    /// have no stage-2 Hypervisor mapping.
+    mapped: bool,
     /// Serializes `hv_vm_unmap` / host page reclaim / `hv_vm_map`.
     remap_lock: Mutex<()>,
     /// Set once if a reclaim unmap cannot be mapped back into the guest.
@@ -110,12 +113,42 @@ impl GuestMemory {
             size,
             alloc_kind,
             reclaim_mode,
+            mapped: true,
             remap_lock: Mutex::new(()),
             fatal: OnceLock::new(),
             reclaimed_bytes: AtomicU64::new(0),
             reclaim_calls: AtomicU64::new(0),
             reclaim_errors: AtomicU64::new(0),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(size_bytes: usize) -> Self {
+        let size = (size_bytes + HOST_PAGE_SIZE - 1) & !(HOST_PAGE_SIZE - 1);
+        // SAFETY: anonymous private mapping for host-only unit tests (no hv_vm_map).
+        let p = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(p, libc::MAP_FAILED, "mmap failed in GuestMemory::new_for_test");
+        Self {
+            base_ptr: p.cast::<u8>(),
+            size,
+            alloc_kind: AllocKind::Mmap,
+            reclaim_mode: ReclaimMode::None,
+            mapped: false,
+            remap_lock: Mutex::new(()),
+            fatal: OnceLock::new(),
+            reclaimed_bytes: AtomicU64::new(0),
+            reclaim_calls: AtomicU64::new(0),
+            reclaim_errors: AtomicU64::new(0),
+        }
     }
 
     pub fn size(&self) -> usize {
@@ -351,7 +384,9 @@ where
 impl Drop for GuestMemory {
     fn drop(&mut self) {
         unsafe {
-            let _ = hv_vm_unmap(RAM_BASE, self.size);
+            if self.mapped {
+                let _ = hv_vm_unmap(RAM_BASE, self.size);
+            }
             match self.alloc_kind {
                 AllocKind::Mmap => {
                     libc::munmap(self.base_ptr.cast::<c_void>(), self.size);

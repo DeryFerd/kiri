@@ -665,6 +665,43 @@ pub fn parse_bool_env(raw: &str) -> Option<bool> {
     }
 }
 
+/// Parses a macOS VM backend value (`"auto"`, `"vz"`, or `"hvf"`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn parse_vmm_setting(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some("auto"),
+        "vz" => Some("vz"),
+        "hvf" => Some("hvf"),
+        _ => None,
+    }
+}
+
+/// Configured `"vmm"` backend from `vm.json`, if present.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn vm_vmm_config() -> Option<&'static str> {
+    resources()["vmm"].as_str().and_then(parse_vmm_setting)
+}
+
+/// Explicit `KIRI_VMM` override from the environment, if valid.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn vmm_env() -> Option<&'static str> {
+    std::env::var("KIRI_VMM").ok().as_deref().and_then(parse_vmm_setting)
+}
+
+/// Where the daemon's active VMM backend preference comes from (`"env"`, `"config"`, or `"default"`).
+pub fn vmm_backend_source() -> &'static str {
+    if !cfg!(target_os = "macos") {
+        return "default";
+    }
+    if vmm_env().is_some() {
+        "env"
+    } else if vm_vmm_config().is_some() {
+        "config"
+    } else {
+        "default"
+    }
+}
+
 /// Configured `shared_nat` from `vm.json`, if present.
 pub fn vm_shared_nat_config() -> Option<bool> {
     resources()["shared_nat"].as_bool()
@@ -3129,6 +3166,8 @@ pub struct Engine {
     swap_mib: std::sync::atomic::AtomicU64,
     /// Whether the running macOS VM booted with `VZNATNetworkDeviceAttachment`.
     shared_nat: std::sync::atomic::AtomicBool,
+    /// Whether the running macOS VM booted with Kiri's native Hypervisor.framework backend.
+    running_hvf: std::sync::atomic::AtomicBool,
     /// Whether the running macOS VM booted with nested virtualization (`/dev/kvm`).
     nested_virtualization: std::sync::atomic::AtomicBool,
     /// Whether the running macOS VM dynamically adjusts its memory balloon
@@ -3407,6 +3446,7 @@ impl Engine {
             guest_storage_ro: std::sync::atomic::AtomicBool::new(false),
             swap_mib: std::sync::atomic::AtomicU64::new(vm_swap_mib()),
             shared_nat: std::sync::atomic::AtomicBool::new(shared_nat()),
+            running_hvf: std::sync::atomic::AtomicBool::new(kiri_vmm::hvf_active()),
             nested_virtualization: std::sync::atomic::AtomicBool::new(false),
             balloon_enabled: std::sync::atomic::AtomicBool::new(balloon_enabled()),
             memory_min: std::sync::atomic::AtomicU64::new(memory_min_bytes(ceiling)),
@@ -3673,9 +3713,11 @@ impl Engine {
         if recovery && !self.lock().containers.values().any(recover_after_vm_loss) {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "VM recovery was canceled"));
         }
+        kiri_vmm::set_vmm_config(vm_vmm_config());
+        let active_hvf = kiri_vmm::hvf_active();
         let (ceiling, cpus, disk_cfg, shared_nat_cfg, balloon, swap) = (memory_ceiling(), vm_cpus(), vm_disk_gb_config(), shared_nat(), balloon_enabled(), vm_swap_mib());
         // Kiri's userspace NAT (and the native HVF backend) replaces shared NAT (InternetSharing).
-        let (shared_nat, userspace_nat) = effective_nat_modes(shared_nat_cfg, userspace_nat(), kiri_vmm::hvf_active());
+        let (shared_nat, userspace_nat) = effective_nat_modes(shared_nat_cfg, userspace_nat(), active_hvf);
         let want_nested = nested_virtualization();
         let active_nested = if want_nested && !nested_virtualization_supported() {
             crate::diag::warn!(
@@ -3691,6 +3733,7 @@ impl Engine {
         self.cpus.store(cpus, std::sync::atomic::Ordering::Relaxed);
         self.swap_mib.store(swap, std::sync::atomic::Ordering::Relaxed);
         self.shared_nat.store(shared_nat, std::sync::atomic::Ordering::Relaxed);
+        self.running_hvf.store(active_hvf, std::sync::atomic::Ordering::Relaxed);
         self.nested_virtualization.store(active_nested, std::sync::atomic::Ordering::Relaxed);
         self.balloon_enabled.store(balloon, std::sync::atomic::Ordering::Relaxed);
         self.memory_min.store(memory_min, std::sync::atomic::Ordering::Relaxed);
@@ -3710,6 +3753,7 @@ impl Engine {
             userspace_nat: Some(userspace_nat),
             swap_mib: Some(swap),
             nested_virtualization: Some(active_nested),
+            vmm: Some(if active_hvf { "hvf" } else { "vz" }),
             ..Default::default()
         })
         .map_err(|e| {
@@ -6063,6 +6107,48 @@ impl Engine {
     pub fn memory_trouble(&self) -> (f64, u64) {
         let stall = self.memory_stall.load(std::sync::atomic::Ordering::Relaxed) as f64 / 100.0;
         (stall, self.oom_kills.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn sync_vmm_if_asleep_with(&self, apply: impl FnOnce()) -> bool {
+        if !cfg!(target_os = "macos") {
+            return false;
+        }
+        let Ok(_g) = self.waking.try_lock() else {
+            return false;
+        };
+        if self.is_awake() {
+            return false;
+        }
+        apply();
+        true
+    }
+
+    /// Refreshes `kiri_vmm`'s `"vmm"` preference from `vm.json` whenever the VM
+    /// is asleep (and no boot/retirement holds `waking`) so `/info`, capability
+    /// probes, and image pull platform checks immediately reflect
+    /// `kiri vm set --vmm` without racing an in-progress boot or overwriting a
+    /// live VM's active backend.
+    pub fn sync_vmm_if_asleep(&self) {
+        self.sync_vmm_if_asleep_with(|| kiri_vmm::set_vmm_config(vm_vmm_config()));
+    }
+
+    /// Running VM backend when awake or booting, or live configured backend when asleep.
+    pub fn vmm_backend(&self) -> &'static str {
+        if !cfg!(target_os = "macos") {
+            return kiri_vmm::vmm_backend();
+        }
+        if self.is_awake() {
+            return if self.running_hvf.load(std::sync::atomic::Ordering::Relaxed) { "hvf" } else { "vz" };
+        }
+        let Ok(_g) = self.waking.try_lock() else {
+            return if self.running_hvf.load(std::sync::atomic::Ordering::Relaxed) { "hvf" } else { "vz" };
+        };
+        if self.is_awake() {
+            if self.running_hvf.load(std::sync::atomic::Ordering::Relaxed) { "hvf" } else { "vz" }
+        } else {
+            kiri_vmm::set_vmm_config(vm_vmm_config());
+            kiri_vmm::vmm_backend()
+        }
     }
 
     /// How busy the VM is, in percent of all its CPUs; 0 while asleep.
@@ -18762,5 +18848,32 @@ mod random_tests {
         assert_eq!(effective_nat_modes(true, false, false), (true, false));
         assert_eq!(effective_nat_modes(false, false, false), (false, false));
         assert_eq!(effective_nat_modes(true, true, false), (false, true));
+
+        // While a VM boot holds `engine.waking` (before `is_awake()` turns true),
+        // `sync_vmm_if_asleep()` must skip without mutating `VMM_CONFIG`, and
+        // `vmm_backend()` must stay pinned to `running_hvf`.
+        #[cfg(target_os = "macos")]
+        {
+            let root = std::env::temp_dir().join(format!("kiri-vmm-boot-race-{}", super::random_hex(6)));
+            let _ = std::fs::remove_dir_all(&root);
+            let engine = super::boot_without_vm(&root);
+            {
+                let _boot_guard = engine.waking.lock().unwrap();
+                assert!(!engine.is_awake());
+                assert!(
+                    !engine.sync_vmm_if_asleep_with(|| panic!("must not sync while waking lock is held")),
+                    "sync_vmm_if_asleep must skip while boot holds waking lock"
+                );
+                engine.running_hvf.store(true, std::sync::atomic::Ordering::Relaxed);
+                assert_eq!(engine.vmm_backend(), "hvf");
+                engine.running_hvf.store(false, std::sync::atomic::Ordering::Relaxed);
+                assert_eq!(engine.vmm_backend(), "vz");
+            }
+            let mut synced = false;
+            assert!(engine.sync_vmm_if_asleep_with(|| synced = true));
+            assert!(synced, "sync_vmm_if_asleep must run once waking lock is released while asleep");
+            drop(engine);
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }

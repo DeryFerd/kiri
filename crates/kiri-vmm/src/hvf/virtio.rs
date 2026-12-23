@@ -2,9 +2,10 @@
 //! devices (`VirtioConsole` and `VirtioBalloon` with `VIRTIO_BALLOON_F_REPORTING`).
 
 use std::collections::{HashMap, VecDeque};
-use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 
 use super::ffi::GicApi;
 use super::mem::{GuestMemory, ipa_in_ram};
@@ -138,18 +139,70 @@ pub trait VirtioDevice: Send {
     fn handle_queue(&mut self, queue_idx: usize, q: &mut VirtQueue, mem: &GuestMemory) -> bool;
 }
 
+pub trait IrqSink: Send + Sync {
+    fn set_level(&self, level: bool);
+}
+
+struct GicIrqSink {
+    gic: &'static GicApi,
+    irq_intid: u32,
+}
+
+impl IrqSink for GicIrqSink {
+    fn set_level(&self, level: bool) {
+        // SAFETY: `gic` was created before vCPUs; `irq_intid` is a valid SPI.
+        unsafe {
+            let _ = (self.gic.set_spi)(self.irq_intid, level);
+        }
+    }
+}
+
+/// Interrupt status kept outside the device lock so IRQ status reads (`0x060`)
+/// and acks (`0x064`) never wait for slow host I/O while keeping status updates
+/// and `set_spi` level transitions race-free.
+struct IrqState {
+    status: Mutex<u32>,
+    sink: Arc<dyn IrqSink>,
+}
+
+impl IrqState {
+    fn new(sink: Arc<dyn IrqSink>) -> Self {
+        Self { status: Mutex::new(0), sink }
+    }
+
+    fn read(&self) -> u32 {
+        *self.status.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn raise(&self, bits: u32) {
+        let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        *s |= bits;
+        self.sink.set_level(*s != 0);
+    }
+
+    fn ack(&self, bits: u32) {
+        let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        *s &= !bits;
+        self.sink.set_level(*s != 0);
+    }
+
+    fn clear(&self) {
+        let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        *s = 0;
+        self.sink.set_level(false);
+    }
+}
+
 pub struct VirtioMmio<D: VirtioDevice> {
     pub base: u64,
     pub size: u64,
-    irq_intid: u32,
-    gic: &'static GicApi,
+    irq: Arc<IrqState>,
     mem: Arc<GuestMemory>,
     dev_features_sel: u32,
     drv_features_sel: u32,
     drv_features: u64,
     queue_sel: u32,
     queues: Vec<VirtQueue>,
-    irq_status: u32,
     status: u32,
     config_gen: u32,
     pub dev: D,
@@ -157,6 +210,11 @@ pub struct VirtioMmio<D: VirtioDevice> {
 
 impl<D: VirtioDevice> VirtioMmio<D> {
     pub fn new(base: u64, size: u64, irq_intid: u32, gic: &'static GicApi, mem: Arc<GuestMemory>, dev: D) -> Self {
+        let irq = Arc::new(IrqState::new(Arc::new(GicIrqSink { gic, irq_intid })));
+        Self::with_irq(base, size, irq, mem, dev)
+    }
+
+    fn with_irq(base: u64, size: u64, irq: Arc<IrqState>, mem: Arc<GuestMemory>, dev: D) -> Self {
         let nq = dev.num_queues();
         let mut queues = Vec::with_capacity(nq);
         for _ in 0..nq {
@@ -165,26 +223,16 @@ impl<D: VirtioDevice> VirtioMmio<D> {
         Self {
             base,
             size,
-            irq_intid,
-            gic,
+            irq,
             mem,
             dev_features_sel: 0,
             drv_features_sel: 0,
             drv_features: 0,
             queue_sel: 0,
             queues,
-            irq_status: 0,
             status: 0,
             config_gen: 0,
             dev,
-        }
-    }
-
-    fn update_irq(&self) {
-        let level = self.irq_status != 0;
-        // SAFETY: `gic` was created before vCPUs; `irq_intid` is a valid SPI.
-        unsafe {
-            let _ = (self.gic.set_spi)(self.irq_intid, level);
         }
     }
 
@@ -194,17 +242,19 @@ impl<D: VirtioDevice> VirtioMmio<D> {
 
     pub fn signal_config_change(&mut self) {
         self.config_gen = self.config_gen.wrapping_add(1);
-        self.irq_status |= IRQ_CONFIG;
-        self.update_irq();
+        self.irq.raise(IRQ_CONFIG);
     }
 
     pub fn try_deliver_rx(&mut self) {
         if let Some(q) = self.queues.get_mut(0)
             && self.dev.handle_queue(0, q, &self.mem)
         {
-            self.irq_status |= IRQ_VRING;
-            self.update_irq();
+            self.irq.raise(IRQ_VRING);
         }
+    }
+
+    fn handle_queue_only(&mut self, qidx: usize) -> bool {
+        self.queues.get_mut(qidx).is_some_and(|q| self.dev.handle_queue(qidx, q, &self.mem))
     }
 
     pub fn mmio_read(&self, offset: u64, size: usize) -> u64 {
@@ -232,7 +282,7 @@ impl<D: VirtioDevice> VirtioMmio<D> {
                 }
             }
             0x044 => self.queues.get(self.queue_sel as usize).map_or(0, |q| u64::from(q.ready)),
-            0x060 => self.irq_status as u64,
+            0x060 => self.irq.read() as u64,
             0x070 => self.status as u64,
             0x0fc => self.config_gen as u64,
             _ => 0,
@@ -266,22 +316,17 @@ impl<D: VirtioDevice> VirtioMmio<D> {
             }
             0x050 => {
                 let qidx = v32 as usize;
-                if let Some(q) = self.queues.get_mut(qidx)
-                    && self.dev.handle_queue(qidx, q, &self.mem)
-                {
-                    self.irq_status |= IRQ_VRING;
-                    self.update_irq();
+                if self.handle_queue_only(qidx) {
+                    self.irq.raise(IRQ_VRING);
                 }
             }
             0x064 => {
-                self.irq_status &= !v32;
-                self.update_irq();
+                self.irq.ack(v32);
             }
             0x070 => {
                 if v32 == 0 {
                     self.status = 0;
-                    self.irq_status = 0;
-                    self.update_irq();
+                    self.irq.clear();
                     for q in &mut self.queues {
                         q.reset();
                     }
@@ -322,6 +367,173 @@ impl<D: VirtioDevice> VirtioMmio<D> {
             }
             _ => {}
         }
+    }
+}
+
+struct NotifyInner {
+    pending_mask: u64,
+    reset_gen: u64,
+    stop: bool,
+}
+
+struct NotifyState {
+    inner: Mutex<NotifyInner>,
+    cv: Condvar,
+}
+
+/// Asynchronous Virtio-MMIO wrapper that executes `handle_queue` on a dedicated
+/// device worker thread off the vCPU thread. `QUEUE_NOTIFY` (`0x050`),
+/// `INTERRUPT_STATUS` (`0x060`), `INTERRUPT_ACK` (`0x064`), and `STATUS` read
+/// (`0x070`) never acquire the device lock.
+///
+/// Lock order (strict DAG): `mmio` -> `notify.inner` -> `irq.status`.
+pub struct AsyncVirtioMmio<D: VirtioDevice + 'static> {
+    irq: Arc<IrqState>,
+    status: AtomicU32,
+    reset_gen: Arc<AtomicU64>,
+    notify: Arc<NotifyState>,
+    mmio: Arc<Mutex<VirtioMmio<D>>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl<D: VirtioDevice + 'static> AsyncVirtioMmio<D> {
+    pub fn spawn(
+        name: &str,
+        base: u64,
+        size: u64,
+        irq_intid: u32,
+        gic: &'static GicApi,
+        mem: Arc<GuestMemory>,
+        dev: D,
+    ) -> io::Result<Self> {
+        Self::spawn_with_sink(name, base, size, Arc::new(GicIrqSink { gic, irq_intid }), mem, dev)
+    }
+
+    pub fn spawn_with_sink(
+        name: &str,
+        base: u64,
+        size: u64,
+        sink: Arc<dyn IrqSink>,
+        mem: Arc<GuestMemory>,
+        dev: D,
+    ) -> io::Result<Self> {
+        let irq = Arc::new(IrqState::new(sink));
+        let reset_gen = Arc::new(AtomicU64::new(0));
+        let notify = Arc::new(NotifyState {
+            inner: Mutex::new(NotifyInner { pending_mask: 0, reset_gen: 0, stop: false }),
+            cv: Condvar::new(),
+        });
+        let mmio = Arc::new(Mutex::new(VirtioMmio::with_irq(base, size, Arc::clone(&irq), mem, dev)));
+
+        let w_notify = Arc::clone(&notify);
+        let w_mmio = Arc::clone(&mmio);
+        let w_irq = Arc::clone(&irq);
+        let w_reset_gen = Arc::clone(&reset_gen);
+        let handle = thread::Builder::new().name(name.into()).spawn(move || loop {
+            let (mask, epoch) = {
+                let mut n = w_notify.inner.lock().unwrap_or_else(|e| e.into_inner());
+                while n.pending_mask == 0 && !n.stop {
+                    n = w_notify.cv.wait(n).unwrap_or_else(|e| e.into_inner());
+                }
+                if n.stop {
+                    break;
+                }
+                let m = n.pending_mask;
+                let e = n.reset_gen;
+                n.pending_mask = 0;
+                (m, e)
+            };
+            let mut m = w_mmio.lock().unwrap_or_else(|e| e.into_inner());
+            // Discard stale notifications popped just before a device reset.
+            if w_reset_gen.load(Ordering::Acquire) != epoch {
+                continue;
+            }
+            let mut signaled = false;
+            for qidx in 0..64 {
+                if mask & (1u64 << qidx) != 0 && m.handle_queue_only(qidx) {
+                    signaled = true;
+                }
+            }
+            // Raise IRQ while still holding `w_mmio` (strict order `mmio -> irq`)
+            // so a concurrent reset (`0x070 = 0`) can never clear the line first
+            // and then observe a stale post-reset interrupt.
+            if signaled {
+                w_irq.raise(IRQ_VRING);
+            }
+        })?;
+
+        Ok(Self {
+            irq,
+            status: AtomicU32::new(0),
+            reset_gen,
+            notify,
+            mmio,
+            worker: Mutex::new(Some(handle)),
+        })
+    }
+
+    pub fn mmio_read(&self, offset: u64, size: usize) -> u64 {
+        match offset {
+            0x060 => self.irq.read() as u64,
+            0x070 => self.status.load(Ordering::Acquire) as u64,
+            _ => self.mmio.lock().unwrap_or_else(|e| e.into_inner()).mmio_read(offset, size),
+        }
+    }
+
+    pub fn mmio_write(&self, offset: u64, size: usize, val: u64) {
+        let v32 = val as u32;
+        match offset {
+            0x050 => {
+                if v32 < 64 {
+                    let mut n = self.notify.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    n.pending_mask |= 1u64 << v32;
+                    self.notify.cv.notify_one();
+                }
+            }
+            0x064 => {
+                self.irq.ack(v32);
+            }
+            0x070 => {
+                let mut m = self.mmio.lock().unwrap_or_else(|e| e.into_inner());
+                if v32 == 0 {
+                    // Drain in-flight work (holding `mmio`), bump reset generation
+                    // and clear pending notifications before resetting queues and IRQ.
+                    let next_gen = self.reset_gen.fetch_add(1, Ordering::Release).wrapping_add(1);
+                    {
+                        let mut n = self.notify.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        n.pending_mask = 0;
+                        n.reset_gen = next_gen;
+                    }
+                    m.mmio_write(offset, size, 0);
+                    self.status.store(0, Ordering::Release);
+                } else {
+                    m.mmio_write(offset, size, val);
+                    self.status.store(v32, Ordering::Release);
+                }
+            }
+            _ => {
+                self.mmio.lock().unwrap_or_else(|e| e.into_inner()).mmio_write(offset, size, val);
+            }
+        }
+    }
+
+    pub fn shutdown(&self) {
+        let mut n = self.notify.inner.lock().unwrap_or_else(|e| e.into_inner());
+        n.stop = true;
+        self.notify.cv.notify_all();
+    }
+
+    pub fn join(&self) {
+        self.shutdown();
+        if let Some(h) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl<D: VirtioDevice + 'static> Drop for AsyncVirtioMmio<D> {
+    fn drop(&mut self) {
+        self.join();
     }
 }
 
@@ -852,5 +1064,214 @@ mod tests {
             tracker.record_inflate_in_ram(&[base_pfn, base_pfn + 1, base_pfn + 2, base_pfn + 3], ram_size),
             [(u64::from(base_pfn) << 12, 16384)]
         );
+    }
+
+    /// Test-first regression check (P0-4): a blocking host call in a device's
+    /// `handle_queue` must not stall vCPU `QUEUE_NOTIFY`, IRQ status/ack reads
+    /// or writes on the same device, unrelated devices, or teardown.
+    #[test]
+    fn async_virtio_mmio_does_not_block_vcpu_or_irq_and_tears_down_cleanly() {
+        use std::sync::Condvar;
+        use std::time::{Duration, Instant};
+
+        struct TestIrqSink {
+            level: AtomicBool,
+            raises: std::sync::atomic::AtomicUsize,
+        }
+        impl IrqSink for TestIrqSink {
+            fn set_level(&self, level: bool) {
+                self.level.store(level, Ordering::SeqCst);
+                if level {
+                    self.raises.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+
+        struct BlockingFakeDev {
+            entered: Arc<(Mutex<bool>, Condvar)>,
+            release: Arc<(Mutex<bool>, Condvar)>,
+            reset_called: Arc<AtomicBool>,
+        }
+        impl VirtioDevice for BlockingFakeDev {
+            fn device_id(&self) -> u32 {
+                26
+            }
+            fn device_features(&self) -> u64 {
+                VIRTIO_F_VERSION_1
+            }
+            fn num_queues(&self) -> usize {
+                1
+            }
+            fn reset(&mut self) {
+                self.reset_called.store(true, Ordering::SeqCst);
+            }
+            fn handle_queue(&mut self, queue_idx: usize, q: &mut VirtQueue, mem: &GuestMemory) -> bool {
+                if queue_idx != 0 {
+                    return false;
+                }
+                let Some(head) = q.pop_avail(mem) else {
+                    return false;
+                };
+                {
+                    let mut g = self.entered.0.lock().unwrap();
+                    *g = true;
+                    self.entered.1.notify_all();
+                }
+                {
+                    let mut r = self.release.0.lock().unwrap();
+                    while !*r {
+                        r = self.release.1.wait(r).unwrap();
+                    }
+                }
+                q.push_used(mem, head, 4);
+                true
+            }
+        }
+
+        let mem = Arc::new(GuestMemory::new_for_test(64 * 1024));
+        let sink = Arc::new(TestIrqSink {
+            level: AtomicBool::new(false),
+            raises: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let reset_called = Arc::new(AtomicBool::new(false));
+        let dev = BlockingFakeDev {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            reset_called: Arc::clone(&reset_called),
+        };
+        let async_dev = AsyncVirtioMmio::spawn_with_sink(
+            "test-async-virtio",
+            0x0a00_0000,
+            0x200,
+            sink.clone() as Arc<dyn IrqSink>,
+            Arc::clone(&mem),
+            dev,
+        )
+        .unwrap();
+
+        // Set up queue 0 in GuestMemory.
+        let desc_gpa = super::super::mem::RAM_BASE + 0x1000;
+        let avail_gpa = super::super::mem::RAM_BASE + 0x2000;
+        let used_gpa = super::super::mem::RAM_BASE + 0x3000;
+        async_dev.mmio_write(0x030, 4, 0); // QUEUE_SEL = 0
+        async_dev.mmio_write(0x038, 4, 8); // QUEUE_NUM = 8
+        async_dev.mmio_write(0x080, 4, desc_gpa);
+        async_dev.mmio_write(0x084, 4, desc_gpa >> 32);
+        async_dev.mmio_write(0x090, 4, avail_gpa);
+        async_dev.mmio_write(0x094, 4, avail_gpa >> 32);
+        async_dev.mmio_write(0x0a0, 4, used_gpa);
+        async_dev.mmio_write(0x0a4, 4, used_gpa >> 32);
+        async_dev.mmio_write(0x044, 4, 1); // QUEUE_READY = 1
+        async_dev.mmio_write(0x070, 4, VIRTIO_STATUS_DRIVER_OK as u64);
+
+        // Publish descriptor 0 in avail ring.
+        mem.write_u16(avail_gpa + 4, 0).unwrap();
+        mem.write_u16(avail_gpa + 2, 1).unwrap();
+
+        // 1. QUEUE_NOTIFY must return well within 10 ms while handle_queue blocks.
+        let t0 = Instant::now();
+        async_dev.mmio_write(0x050, 4, 0);
+        assert!(t0.elapsed() < Duration::from_millis(10), "QUEUE_NOTIFY blocked: {:?}", t0.elapsed());
+
+        // Wait until worker is actively blocked inside handle_queue.
+        {
+            let mut g = entered.0.lock().unwrap();
+            let (g2, res) = entered.1.wait_timeout_while(g, Duration::from_secs(1), |v| !*v).unwrap();
+            g = g2;
+            assert!(!res.timed_out() && *g, "worker never entered handle_queue");
+        }
+
+        // 2. While worker is blocked, IRQ status/ack and a second notify on the
+        //    SAME device must all return immediately without blocking on device lock.
+        let t_irq = Instant::now();
+        assert_eq!(async_dev.mmio_read(0x060, 4), 0);
+        async_dev.mmio_write(0x064, 4, IRQ_VRING as u64);
+        async_dev.mmio_write(0x050, 4, 0);
+        assert_eq!(async_dev.mmio_read(0x070, 4), VIRTIO_STATUS_DRIVER_OK as u64);
+        assert!(t_irq.elapsed() < Duration::from_millis(10), "MMIO blocked while worker busy: {:?}", t_irq.elapsed());
+
+        // 3. Unblock worker -> used ring advances and IRQ_VRING is raised, then ACK clears it.
+        {
+            let mut r = release.0.lock().unwrap();
+            *r = true;
+            release.1.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while async_dev.mmio_read(0x060, 4) == 0 {
+            assert!(Instant::now() < deadline, "worker did not raise IRQ_VRING after unblocking");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(async_dev.mmio_read(0x060, 4), IRQ_VRING as u64);
+        assert!(sink.level.load(Ordering::SeqCst));
+        assert_eq!(mem.read_u16(used_gpa + 2), Some(1));
+        async_dev.mmio_write(0x064, 4, IRQ_VRING as u64);
+        assert_eq!(async_dev.mmio_read(0x060, 4), 0);
+        assert!(!sink.level.load(Ordering::SeqCst));
+
+        // 4. Concurrent device reset (0x070 = 0) racing with an in-flight
+        //    worker completion must drain the work, clear IRQ/status, and never
+        //    observe a stale post-reset IRQ.
+        *entered.0.lock().unwrap() = false;
+        *release.0.lock().unwrap() = false;
+        mem.write_u16(avail_gpa + 4 + 2, 1).unwrap();
+        mem.write_u16(avail_gpa + 2, 2).unwrap();
+        let async_dev = Arc::new(async_dev);
+        async_dev.mmio_write(0x050, 4, 0);
+        {
+            let g = entered.0.lock().unwrap();
+            let (g2, res) = entered.1.wait_timeout_while(g, Duration::from_secs(1), |v| !*v).unwrap();
+            assert!(!res.timed_out() && *g2, "worker never entered handle_queue for reset test");
+        }
+        let reset_dev = Arc::clone(&async_dev);
+        let reset_thread = thread::spawn(move || {
+            reset_dev.mmio_write(0x070, 4, 0);
+        });
+        // Give reset thread a moment to block on `mmio`, then release worker.
+        thread::sleep(Duration::from_millis(10));
+        {
+            let mut r = release.0.lock().unwrap();
+            *r = true;
+            release.1.notify_all();
+        }
+        reset_thread.join().unwrap();
+        assert!(reset_called.load(Ordering::SeqCst));
+        assert_eq!(async_dev.mmio_read(0x070, 4), 0);
+        assert_eq!(async_dev.mmio_read(0x060, 4), 0, "stale IRQ must never fire after reset");
+        assert!(!sink.level.load(Ordering::SeqCst), "SPI line must stay low after reset");
+
+        // 5. Teardown while worker is actively blocked finishes cleanly once I/O releases.
+        *entered.0.lock().unwrap() = false;
+        *release.0.lock().unwrap() = false;
+        async_dev.mmio_write(0x030, 4, 0);
+        async_dev.mmio_write(0x038, 4, 8);
+        async_dev.mmio_write(0x080, 4, desc_gpa);
+        async_dev.mmio_write(0x084, 4, desc_gpa >> 32);
+        async_dev.mmio_write(0x090, 4, avail_gpa);
+        async_dev.mmio_write(0x094, 4, avail_gpa >> 32);
+        async_dev.mmio_write(0x0a0, 4, used_gpa);
+        async_dev.mmio_write(0x0a4, 4, used_gpa >> 32);
+        async_dev.mmio_write(0x044, 4, 1);
+        async_dev.mmio_write(0x070, 4, VIRTIO_STATUS_DRIVER_OK as u64);
+        mem.write_u16(avail_gpa + 4, 0).unwrap();
+        mem.write_u16(avail_gpa + 2, 1).unwrap();
+        async_dev.mmio_write(0x050, 4, 0);
+        {
+            let g = entered.0.lock().unwrap();
+            let (g2, res) = entered.1.wait_timeout_while(g, Duration::from_secs(1), |v| !*v).unwrap();
+            assert!(!res.timed_out() && *g2, "worker never entered handle_queue for teardown test");
+        }
+        let rel = Arc::clone(&release);
+        let unblocker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            let mut r = rel.0.lock().unwrap();
+            *r = true;
+            rel.1.notify_all();
+        });
+        let t_stop = Instant::now();
+        async_dev.join();
+        unblocker.join().unwrap();
+        assert!(t_stop.elapsed() < Duration::from_millis(300), "teardown took {:?}", t_stop.elapsed());
     }
 }

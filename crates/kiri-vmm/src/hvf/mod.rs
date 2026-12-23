@@ -40,7 +40,7 @@ use mem::{AllocKind, DEFAULT_RECLAIM_MODE, GuestMemory, RAM_BASE, ReclaimMode};
 use net::{NetHost, VirtioLink, VirtioNet, parse_mac, spawn_net_worker};
 use rng::VirtioRng;
 use vcpu::{CpuStart, CpuWakeSlot, MmioRange, MmioTarget, StartRendezvous, VmShared, run_vcpu};
-use virtio::{VirtioBalloon, VirtioConsole, VirtioMmio};
+use virtio::{AsyncVirtioMmio, VirtioBalloon, VirtioConsole, VirtioMmio};
 use vsock::{ListenerCallback, VirtioVsock, VsockHost, spawn_vsock_worker};
 
 const VIRTIO_MMIO_BASE: u64 = 0x0a00_0000;
@@ -76,7 +76,7 @@ pub fn enabled_by_env() -> bool {
 }
 
 /// Why containers get no `/dev/kvm` with this backend, whatever the Mac.
-pub const NO_NESTED_VIRTUALIZATION: &str = "not available with KIRI_VMM=hvf";
+pub const NO_NESTED_VIRTUALIZATION: &str = "not available with the Hypervisor.framework backend";
 
 /// What the daemon logs for a stop. `None` for one Kiri asked for itself, as
 /// Virtualization.framework reports none then either.
@@ -290,14 +290,36 @@ impl HvfVm {
                     let blk_base = layout.virtio_base + VIRTIO_MMIO_STRIDE * 2;
                     slots.push(VirtioSlot { base: blk_base, size: VIRTIO_MMIO_STRIDE, spi: blk_intid - 32 });
                     mmio_ranges.push(MmioRange { base: blk_base, size: VIRTIO_MMIO_STRIDE, target: MmioTarget::Blk });
-                    Some(Mutex::new(VirtioMmio::new(
+                    Some(AsyncVirtioMmio::spawn(
+                        "kiri-blk-io",
                         blk_base,
                         VIRTIO_MMIO_STRIDE,
                         blk_intid,
                         layout.gic,
                         Arc::clone(&mem),
                         dev,
-                    )))
+                    )?)
+                }
+                None => None,
+            };
+
+            // Spawn `fs` before `net_thread` so `AsyncVirtioMmio::Drop` cleans
+            // up both `blk` and `fs` automatically on any later error without
+            // leaking `net_thread` or its `Arc<GuestMemory>` across `hv_vm_destroy()`.
+            let fs = match cfg.share {
+                Some(share) => {
+                    let fs_base = layout.virtio_base + VIRTIO_MMIO_STRIDE * 6;
+                    slots.push(VirtioSlot { base: fs_base, size: VIRTIO_MMIO_STRIDE, spi: fs_intid - 32 });
+                    mmio_ranges.push(MmioRange { base: fs_base, size: VIRTIO_MMIO_STRIDE, target: MmioTarget::Fs });
+                    Some(AsyncVirtioMmio::spawn(
+                        "kiri-fs-io",
+                        fs_base,
+                        VIRTIO_MMIO_STRIDE,
+                        fs_intid,
+                        layout.gic,
+                        Arc::clone(&mem),
+                        VirtioFs::new(share),
+                    )?)
                 }
                 None => None,
             };
@@ -321,23 +343,6 @@ impl HvfVm {
                     (Some(nh), Some(nm), Some(nt))
                 }
                 None => (None, None, None),
-            };
-
-            let fs = match cfg.share {
-                Some(share) => {
-                    let fs_base = layout.virtio_base + VIRTIO_MMIO_STRIDE * 6;
-                    slots.push(VirtioSlot { base: fs_base, size: VIRTIO_MMIO_STRIDE, spi: fs_intid - 32 });
-                    mmio_ranges.push(MmioRange { base: fs_base, size: VIRTIO_MMIO_STRIDE, target: MmioTarget::Fs });
-                    Some(Mutex::new(VirtioMmio::new(
-                        fs_base,
-                        VIRTIO_MMIO_STRIDE,
-                        fs_intid,
-                        layout.gic,
-                        Arc::clone(&mem),
-                        VirtioFs::new(share),
-                    )))
-                }
-                None => None,
             };
 
             let dtb = build_fdt(&FdtConfig {
@@ -591,7 +596,9 @@ impl HvfVm {
             return;
         }
         self.destroyed = true;
-        let _lock = HV_VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Signal all threads to exit immediately, then serialize teardown and
+        // `hv_vm_destroy` against any concurrent `HvfVm::start` (`HV_VM_LOCK`)
+        // so `hv_vm_create` waits for teardown instead of failing with HV_BUSY.
         self.closing.store(true, Ordering::Release);
         self.vsock_host.shutdown();
         if let Some(nh) = &self.net_host {
@@ -600,6 +607,7 @@ impl HvfVm {
         if let Some(s) = &self.shared {
             s.request_stop();
         }
+        let _lock = HV_VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for h in self.vcpu_threads.drain(..) {
             let _ = h.join();
         }
@@ -608,6 +616,14 @@ impl HvfVm {
         }
         if let Some(h) = self.net_thread.take() {
             let _ = h.join();
+        }
+        if let Some(s) = &self.shared {
+            if let Some(blk) = &s.blk {
+                blk.join();
+            }
+            if let Some(fs) = &s.fs {
+                fs.join();
+            }
         }
         // Drop all `Arc<GuestMemory>` owners before `hv_vm_destroy()`.
         self.shared.take();

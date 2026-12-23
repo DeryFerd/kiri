@@ -414,7 +414,10 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         ("DELETE", p) if p.strip_prefix("/kiri/usb/").is_some_and(|l| !l.is_empty()) => {
             return reply(w, super::usb::detach(p.strip_prefix("/kiri/usb/").unwrap_or_default()), 200);
         }
-        ("POST", "/kiri/resources") => return reply(w, set_resources(req).map(|()| resources(engine)), 200),
+        ("POST", "/kiri/resources") => {
+            engine.sync_vmm_if_asleep();
+            return reply(w, set_resources(req).map(|()| resources(engine)), 200);
+        }
         ("POST", p) if p.strip_prefix("/kiri/containers/").and_then(|r| r.strip_suffix("/ports")).is_some_and(|id| !id.is_empty()) => {
             let id = p.strip_prefix("/kiri/containers/").and_then(|r| r.strip_suffix("/ports")).unwrap_or_default();
             return reply(w, set_ports(req, engine, id), 204);
@@ -827,7 +830,8 @@ fn info(engine: &Engine) -> Value {
         "RegistryConfig": super::daemon_json::info(),
         "KiriAgentMemory": engine.agent_rss().unwrap_or(0),
         "KiriVmAwake": engine.is_awake(),
-        "KiriVmBackend": kiri_vmm::vmm_backend(),
+        "KiriVmBackend": engine.vmm_backend(),
+        "KiriVmBackendSource": super::engine::vmm_backend_source(),
         "KiriVmUplink": engine.uplink_info(),
         "KiriStopped": engine.is_stopped(),
         "KiriMemoryCeiling": engine.memory().0,
@@ -846,6 +850,9 @@ fn info(engine: &Engine) -> Value {
     v["KiriMemoryReason"] = json!(mem_status.reason.map(|r| r.as_str()));
     #[cfg(target_os = "macos")]
     {
+        if let Some(env_vmm) = super::engine::vmm_env() {
+            v["KiriVmBackendEnv"] = json!(env_vmm);
+        }
         v["KiriNestedVirtualization"] = json!(engine.nested_virtualization());
         v["KiriNestedVirtualizationConfigured"] = json!(super::engine::nested_virtualization());
         v["KiriNestedVirtualizationSupported"] = json!(super::engine::nested_virtualization_supported());
@@ -1702,6 +1709,7 @@ fn resources(engine: &Engine) -> Value {
     // macOS and reported read-only from host /dev/kvm on Linux and WSL2 (#1437).
     #[cfg(target_os = "macos")]
     {
+        engine.sync_vmm_if_asleep();
         swap_payload(&mut v, e::vm_swap_mib(), engine.swap_mib());
         nested_virtualization_payload(
             &mut v,
@@ -2307,6 +2315,7 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, wanted: &Plat
     let mut result = client.pull_tee(&engine.store, reference, wanted, &on_progress, &job.cancel, tee);
     // An image built only for amd64 runs through Rosetta, as on Docker Desktop.
     if let Err(kiri_image::registry::Error::NoPlatform { available, .. }) = &result {
+        engine.sync_vmm_if_asleep();
         let amd64 = Platform { os: "linux".into(), architecture: "amd64".into() };
         if req.query("platform").is_none_or(str::is_empty) && *wanted != amd64 && available.iter().any(|a| a == "linux/amd64") && amd64_runs() {
             line(json!({"status": format!("{} has no {wanted} image; using linux/amd64 through Rosetta", reference.short())}));

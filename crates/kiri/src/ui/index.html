@@ -5500,7 +5500,11 @@ function vmNetRow() {
   const on = v.awake || engineShown().on;
   if (v.awake && runUs === us && (us || v.running_shared_nat === nat)) ui.vmNetSaved = false;
   const pending = on && ((v.awake && (runUs !== us || (!us && v.running_shared_nat != null && v.running_shared_nat !== nat))) || (!v.awake && ui.vmNetSaved));
-  const source = v.hvf ? "KIRI_VMM=hvf" : v.userspace_env ? "KIRI_USERSPACE_NAT" : "kiri vm set --userspace-nat off";
+  const source = v.hvf
+    ? (v.hvf_env ? "KIRI_VMM=hvf" : "kiri vm set --vmm vz")
+    : v.userspace_env
+      ? "KIRI_USERSPACE_NAT"
+      : "kiri vm set --userspace-nat off";
   const desc = us
     ? tr("Userspace NAT is enabled ({source}). Turn it off to choose macOS NAT or Host relay.", { source: `<span class="mono">${source}</span>` })
     : nat

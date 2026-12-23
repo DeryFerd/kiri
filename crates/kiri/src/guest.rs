@@ -158,6 +158,11 @@ pub struct BootOptions {
     /// M3+ / macOS 15+ (`None` defaults to `false`; callers resolve
     /// `KIRI_NESTED_VIRTUALIZATION` / `vm.json` before constructing `BootOptions`).
     pub nested_virtualization: Option<bool>,
+    /// Optional macOS VMM backend chosen by the caller (`"hvf"` or `"vz"`).
+    /// When `None` (`kiri boot`, `kiri bench`, `kiri run`), `Guest::boot` loads
+    /// `"vmm"` from `vm.json`; the daemon passes its locked-in choice so a
+    /// concurrent `kiri vm set --vmm` mid-boot cannot flip the backend.
+    pub vmm: Option<&'static str>,
 }
 
 fn console_output(opts: &BootOptions) -> io::Result<Option<OwnedFd>> {
@@ -234,6 +239,12 @@ impl Guest {
         #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
         if translated() {
             return Err(io::Error::other("this is Kiri for Intel Macs, and this Mac has Apple silicon: install Kiri for Apple silicon from runkiri.com"));
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(vmm) = opts.vmm {
+            kiri_vmm::set_vmm_config(Some(vmm));
+        } else {
+            kiri_vmm::set_vmm_config(crate::daemon::engine::vm_vmm_config());
         }
         if !Vm::is_supported() {
             return Err(io::Error::other(if cfg!(target_os = "linux") {

@@ -984,3 +984,5 @@ crates/kiri-vmm/src/usernet.rs::tcp_pollhup_delivers_peer_response_before_teardo
 crates/kiri-vmm/src/usernet.rs::udp_flow_key_isolates_gateway_dns_from_direct_ip	#1439	userspace NAT collided GW_IP:53 with direct upstream DNS, overwrote ICMP error headers, and skipped loopback/IPv6 resolv.conf nameservers
 crates/kiri-vmm/src/apple.rs::hvf_backend_helpers_report_consistent_capabilities	#1439	rosetta_installed() returned true under HVF, breaking BuildKit qemu-x86_64 and causing amd64 exec format errors
 crates/kiri/src/daemon/engine.rs::hvf_forces_userspace_nat_and_disables_shared_nat	#1439	HVF booted with shared_nat=true unless KIRI_USERSPACE_NAT=1 was also set, causing 600ms vmnet timeouts on published ports
+crates/kiri-vmm/src/hvf/virtio.rs::async_virtio_mmio_does_not_block_vcpu_or_irq_and_tears_down_cleanly	#1439	HVF executed VirtioBlk and VirtioFs handle_queue synchronously on the vCPU thread with IRQ status under the device lock, allowing slow host I/O to stall vCPUs and IRQ acks
+crates/kiri-vmm/src/apple.rs::hvf_preference_honors_env_over_config	#1439	HVF VMM preference must honor KIRI_VMM env override over vm.json vmm configuration in both directions
