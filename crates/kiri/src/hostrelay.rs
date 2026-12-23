@@ -152,7 +152,12 @@ pub fn wsl_host_active() -> bool {
 /// Neither end sends more data than this in a frame; a longer one is refused
 /// before it is allocated.
 const CHUNK: usize = 64 * 1024;
-const MAX_FRAME: usize = 1 << 20;
+pub const MAX_FRAME: usize = 1 << 20;
+/// Cap on unexpected non-protocol output read when a peer (such as `wsl.exe`)
+/// writes an error message to stdout instead of binary frames. Even so
+/// truncation aligns on UTF-16 code-unit boundaries.
+const MAX_UNEXPECTED_BYTES: usize = 1024;
+const MAX_UNEXPECTED_CHARS: usize = 240;
 /// Frames waiting for one connection's writer. When it is full the reader
 /// waits, which slows the other connections too; a proxy relay has a few
 /// connections that all keep reading, and nothing grows without bound.
@@ -171,21 +176,176 @@ pub fn send(out: &Out, kind: u8, id: u32, data: &[u8]) -> io::Result<()> {
     w.flush()
 }
 
+/// Reader that can expose already-buffered trailing bytes without issuing a
+/// blocking read syscall.
+pub trait FrameRead: Read {
+    fn buffered_tail(&self) -> &[u8] {
+        &[]
+    }
+}
+
+impl<R: Read> FrameRead for BufReader<R> {
+    fn buffered_tail(&self) -> &[u8] {
+        self.buffer()
+    }
+}
+
+impl FrameRead for &[u8] {
+    fn buffered_tail(&self) -> &[u8] {
+        self
+    }
+}
+
+impl FrameRead for io::PipeReader {}
+
+fn read_fill(r: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut got = 0;
+    while got < buf.len() {
+        match r.read(&mut buf[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(got)
+}
+
+fn is_text_char(c: char) -> bool {
+    let u = c as u32;
+    if matches!(c, '\t' | '\r' | '\n') {
+        return true;
+    }
+    if c.is_control() || c == '\u{FFFD}' {
+        return false;
+    }
+    // Reject Unicode Private Use Areas and noncharacters so arbitrary binary
+    // bytes decoded as UTF-16LE are not mistaken for readable text.
+    !matches!(u, 0xE000..=0xF8FF | 0xFDD0..=0xFDEF | 0xF0000..=0x10FFFF) && (u & 0xFFFE) != 0xFFFE
+}
+
+fn decode_utf8_checked(bytes: &[u8], allow_trailing_incomplete: bool) -> Option<&str> {
+    let s = match std::str::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) if allow_trailing_incomplete && e.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..e.valid_up_to()]).ok()?
+        }
+        Err(_) => return None,
+    };
+    s.chars().all(is_text_char).then_some(s)
+}
+
+fn decode_utf16le_checked(bytes: &[u8], allow_trailing_incomplete: bool) -> Option<String> {
+    let (body, bom) = bytes.strip_prefix(&[0xFF, 0xFE]).map_or((bytes, false), |rest| (rest, true));
+    let (chunks, rem) = body.as_chunks::<2>();
+    if chunks.is_empty() || (!allow_trailing_incomplete && !rem.is_empty()) {
+        return None;
+    }
+    let mut iter = char::decode_utf16(chunks.iter().map(|&p| u16::from_le_bytes(p))).peekable();
+    let mut out = String::with_capacity(chunks.len());
+    while let Some(res) = iter.next() {
+        match res {
+            Ok(c) if is_text_char(c) => out.push(c),
+            Err(e)
+                if allow_trailing_incomplete
+                    && iter.peek().is_none()
+                    && (0xD800..=0xDBFF).contains(&e.unpaired_surrogate()) =>
+            {
+                break;
+            }
+            _ => return None,
+        }
+    }
+    if !bom {
+        // Without a BOM, require mostly alphanumeric, whitespace, or ASCII
+        // punctuation so random high-byte pairs are not mistaken for text.
+        let total = out.chars().count();
+        let plausible = out
+            .chars()
+            .filter(|c| c.is_alphanumeric() || c.is_whitespace() || c.is_ascii_punctuation())
+            .count();
+        if total < 2 || plausible * 2 < total {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn looks_like_text_prefix(h: &[u8; 9]) -> bool {
+    decode_utf8_checked(h, true).is_some() || decode_utf16le_checked(h, true).is_some()
+}
+
+/// Decodes unexpected UTF-16LE (as written by `wsl.exe`) or UTF-8 text from a
+/// failed frame read, collapsing whitespace into one concise log line.
+/// Returns `None` for binary protocol errors so callers keep the raw frame error.
+fn decode_unexpected_text(bytes: &[u8], truncated: bool) -> Option<String> {
+    let raw = if bytes.starts_with(&[0xFF, 0xFE]) {
+        decode_utf16le_checked(bytes, truncated)?
+    } else if let Some(s) = decode_utf8_checked(bytes, truncated) {
+        s.to_owned()
+    } else if bytes.len() >= 4 {
+        decode_utf16le_checked(bytes, truncated)?
+    } else {
+        return None;
+    };
+    let collapsed = raw
+        .trim_start_matches('\u{feff}')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let char_count = collapsed.chars().count();
+    if char_count < 3 {
+        return None;
+    }
+    if char_count <= MAX_UNEXPECTED_CHARS {
+        Some(collapsed)
+    } else {
+        let mut cut: String = collapsed.chars().take(MAX_UNEXPECTED_CHARS).collect();
+        cut.push_str("...");
+        Some(cut)
+    }
+}
+
 /// The next frame, or None when the other end has gone.
-pub fn read_frame(r: &mut impl Read) -> io::Result<Option<(u8, u32, Vec<u8>)>> {
+pub fn read_frame(r: &mut impl FrameRead) -> io::Result<Option<(u8, u32, Vec<u8>)>> {
     let mut h = [0u8; 9];
-    match r.read_exact(&mut h) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
+    let got = read_fill(r, &mut h)?;
+    if got == 0 {
+        return Ok(None);
+    }
+    if got < h.len() {
+        if let Some(text) = decode_unexpected_text(&h[..got], false) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unexpected output: {text}")));
+        }
+        return Ok(None);
     }
     let id = u32::from_be_bytes([h[1], h[2], h[3], h[4]]);
     let len = u32::from_be_bytes([h[5], h[6], h[7], h[8]]) as usize;
     if len > MAX_FRAME {
+        if looks_like_text_prefix(&h) {
+            let tail = r.buffered_tail();
+            let cap = tail.len().min(MAX_UNEXPECTED_BYTES - h.len());
+            let mut sample = Vec::with_capacity(h.len() + cap);
+            sample.extend_from_slice(&h);
+            sample.extend_from_slice(&tail[..cap]);
+            if let Some(text) = decode_unexpected_text(&sample, true) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unexpected output: {text}")));
+            }
+        }
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("frame of {len} bytes")));
     }
     let mut data = vec![0u8; len];
-    r.read_exact(&mut data)?;
+    let n = read_fill(r, &mut data)?;
+    if n < len {
+        let cap = n.min(MAX_UNEXPECTED_BYTES - h.len());
+        let mut sample = Vec::with_capacity(h.len() + cap);
+        sample.extend_from_slice(&h);
+        sample.extend_from_slice(&data[..cap]);
+        if let Some(text) = decode_unexpected_text(&sample, n > cap) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unexpected output: {text}")));
+        }
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "failed to fill whole buffer"));
+    }
     Ok(Some((h[0], id, data)))
 }
 
@@ -1694,5 +1854,122 @@ mod tests {
         let mut lo_full = [0u8; 16];
         lo_full[..2].copy_from_slice(b"lo");
         assert!(has(guard, b"input\0") && has(guard, &WSL_HOST_ADDR) && has(guard, &lo_full));
+    }
+
+    #[test]
+    fn read_frame_decodes_unexpected_wsl_text_and_keeps_binary_frame_errors() {
+        let utf16le = |s: &str, bom: bool| -> Vec<u8> {
+            let mut out = Vec::new();
+            if bom {
+                out.extend_from_slice(&[0xFF, 0xFE]);
+            }
+            for u in s.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            out
+        };
+
+        // 1. Exact #1593 pattern: UTF-16LE wsl.exe error without BOM whose bytes [5..9]
+        //    previously decoded as "frame of 2097267 bytes" (0x0020_0073 = " s").
+        let raw = utf16le("The server threw an exception.\r\nError code: Wsl/Service/E_UNEXPECTED\r\n", false);
+        assert_eq!(u32::from_be_bytes([raw[5], raw[6], raw[7], raw[8]]), 2_097_267);
+        let err = read_frame(&mut &raw[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            err.to_string(),
+            "unexpected output: The server threw an exception. Error code: Wsl/Service/E_UNEXPECTED"
+        );
+
+        // 2. UTF-16LE with BOM.
+        let with_bom = utf16le("The Windows Subsystem for Linux instance has terminated.\r\n", true);
+        let err = read_frame(&mut &with_bom[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            err.to_string(),
+            "unexpected output: The Windows Subsystem for Linux instance has terminated."
+        );
+
+        // 3. Localized (non-ASCII) UTF-16LE without BOM.
+        let localized = utf16le("サービスを開始できません。\r\nError code: Wsl/Service/E_UNEXPECTED\r\n", false);
+        let err = read_frame(&mut &localized[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            err.to_string(),
+            "unexpected output: サービスを開始できません。 Error code: Wsl/Service/E_UNEXPECTED"
+        );
+
+        // 4. UTF-16LE whose bytes [5..9] happen to be <= MAX_FRAME (0x000D_000A = 851978).
+        let short_len_text = utf16le("WSL\r\nThe instance has terminated.\r\n", false);
+        assert!(u32::from_be_bytes([short_len_text[5], short_len_text[6], short_len_text[7], short_len_text[8]]) as usize <= MAX_FRAME);
+        let err = read_frame(&mut &short_len_text[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "unexpected output: WSL The instance has terminated.");
+
+        // 5. Plain UTF-8 error text and short (< 9 byte) error text.
+        let utf8 = b"kiri: command not found\n";
+        let err = read_frame(&mut &utf8[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "unexpected output: kiri: command not found");
+
+        let short_utf8 = b"Error\n";
+        let err = read_frame(&mut &short_utf8[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "unexpected output: Error");
+
+        // 6. Oversized binary frame (including corrupt BOM prefix) must still report the byte length, not text.
+        let huge = [DATA, 0, 0, 0, 7, 0xFF, 0xFF, 0xFF, 0xFF];
+        let err = read_frame(&mut &huge[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "frame of 4294967295 bytes");
+
+        let bad_bom = [0xFF, 0xFE, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF];
+        let err = read_frame(&mut &bad_bom[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "frame of 4294967295 bytes");
+
+        // 7. Truncated binary payload must keep UnexpectedEof; empty or truncated binary header stays Ok(None).
+        let trunc_payload = [DATA, 0, 0, 0, 7, 0, 0, 0, 100, 0xDE, 0xAD];
+        assert_eq!(read_frame(&mut &trunc_payload[..]).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(read_frame(&mut &[][..]).unwrap(), None);
+        assert_eq!(read_frame(&mut &[DATA, 0, 0][..]).unwrap(), None);
+
+        // 8. Message exceeding MAX_UNEXPECTED_BYTES (1024) and MAX_UNEXPECTED_CHARS (240)
+        //    is capped cleanly, including when an earlier surrogate pair precedes a
+        //    trailing split high surrogate right at the 1024-byte cap.
+        let long_msg = "WSL error: ".to_owned() + &"x".repeat(600);
+        let long_raw = utf16le(&long_msg, false);
+        assert!(long_raw.len() > MAX_UNEXPECTED_BYTES);
+        let err = read_frame(&mut &long_raw[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let msg = err.to_string();
+        assert!(msg.starts_with("unexpected output: WSL error: xxx"), "{msg}");
+        assert!(msg.ends_with("..."), "{msg}");
+        assert_eq!(msg.strip_prefix("unexpected output: ").unwrap().chars().count(), MAX_UNEXPECTED_CHARS + 3);
+
+        // Earlier surrogate pair (2 u16 units) + 509 BMP chars = 511 u16 units (1022 bytes),
+        // then another surrogate pair split right across byte 1024 (high surrogate at unit 511).
+        let split_surrogate_msg = format!("😀{}😀", "a".repeat(509));
+        let split_raw = utf16le(&split_surrogate_msg, false);
+        assert_eq!(split_raw.len(), MAX_UNEXPECTED_BYTES + 2);
+        let err = read_frame(&mut &split_raw[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().starts_with("unexpected output: 😀aaa"), "{err}");
+
+        // 9. Live pipe with writer still open must return immediately without blocking.
+        let (rx, mut tx) = io::pipe().unwrap();
+        tx.write_all(&utf16le("The server threw an exception.\r\n", false)).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let h = std::thread::spawn(move || {
+            let mut br = BufReader::with_capacity(CHUNK, rx);
+            let _ = done_tx.send(read_frame(&mut br));
+        });
+        let err = done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("read_frame blocked waiting for EOF on live pipe")
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "unexpected output: The server threw an exception.");
+        drop(tx);
+        h.join().unwrap();
     }
 }

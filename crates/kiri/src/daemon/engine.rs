@@ -10801,27 +10801,47 @@ fn net_opts(spec: &Spec, joined: Option<&str>, domainname: &str) -> Vec<String> 
     opts
 }
 
+fn event_level(typ: &str, action: &str, name: &str, exit_code: &str) -> crate::diag::Level {
+    match (typ, action) {
+        ("container", "die") => {
+            if exit_code == "0" {
+                crate::diag::Level::Info
+            } else {
+                crate::diag::Level::Warn
+            }
+        }
+        ("container", "exec_die") if name.starts_with("buildx_buildkit_") => {
+            if exit_code == "0" {
+                crate::diag::Level::Debug
+            } else {
+                crate::diag::Level::Warn
+            }
+        }
+        ("container", "create" | "start" | "stop" | "destroy" | "kill" | "rename" | "commit") | ("image", _) => {
+            crate::diag::Level::Info
+        }
+        _ => crate::diag::Level::Debug,
+    }
+}
+
 fn log_event(typ: &str, action: &str, actor: &str, attrs: &serde_json::Map<String, serde_json::Value>) {
     let attr = |k: &str| attrs.get(k).and_then(|v| v.as_str()).unwrap_or("").to_owned();
     let id: String = actor.strip_prefix("sha256:").unwrap_or(actor).chars().take(12).collect();
     let (name, image) = (attr("name"), attr("image"));
+    let code = attr("exitCode");
+    let level = event_level(typ, action, &name, &code);
     match (typ, action) {
         ("container", "die") => {
-            let code = attr("exitCode");
-            if code == "0" {
-                crate::diag::info!("container exited", id = id, name = name, image = image, exit_code = code);
-            } else {
-                crate::diag::warn!("container exited", id = id, name = name, image = image, exit_code = code);
-            }
+            crate::diag::event!(level, "container exited", id = id, name = name, image = image, exit_code = code);
         }
         ("container", "exec_die") if name.starts_with("buildx_buildkit_") => {
-            crate::diag::info!("build session ended", builder = name, exit_code = attr("exitCode"));
+            crate::diag::event!(level, "build session ended", builder = name, exit_code = code);
         }
         ("container", "create" | "start" | "stop" | "destroy" | "kill" | "rename" | "commit") => {
-            crate::diag::info!(format!("container {action}"), id = id, name = name, image = image);
+            crate::diag::event!(level, format!("container {action}"), id = id, name = name, image = image);
         }
-        ("image", _) => crate::diag::info!(format!("image {action}"), id = id, name = attr("name")),
-        _ => crate::diag::debug!(format!("{typ} {action}"), id = id, name = name),
+        ("image", _) => crate::diag::event!(level, format!("image {action}"), id = id, name = name),
+        _ => crate::diag::event!(level, format!("{typ} {action}"), id = id, name = name),
     }
 }
 
@@ -18875,5 +18895,18 @@ mod random_tests {
             drop(engine);
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
+    fn build_exec_die_logs_exit_zero_at_debug_and_nonzero_at_warn() {
+        use crate::diag::Level;
+        assert_eq!(super::event_level("container", "exec_die", "buildx_buildkit_kiri0", "0"), Level::Debug);
+        assert_eq!(super::event_level("container", "exec_die", "buildx_buildkit_kiri0", "1"), Level::Warn);
+        assert_eq!(super::event_level("container", "exec_die", "buildx_buildkit_kiri0", "137"), Level::Warn);
+        assert_eq!(super::event_level("container", "exec_die", "app", "1"), Level::Debug);
+        assert_eq!(super::event_level("container", "die", "app", "0"), Level::Info);
+        assert_eq!(super::event_level("container", "die", "app", "137"), Level::Warn);
+        assert_eq!(super::event_level("container", "start", "app", ""), Level::Info);
+        assert_eq!(super::event_level("image", "pull", "alpine", ""), Level::Info);
     }
 }

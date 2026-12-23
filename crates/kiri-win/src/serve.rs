@@ -1926,7 +1926,12 @@ impl Bridge {
     /// Hands each reply to its connection, until the bridge exits.
     fn replies(self: &Arc<Self>, output: impl Read) {
         let mut r = BufReader::with_capacity(64 * 1024, output);
-        while let Ok(Some((kind, id, data))) = read_frame(&mut r) {
+        let read_err = loop {
+            let (kind, id, data) = match read_frame(&mut r) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break None,
+                Err(e) => break Some(e),
+            };
             self.heard.store(self.clock(), Ordering::SeqCst);
             if kind == PING {
                 continue;
@@ -1995,7 +2000,7 @@ impl Bridge {
             } else {
                 let _ = c.tx.send(reply);
             }
-        }
+        };
         self.dead.store(true, Ordering::SeqCst);
         let _ = self.ctl_tx.try_send(None);
         for (_, c) in self.conns.lock().unwrap_or_else(PoisonError::into_inner).drain() {
@@ -2018,7 +2023,7 @@ impl Bridge {
         };
         self.notify_retired_done();
         if !self.killed.load(Ordering::SeqCst) {
-            log(&format!("bridge exited: {status}"));
+            log(&bridge_exit_line(read_err.as_ref(), &status));
         }
     }
 
@@ -2756,11 +2761,6 @@ fn linger(pipe: &Pipe) {
     }
 }
 
-/// The largest frame either side accepts. Both send at most 64 KiB of
-/// data per frame; without a bound, a length of up to 4 GiB was allocated
-/// as read.
-const MAX_FRAME: usize = 1 << 20;
-
 fn header(kind: u8, id: u32, len: usize) -> [u8; 9] {
     let mut h = [0u8; 9];
     h[0] = kind;
@@ -2769,22 +2769,15 @@ fn header(kind: u8, id: u32, len: usize) -> [u8; 9] {
     h
 }
 
-fn read_frame(r: &mut impl Read) -> io::Result<Option<(u8, u32, Vec<u8>)>> {
-    let mut h = [0u8; 9];
-    match r.read_exact(&mut h) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
+fn read_frame(r: &mut impl crate::hostrelay::FrameRead) -> io::Result<Option<(u8, u32, Vec<u8>)>> {
+    crate::hostrelay::read_frame(r)
+}
+
+fn bridge_exit_line(read_err: Option<&io::Error>, status: &str) -> String {
+    match read_err {
+        Some(e) => format!("bridge exited: {e}, {status}"),
+        None => format!("bridge exited: {status}"),
     }
-    let id = u32::from_be_bytes([h[1], h[2], h[3], h[4]]);
-    let len = u32::from_be_bytes([h[5], h[6], h[7], h[8]]) as usize;
-    // The length comes off the wire: refuse it before allocating it.
-    if len > MAX_FRAME {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("frame of {len} bytes")));
-    }
-    let mut data = vec![0u8; len];
-    r.read_exact(&mut data)?;
-    Ok(Some((h[0], id, data)))
 }
 
 /// Appends to %LOCALAPPDATA%\Kiri\kiri-win.log: there is no console.
@@ -3087,12 +3080,27 @@ mod tests {
 
     #[test]
     fn oversized_frames_are_refused() {
-        let mut wire = super::header(super::DATA, 7, super::MAX_FRAME).to_vec();
-        wire.resize(wire.len() + super::MAX_FRAME, 0);
-        assert_eq!(super::read_frame(&mut &wire[..]).unwrap().map(|f| f.2.len()), Some(super::MAX_FRAME));
+        let mut wire = super::header(super::DATA, 7, crate::hostrelay::MAX_FRAME).to_vec();
+        wire.resize(wire.len() + crate::hostrelay::MAX_FRAME, 0);
+        assert_eq!(super::read_frame(&mut &wire[..]).unwrap().map(|f| f.2.len()), Some(crate::hostrelay::MAX_FRAME));
         // 4 GiB claimed, nothing behind it: an error at once, not an allocation.
         let huge = super::header(super::DATA, 7, u32::MAX as usize);
         assert_eq!(super::read_frame(&mut &huge[..]).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn bridge_read_frame_decodes_wsl_utf16_error_for_exit_log() {
+        let mut raw = Vec::new();
+        for u in "The server threw an exception.\r\n".encode_utf16() {
+            raw.extend_from_slice(&u.to_le_bytes());
+        }
+        let err = super::read_frame(&mut &raw[..]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            super::bridge_exit_line(Some(&err), "exit code: 0xffffffff"),
+            "bridge exited: unexpected output: The server threw an exception., exit code: 0xffffffff"
+        );
+        assert_eq!(super::bridge_exit_line(None, "exit code: 1"), "bridge exited: exit code: 1");
     }
 
     #[test]
