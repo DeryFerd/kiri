@@ -9,10 +9,12 @@
 //!   against a single validated snapshot of the host's CNCF CDI specs
 //!   (`.json`, `.yaml`, `.yml`) via [`super::cri::cdi`], preserving Kiri's
 //!   no-host-hooks boundary.
-//! - **Windows WSL2 (#922):** injects `/dev/dxg`, recursive read-only
-//!   `/usr/lib/wsl`, and `LD_LIBRARY_PATH=/usr/lib/wsl/lib` directly without
-//!   requiring `nvidia-ctk` or CDI hooks (while still supporting hook-free CDI
-//!   specs passed explicitly via `--device` or `driver=cdi`).
+//! - **Windows WSL2 (#922):** uses the distro's hook-free CDI spec for
+//!   `--gpus all` when one is present, valid, and its host paths exist;
+//!   otherwise injects `/dev/dxg`, recursive read-only `/usr/lib/wsl`, and
+//!   `LD_LIBRARY_PATH=/usr/lib/wsl/lib` directly without requiring
+//!   `nvidia-ctk` or CDI hooks (while still supporting hook-free CDI specs
+//!   passed explicitly via `--device` or `driver=cdi`).
 //! - **macOS Apple Silicon (#356):** exposes a mount-namespace-isolated Unix
 //!   socket (`/run/kiri/gpu.sock`, advertised via `KIRI_GPU_BRIDGE`) relayed
 //!   over vsock (`kiri_proto::GPU_BRIDGE_PORT`) to a validated host GPU bridge
@@ -944,6 +946,29 @@ fn valid_wsl_device_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
+/// The name of the whole GPU in the distro's own CDI specs, which then say how a
+/// container gets it, as they do for Docker. A spec that cannot be applied (one
+/// whose hooks Kiri does not run, one with disallowed mount options for the
+/// container's privilege level, or a stale spec referencing missing host paths)
+/// leaves the request to the built-in edits.
+fn whole_gpu_in_specs(driver: &str, spec_dirs: &[PathBuf], privileged: bool) -> Option<String> {
+    let registry = cdi::Registry::load_in(spec_dirs).ok()?;
+    let name = format!("{}=all", driver_kind(driver).unwrap_or("nvidia.com/gpu"));
+    let resolved = registry.resolve(std::slice::from_ref(&name)).ok()?;
+    cdi_edits_to_gpu_edits(&resolved, privileged).ok()?;
+    if resolved.devices.iter().any(|d| !Path::new(&d.host_path).exists()) {
+        return None;
+    }
+    if resolved
+        .mounts
+        .iter()
+        .any(|m| m.kind != "tmpfs" && !Path::new(&m.host_path).exists())
+    {
+        return None;
+    }
+    Some(name)
+}
+
 fn resolve_wsl2(
     cdi_from_devices: &[String],
     requests: &[Value],
@@ -982,6 +1007,12 @@ fn resolve_wsl2(
         }
         if r.count == 0 && r.device_ids.is_empty() {
             return Err("invalid GPU device request: specify Count or DeviceIDs".to_owned());
+        }
+        if (r.count == -1 || r.device_ids.iter().any(|id| id == "all"))
+            && let Some(name) = whole_gpu_in_specs(&r.driver, spec_dirs, privileged)
+        {
+            explicit_cdi.push(name);
+            continue;
         }
         want_dxg = true;
         if r.count == -1 {
@@ -1983,6 +2014,50 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("/dev/dxg"), "{err}");
+    }
+
+    #[test]
+    fn wsl2_leaves_the_whole_gpu_to_a_usable_spec_of_the_distros() {
+        let dir = std::env::temp_dir().join(format!("kiri-wsl-spec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = Target::Wsl2 { dxg_exists: true, wsl_lib_exists: true, spec_dirs: vec![dir.clone()] };
+        let ask_priv = |count: i64, privileged: bool| {
+            let body = json!({"DeviceRequests": [{"Driver": "", "Count": count, "Capabilities": [["gpu"]]}]});
+            resolve_request(&body, privileged, &target).unwrap()
+        };
+        let ask = |count: i64| ask_priv(count, false);
+        let spec_custom = |dev: &str, host_path: &str, opts: &str, hooks: &str| {
+            let text = format!(
+                "cdiVersion: \"0.5.0\"\nkind: nvidia.com/gpu\ndevices:\n  - name: all\n    containerEdits:\n      deviceNodes:\n        - path: {dev}\ncontainerEdits:\n  env:\n    - DRIVER_AT=/usr/lib/wsl/lib\n  mounts:\n    - hostPath: {host_path}\n      containerPath: /usr/bin/nvidia-smi\n      options: [{opts}]\n{hooks}"
+            );
+            fs::write(dir.join("gpu.yaml"), text).unwrap();
+        };
+        let spec = |hooks: &str| spec_custom("/dev/null", "/etc", "ro, nosuid, nodev, bind", hooks);
+        let path = |edits: &GpuEdits| !edits.env_append_path.is_empty();
+
+        assert!(path(&ask(-1)), "no spec: the built-in edits");
+        spec("");
+        let all = ask(-1);
+        assert!(all.env.contains(&"DRIVER_AT=/usr/lib/wsl/lib".to_owned()), "{all:?}");
+        assert!(all.mounts.iter().any(|m| m.contains("/usr/bin/nvidia-smi")), "{all:?}");
+        assert!(!path(&all), "the spec says it all: {all:?}");
+        assert!(path(&ask(1)), "a part of the GPU is not in the spec");
+        spec("  hooks:\n    - hookName: createContainer\n      path: /usr/bin/nvidia-cdi-hook\n");
+        assert!(path(&ask(-1)), "a spec with hooks is not applied");
+        // Unsupported mount option falls back to built-in edits instead of failing --gpus all.
+        spec_custom("/dev/null", "/etc", "ro, nosymfollow, bind", "");
+        assert!(path(&ask(-1)), "unsupported mount option falls back to built-in edits");
+        // Shared propagation requires --privileged; unprivileged falls back, privileged uses spec.
+        spec_custom("/dev/null", "/etc", "ro, shared, bind", "");
+        assert!(path(&ask_priv(-1, false)), "unprivileged shared propagation falls back");
+        assert!(!path(&ask_priv(-1, true)), "privileged shared propagation uses spec");
+        // Stale spec whose host device or mount path does not exist falls back.
+        spec_custom("/dev/kiri-missing-gpu-device", "/etc", "ro, bind", "");
+        assert!(path(&ask(-1)), "missing host device falls back");
+        spec_custom("/dev/null", "/kiri-missing-gpu-mount-path", "ro, bind", "");
+        assert!(path(&ask(-1)), "missing host mount path falls back");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
