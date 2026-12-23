@@ -961,3 +961,4 @@ crates/kiri/src/stale.rs::stale_kiri_ignores_login_shell_banners_and_nonexistent
 crates/kiri-vmm/src/usernet.rs::udp_dns_flows_expire_faster_and_cap_evicts_oldest_dns_first	#1567	userspace NAT held each DNS flow for 60s and dropped every new UDP flow at 256, so a busy resolver lost outbound DNS
 connect-twice-created	#1569	Connecting a created container to a network it was already on answered 409, where Docker succeeds, so Testcontainers exposeHostPorts failed
 crates/kiri/src/daemon/engine.rs::connecting_a_stopped_container_to_its_network_again_changes_nothing	#1569	A container that is not running, connected again to a network it is on, must stay as it was, without an event; a running one is still refused
+crates/kiri-vmm/src/hvf/virtio.rs::balloon_runs_join_a_requests_pages_in_any_order	#1547	HVF balloon inflate only joined ascending PFNs, so descending Linux batches returned almost nothing to macOS
