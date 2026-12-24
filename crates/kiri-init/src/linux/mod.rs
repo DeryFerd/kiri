@@ -965,7 +965,7 @@ fn host_cgroup(node: bool) -> io::Result<(PathBuf, PathBuf)> {
             to_leaf(procs(&root));
         }
         root.clone()
-    } else if own.is_dir() && delegated(&own, &procs(&own)) {
+    } else if own.is_dir() && delegated_for(&base, &own, &procs(&own)) {
         if own != base.join("kiri-host") {
             to_leaf(procs(&own));
         }
@@ -1045,14 +1045,28 @@ fn mount_cgroup2(root: &std::path::Path) -> io::Result<PathBuf> {
 }
 
 /// Whether the agent's cgroup is Kiri's own: a systemd service's (with
-/// `Delegate=yes`, the whole cgroup is the service's), or one holding no
-/// process but this agent and its parent, the daemon.
-fn delegated(own: &std::path::Path, pids: &[String]) -> bool {
-    if own.extension().is_some_and(|e| e == "service") {
+/// `Delegate=yes`, the whole cgroup is the service's), an existing `kiri-host`
+/// leaf under a delegated parent (`own != base`, e.g. agent recovery after the
+/// daemon and helpers were moved into `kiri-host`), or a non-service cgroup
+/// holding no process but this agent and its parent, the daemon.
+fn delegated_for(base: &std::path::Path, own: &std::path::Path, pids: &[String]) -> bool {
+    let (me, parent) = (std::process::id().to_string(), std::os::unix::process::parent_id().to_string());
+    delegated_with(base, own, pids, &me, &parent)
+}
+
+fn delegated_with(base: &std::path::Path, own: &std::path::Path, pids: &[String], me: &str, parent: &str) -> bool {
+    if base.extension().is_some_and(|e| e == "service") {
         return true;
     }
-    let (me, parent) = (std::process::id().to_string(), std::os::unix::process::parent_id().to_string());
-    !pids.is_empty() && pids.iter().all(|p| *p == me || *p == parent)
+    if own != base && base.extension().is_none_or(|e| e != "scope") {
+        return true;
+    }
+    !pids.is_empty() && pids.iter().all(|p| p == me || p == parent)
+}
+
+#[cfg(test)]
+fn delegated(own: &std::path::Path, pids: &[String]) -> bool {
+    delegated_for(own, own, pids)
 }
 
 /// Mounts the data disk (or a tmpfs without one), creates the layer and
@@ -1420,6 +1434,65 @@ mod cgroup_discovery_tests {
         assert!(!super::delegated(Path::new("/sys/fs/cgroup/unified/init.scope"), &[]));
         assert!(super::delegated(Path::new("/sys/fs/cgroup/unified/system.slice/kiri.service"), &[]));
         assert!(super::delegated(Path::new("/sys/fs/cgroup/unified/custom"), &[std::process::id().to_string()]));
+    }
+
+    #[test]
+    fn delegated_recovery_inside_kiri_host_preserves_parent_cgroup_limits() {
+        let extra = vec!["100".to_owned(), "200".to_owned(), "300".to_owned()];
+        // Agent recovery inside a systemd service's kiri-host leaf with extra sibling PIDs.
+        assert!(super::delegated_with(
+            Path::new("/sys/fs/cgroup/system.slice/ci-engine.service"),
+            Path::new("/sys/fs/cgroup/system.slice/ci-engine.service/kiri-host"),
+            &extra,
+            "200",
+            "100",
+        ));
+        // Agent recovery inside a non-service delegated cgroup's kiri-host leaf with extra PIDs.
+        assert!(super::delegated_with(
+            Path::new("/sys/fs/cgroup/example.slice/runner"),
+            Path::new("/sys/fs/cgroup/example.slice/runner/kiri-host"),
+            &extra,
+            "200",
+            "100",
+        ));
+        // Shared non-service, non-kiri-host cgroups with unrelated PIDs still fall back to root.
+        assert!(!super::delegated_with(
+            Path::new("/sys/fs/cgroup/init.scope"),
+            Path::new("/sys/fs/cgroup/init.scope"),
+            &extra,
+            "200",
+            "100",
+        ));
+        // A legacy kiri-host leaf under a shared .scope is never treated as delegated with unrelated PIDs.
+        assert!(!super::delegated_with(
+            Path::new("/sys/fs/cgroup/init.scope"),
+            Path::new("/sys/fs/cgroup/init.scope/kiri-host"),
+            &extra,
+            "200",
+            "100",
+        ));
+        assert!(!super::delegated_with(
+            Path::new("/sys/fs/cgroup/user.slice/session-1.scope"),
+            Path::new("/sys/fs/cgroup/user.slice/session-1.scope/kiri-host"),
+            &extra,
+            "200",
+            "100",
+        ));
+        // Nested kiri-host/kiri-host under a non-scope delegated parent stays delegated.
+        assert!(super::delegated_with(
+            Path::new("/sys/fs/cgroup/example.slice/runner"),
+            Path::new("/sys/fs/cgroup/example.slice/runner/kiri-host/kiri-host"),
+            &extra,
+            "200",
+            "100",
+        ));
+        assert!(!super::delegated_with(
+            Path::new("/sys/fs/cgroup/user.slice/session-1.scope"),
+            Path::new("/sys/fs/cgroup/user.slice/session-1.scope"),
+            &extra,
+            "200",
+            "100",
+        ));
     }
 
     #[test]

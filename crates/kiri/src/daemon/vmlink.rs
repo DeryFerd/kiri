@@ -1100,6 +1100,16 @@ impl VmLink {
             other => Err(io::Error::other(format!("expected Ack, got {other:?}"))),
         }
     }
+    /// Linux host: registers actually-bound published ports (IPv4 and IPv6,
+    /// including userspace-fallback ports) for `--internal` bridge `INPUT` drops.
+    #[cfg(target_os = "linux")]
+    pub fn guard_ports(&self, id: &str, specs: &str) -> io::Result<()> {
+        match self.call("GuardPorts", |o| Msg::GuardPorts { id, specs }.encode(o), None)? {
+            Reply::Ack => Ok(()),
+            Reply::Error(e) => Err(io::Error::other(e)),
+            other => Err(io::Error::other(format!("expected Ack, got {other:?}"))),
+        }
+    }
     pub fn unpublish(&self, id: &str) -> io::Result<()> {
         // No reply: this runs when a container exits, on the link's own reader
         // thread, which could not wait for one.

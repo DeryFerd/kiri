@@ -120,17 +120,113 @@ static NAT_STATE: NatFallbackState = NatFallbackState::new();
 /// defence-in-depth so `ports` never binds, NAT-publishes, or vsock-relays an
 /// `--internal` network endpoint.
 static INTERNAL_SUBNETS: Mutex<Vec<([u8; 4], u8)>> = Mutex::new(Vec::new());
+/// IPv6 subnets of `--internal` networks, synced from `Engine` alongside
+/// `INTERNAL_SUBNETS` so Linux/WSL published-port listeners reject peers from
+/// `--internal` networks on both IPv4 and IPv6.
+#[cfg(target_os = "linux")]
+static INTERNAL_SUBNETS6: Mutex<Vec<([u8; 16], u8)>> = Mutex::new(Vec::new());
+
+/// Bridge interface names of `--internal` networks, synced from `Engine` so
+/// IPv6 link-local peers (`fe80::...%<bridge>`) arriving on an `--internal`
+/// bridge are rejected by their kernel-assigned `scope_id`.
+#[cfg(target_os = "linux")]
+static INTERNAL_BRIDGES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 pub fn set_internal_subnets(subnets: Vec<([u8; 4], u8)>) {
     *INTERNAL_SUBNETS.lock().unwrap_or_else(|e| e.into_inner()) = subnets;
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_internal_subnets6(subnets: Vec<([u8; 16], u8)>) {
+    *INTERNAL_SUBNETS6.lock().unwrap_or_else(|e| e.into_inner()) = subnets;
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_internal_bridges(bridges: Vec<String>) {
+    *INTERNAL_BRIDGES.lock().unwrap_or_else(|e| e.into_inner()) = bridges;
 }
 
 fn current_internal_subnets() -> Vec<([u8; 4], u8)> {
     INTERNAL_SUBNETS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+#[cfg(target_os = "linux")]
+fn current_internal_subnets6() -> Vec<([u8; 16], u8)> {
+    INTERNAL_SUBNETS6.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+#[cfg(target_os = "linux")]
+fn current_internal_bridges() -> Vec<String> {
+    INTERNAL_BRIDGES.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+#[cfg(target_os = "linux")]
+fn ifindex_name(idx: u32) -> Option<String> {
+    if idx == 0 {
+        return None;
+    }
+    let mut buf = [0 as libc::c_char; libc::IF_NAMESIZE];
+    // SAFETY: `buf` is IF_NAMESIZE bytes long as required by `if_indextoname`.
+    let ptr = unsafe { libc::if_indextoname(idx, buf.as_mut_ptr()) };
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `if_indextoname` NUL-terminates `buf` on non-null return.
+    unsafe { std::ffi::CStr::from_ptr(ptr) }.to_str().ok().map(str::to_owned)
+}
+
 fn is_internal_ip_in(ip: [u8; 4], subnets: &[([u8; 4], u8)]) -> bool {
     ip != [0; 4] && subnets.iter().any(|&(net, prefix)| cidr_contains(net, prefix, ip))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_internal_peer_in(
+    peer: SocketAddr,
+    v4: &[([u8; 4], u8)],
+    v6: &[([u8; 16], u8)],
+    bridges: &[String],
+    resolve_ifname: impl FnOnce(u32) -> Option<String>,
+) -> bool {
+    if let SocketAddr::V6(sa) = peer
+        && sa.ip().is_unicast_link_local()
+        && !bridges.is_empty()
+    {
+        return match resolve_ifname(sa.scope_id()) {
+            Some(name) => bridges.iter().any(|b| b == &name),
+            // Fail closed if the kernel scope_id cannot be resolved while an
+            // --internal bridge exists.
+            None => true,
+        };
+    }
+    match peer.ip().to_canonical() {
+        IpAddr::V4(ip) => is_internal_ip_in(ip.octets(), v4),
+        IpAddr::V6(ip) => {
+            let octets = ip.octets();
+            octets != [0; 16] && v6.iter().any(|&(net, prefix)| cidr6_contains(net, prefix, octets))
+        }
+    }
+}
+
+/// Encodes actually-bound non-loopback host sockets into `GuardPorts` lines
+/// (`"4|6\ttcp|udp\t<bind_ip>\t<port>"`) for the Linux host agent.
+#[cfg(any(target_os = "linux", test))]
+fn build_internal_guard_specs(bound_sockets: &[(String, String, u16)]) -> String {
+    let mut lines = Vec::new();
+    for (proto, bind_ip, port) in bound_sockets {
+        if *port == 0 || (proto != "tcp" && proto != "udp") {
+            continue;
+        }
+        let Ok(ip) = bind_ip.parse::<IpAddr>() else { continue };
+        if ip.is_loopback() {
+            continue;
+        }
+        let fam = if ip.is_ipv6() { "6" } else { "4" };
+        let line = format!("{fam}\t{proto}\t{ip}\t{port}");
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    lines.join("\n")
 }
 
 fn check_open_endpoint(ip: [u8; 4], target_internal: bool, internal_subnets: &[([u8; 4], u8)]) -> io::Result<()> {
@@ -1410,6 +1506,43 @@ fn peer_allowed(peer: IpAddr, loopback_only: bool) -> bool {
     !loopback_only || peer.to_canonical().is_loopback()
 }
 
+/// Checks both the macOS low-port loopback restriction and (on Linux/WSL) that
+/// a peer on an `--internal` network (by IPv4/IPv6 subnet or IPv6 link-local
+/// `scope_id`) cannot reach published external container ports through its own
+/// bridge gateway.
+#[cfg(any(target_os = "linux", test))]
+fn peer_allowed_for_listener_with(
+    peer: SocketAddr,
+    loopback_only: bool,
+    reject_internal: bool,
+    internal_v4: &[([u8; 4], u8)],
+    internal_v6: &[([u8; 16], u8)],
+    internal_bridges: &[String],
+    resolve_ifname: impl FnOnce(u32) -> Option<String>,
+) -> bool {
+    peer_allowed(peer.ip(), loopback_only)
+        && !(reject_internal && is_internal_peer_in(peer, internal_v4, internal_v6, internal_bridges, resolve_ifname))
+}
+
+fn peer_allowed_for_listener(peer: SocketAddr, loopback_only: bool) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        peer_allowed_for_listener_with(
+            peer,
+            loopback_only,
+            true,
+            &current_internal_subnets(),
+            &current_internal_subnets6(),
+            &current_internal_bridges(),
+            ifindex_name,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        peer_allowed(peer.ip(), loopback_only)
+    }
+}
+
 fn bind_with_macos_low_loopback_checked(
     addr: SocketAddr,
     port: u16,
@@ -1754,6 +1887,17 @@ fn start_checked(
         }
         udp = res.relay_udp;
         listeners = res.relay_tcp;
+        #[cfg(target_os = "linux")]
+        {
+            let guard_specs = build_internal_guard_specs(&fw.bound_sockets);
+            if !guard_specs.is_empty() {
+                if let Err(e) = vm.guard_ports(&publish_id, &guard_specs) {
+                    crate::diag::debug!("internal port input guard not installed", id = &id[..id.len().min(12)], error = e);
+                } else if fw.kernel.is_none() {
+                    fw.loopback = Some((vm.clone(), publish_id.clone()));
+                }
+            }
+        }
     }
     for (b, rep_ip, _bind_ip, port, loopback_only, sock) in udp {
         let (wake_r, wake_w) = pipe()?;
@@ -1942,7 +2086,10 @@ fn udp_loop_with(
             break; // the container stopped
         }
         while let Ok((len, peer)) = sock.recv_from(&mut buf) {
-            if !peer_allowed(peer.ip(), loopback_only) {
+            if !peer_allowed_for_listener(peer, loopback_only) {
+                if let Some(s) = sessions.remove(&peer) {
+                    s.close();
+                }
                 continue;
             }
             if !sessions.contains_key(&peer) {
@@ -2041,7 +2188,7 @@ fn accept_loop(listener: &TcpListener, wake: &OwnedFd, vm: &Arc<VmLink>, ip: [u8
             return; // the container stopped
         }
         while let Ok((client, from)) = listener.accept() {
-            if !peer_allowed(from.ip(), loopback_only)
+            if !peer_allowed_for_listener(from, loopback_only)
                 || (loopback_only && !client.local_addr().is_ok_and(|a| peer_allowed(a.ip(), true)))
             {
                 continue;
@@ -2796,6 +2943,16 @@ pub fn mask_ipv4(ip: [u8; 4], prefix: u8) -> [u8; 4] {
 pub fn cidr_contains(net: [u8; 4], prefix: u8, ip: [u8; 4]) -> bool {
     let mask = ipv4_mask(prefix);
     (u32::from_be_bytes(ip) & mask) == (u32::from_be_bytes(net) & mask)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn cidr6_contains(net: [u8; 16], prefix: u8, ip: [u8; 16]) -> bool {
+    if prefix == 0 {
+        return true;
+    }
+    let shift = 128u32.saturating_sub(u32::from(prefix.min(128)));
+    let mask = if shift == 128 { 0 } else { u128::MAX << shift };
+    (u128::from_be_bytes(ip) & mask) == (u128::from_be_bytes(net) & mask)
 }
 
 /// Whether the host egress dialer may connect to `ip:port` on behalf of a
@@ -8791,6 +8948,61 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         assert!(super::is_internal_ip_in([10, 240, 0, 7], &super::current_internal_subnets()));
         assert!(!super::is_internal_ip_in([10, 241, 0, 7], &super::current_internal_subnets()));
         super::set_internal_subnets(Vec::new());
+    }
+
+    #[test]
+    fn listener_rejects_internal_ipv4_ipv6_and_mapped_peers_on_linux() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+        let v4 = [([172, 22, 0, 0], 16), ([10, 99, 4, 0], 24)];
+        let v6_net = [0xfd, 0x00, 0x22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let v6 = [(v6_net, 64)];
+        let bridges = vec!["kiri1".to_owned()];
+        let resolve = |idx: u32| match idx {
+            7 => Some("kiri1".to_owned()),
+            8 => Some("kiri0".to_owned()),
+            _ => None,
+        };
+
+        let int4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 22, 0, 2)), 40000);
+        let int4_mapped = SocketAddr::new(IpAddr::V6(Ipv4Addr::new(172, 22, 0, 2).to_ipv6_mapped()), 40000);
+        let open4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 23, 0, 2)), 40000);
+        let int6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::from([0xfd, 0x00, 0x22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2])), 40000);
+        let open6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::from([0xfd, 0x00, 0x23, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2])), 40000);
+        let ll_ip = Ipv6Addr::from([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        let ll_internal = SocketAddr::V6(SocketAddrV6::new(ll_ip, 40000, 0, 7));
+        let ll_open = SocketAddr::V6(SocketAddrV6::new(ll_ip, 40000, 0, 8));
+        let ll_unknown = SocketAddr::V6(SocketAddrV6::new(ll_ip, 40000, 0, 0));
+        let lo4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40000);
+
+        assert!(!super::peer_allowed_for_listener_with(int4, false, true, &v4, &v6, &bridges, resolve));
+        assert!(!super::peer_allowed_for_listener_with(int4_mapped, false, true, &v4, &v6, &bridges, resolve), "IPv4-mapped IPv6 internal peer must be rejected");
+        assert!(!super::peer_allowed_for_listener_with(int6, false, true, &v4, &v6, &bridges, resolve));
+        assert!(!super::peer_allowed_for_listener_with(ll_internal, false, true, &v4, &v6, &bridges, resolve), "IPv6 link-local peer on internal bridge must be rejected");
+        assert!(!super::peer_allowed_for_listener_with(ll_unknown, false, true, &v4, &v6, &bridges, resolve), "IPv6 link-local peer with unknown scope_id fails closed when internal bridges exist");
+        assert!(super::peer_allowed_for_listener_with(ll_open, false, true, &v4, &v6, &bridges, resolve), "IPv6 link-local peer on open bridge stays allowed");
+        assert!(super::peer_allowed_for_listener_with(ll_unknown, false, true, &v4, &v6, &[], resolve), "link-local stays allowed when no internal bridge exists");
+        assert!(super::peer_allowed_for_listener_with(open4, false, true, &v4, &v6, &bridges, resolve));
+        assert!(super::peer_allowed_for_listener_with(open6, false, true, &v4, &v6, &bridges, resolve));
+        assert!(super::peer_allowed_for_listener_with(lo4, false, true, &v4, &v6, &bridges, resolve));
+        assert!(super::peer_allowed_for_listener_with(lo4, true, true, &v4, &v6, &bridges, resolve));
+        assert!(!super::peer_allowed_for_listener_with(open4, true, true, &v4, &v6, &bridges, resolve));
+        // When reject_internal is false (macOS), non-internal checks keep existing behavior.
+        assert!(super::peer_allowed_for_listener_with(int4, false, false, &v4, &v6, &bridges, resolve));
+
+        // Guard specs include IPv4, IPv6, and UDP non-loopback sockets and skip loopback.
+        let specs = super::build_internal_guard_specs(&[
+            ("tcp".into(), "0.0.0.0".into(), 8080),
+            ("tcp".into(), "::".into(), 8080),
+            ("udp".into(), "::".into(), 53),
+            ("tcp".into(), "127.0.0.1".into(), 9000),
+            ("tcp".into(), "::1".into(), 9001),
+        ]);
+        assert_eq!(specs, "4\ttcp\t0.0.0.0\t8080\n6\ttcp\t::\t8080\n6\tudp\t::\t53");
+
+        // Prefix boundary checks for cidr6_contains.
+        assert!(super::cidr6_contains(v6_net, 64, [0xfd, 0x00, 0x22, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]));
+        assert!(!super::cidr6_contains(v6_net, 64, [0xfd, 0x00, 0x22, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]));
+        assert!(super::cidr6_contains([0; 16], 0, [0xff; 16]));
     }
 
     #[test]

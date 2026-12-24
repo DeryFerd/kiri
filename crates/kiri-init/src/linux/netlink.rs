@@ -1405,13 +1405,23 @@ pub struct InternalBridge {
     pub gw6: Option<[u8; 16]>,
 }
 
-#[cfg(test)]
-fn forward_filter(bridges: &[String], foreign: &[String]) -> Vec<Msg> {
-    forward_filter_in(libc::NFPROTO_IPV4 as u8, bridges, &[], foreign, false)
+/// An actually-bound host published port to drop on `--internal` bridge `INPUT`
+/// chains (Linux/WSL), tracked separately by address family so IPv4-only
+/// publications never block unrelated IPv6 host services and IPv6-only or
+/// userspace-fallback ports are still guarded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InternalPortGuard {
+    V4 { udp: bool, host_ip: [u8; 4], host_port: u16 },
+    V6 { udp: bool, host_ip: [u8; 16], host_port: u16 },
 }
 
-fn forward_filter_v4(bridges: &[String], internal: &[String], foreign: &[String], drop_lo: bool) -> Vec<Msg> {
-    forward_filter_in(libc::NFPROTO_IPV4 as u8, bridges, internal, foreign, drop_lo)
+#[cfg(test)]
+fn forward_filter(bridges: &[String], foreign: &[String]) -> Vec<Msg> {
+    forward_filter_in(libc::NFPROTO_IPV4 as u8, bridges, &[], &[], foreign, false)
+}
+
+fn forward_filter_v4(bridges: &[String], internal: &[String], no_icc: &[String], foreign: &[String], drop_lo: bool) -> Vec<Msg> {
+    forward_filter_in(libc::NFPROTO_IPV4 as u8, bridges, internal, no_icc, foreign, drop_lo)
 }
 
 /// Non-Kiri local bridges on a Linux host (e.g. `docker0`, `br-*`, `virbr*`,
@@ -1451,11 +1461,13 @@ fn tcp_mss_clamp_rule(family: u8) -> Msg {
 /// `internal`: `--internal` bridges whose packets may never enter from or leave
 /// to any other interface (`iifname == b && oifname != b -> drop` and
 /// `oifname == b && iifname != b -> drop` at the very top of `chain forward`).
+/// `no_icc`: bridges with `enable_icc=false` whose same-bridge L3 hairpin
+/// forwarding (`iifname == b && oifname == b`) is dropped ahead of all accepts.
 /// `foreign`: non-Kiri local bridges on a Linux host whose bridges `kiri*`
 /// containers must not initiate new connections into.
 /// `drop_lo`: drop forwarded packets routed out `lo` (when a VM has no `eth0`
 /// and installs a fallback `default dev lo` route for host-network egress).
-fn forward_filter_in(family: u8, bridges: &[String], internal: &[String], foreign: &[String], drop_lo: bool) -> Vec<Msg> {
+fn forward_filter_in(family: u8, bridges: &[String], internal: &[String], no_icc: &[String], foreign: &[String], drop_lo: bool) -> Vec<Msg> {
     let nft = |msg, flags| nft_in(family, msg, flags);
     let mut chain = nft(NFT_MSG_NEWCHAIN, NLM_F_ACK | NLM_F_CREATE);
     chain.attr_str(1, "kiri").attr_str(3, "forward");
@@ -1514,6 +1526,10 @@ fn forward_filter_in(family: u8, bridges: &[String], internal: &[String], foreig
             ));
         }
     }
+    // `enable_icc=false` bridges: drop L3 hairpin forwarding (`iifname == b &&
+    // oifname == b`) ahead of every accept and conntrack rule so a container
+    // cannot bypass L2 bridge-port isolation by routing through the bridge MAC.
+    msgs.extend(no_icc.iter().map(|b| rule(&same_bridge(b), drop)));
     if family == libc::NFPROTO_IPV4 as u8 {
         // Block container forwarding to link-local / cloud IMDS (169.254.0.0/16)
         // ahead of oifname != "kiri*" accept while leaving 100.64.0.0/10 untouched.
@@ -1527,7 +1543,7 @@ fn forward_filter_in(family: u8, bridges: &[String], internal: &[String], foreig
     }
     // Accept same-bridge traffic ahead of MSS clamping and conntrack checks so
     // intra-bridge packets never undergo route-MTU SYN rewriting (#509).
-    msgs.extend(bridges.iter().map(|b| rule(&same_bridge(b), accept)));
+    msgs.extend(bridges.iter().filter(|b| !no_icc.contains(b)).map(|b| rule(&same_bridge(b), accept)));
     for fb in foreign {
         let full = ifname_full(fb);
         msgs.push(rule(
@@ -1692,16 +1708,58 @@ fn internal_input_rules6(bridge: &str, gw6: Option<[u8; 16]>) -> Vec<Msg> {
     out
 }
 
+/// Drops new connections arriving from `--internal` bridge `bridge` to a
+/// Kiri-published host TCP/UDP port on `chain input`, preventing `--internal`
+/// containers from reaching external containers through wildcard (or
+/// gateway-bound) published ports while keeping ordinary host gateway services
+/// and embedded DNS (port 53) untouched.
+fn internal_published_input_drop(family: u8, bridge: &str, udp: bool, port: u16) -> Msg {
+    let proto = if udp { libc::IPPROTO_UDP as u8 } else { libc::IPPROTO_TCP as u8 };
+    let full = ifname_full(bridge);
+    let mut rule = nft_in(family, NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
+    rule.attr_str(1, "kiri").attr_str(2, "input");
+    rule.nest(4);
+    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 6).end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &full).end().end().end();
+    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 16).end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &[proto]).end().end().end();
+    rule.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, 2).attr_be32(3, 2).attr_be32(4, 2).end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &port.to_be_bytes()).end().end().end();
+    let mask = CT_ESTABLISHED | CT_RELATED;
+    rule.nest(1).attr_str(1, "ct").nest(2).attr_be32(1, 1).attr_be32(2, 0).end().end();
+    rule.nest(1).attr_str(1, "bitwise").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, 4);
+    rule.nest(4).attr(1, &mask.to_ne_bytes()).end().nest(5).attr(1, &0u32.to_ne_bytes()).end().end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &0u32.to_ne_bytes()).end().end().end();
+    rule.nest(1).attr_str(1, "immediate").nest(2).attr_be32(1, 0).nest(2).nest(2).attr_be32(1, libc::NF_DROP as u32).end().end().end().end();
+    rule.end();
+    rule
+}
+
 /// The input filter that keeps containers off the host's loopback (`127.0.0.0/8`,
 /// CVE-2020-8558), link-local / cloud metadata (`169.254.0.0/16`), and (from
-/// `--internal` bridges) any host address other than that bridge's own gateway.
-fn localnet_guard(internal: &[InternalBridge]) -> Vec<Msg> {
+/// `--internal` bridges) any host address other than that bridge's own gateway,
+/// plus on Linux/WSL (`!redirect`) active Kiri-published IPv4 ports on that gateway.
+fn localnet_guard(internal: &[InternalBridge], internal_guards: &[InternalPortGuard]) -> Vec<Msg> {
     let mut chain = nft(NFT_MSG_NEWCHAIN, NLM_F_ACK | NLM_F_CREATE);
     chain.attr_str(1, "kiri").attr_str(3, "input");
     chain.nest(4).attr_be32(1, 1).attr_be32(2, 0).end(); // NF_INET_LOCAL_IN, priority 0
     chain.attr_be32(5, 1).attr_str(7, "filter");
     let mut msgs = vec![chain, localnet_guard_rule([127, 0, 0, 0], 8), localnet_guard_rule([169, 254, 0, 0], 16)];
     msgs.extend(internal.iter().map(|ib| internal_input_guard4(&ib.name, ib.gw4)));
+    for ib in internal {
+        let Some(gw) = ib.gw4 else { continue };
+        let mut seen: Vec<(bool, u16)> = Vec::new();
+        for g in internal_guards {
+            let InternalPortGuard::V4 { udp, host_ip, host_port } = *g else { continue };
+            if host_port == 53 || (host_ip != [0; 4] && host_ip != gw) {
+                continue;
+            }
+            if !seen.contains(&(udp, host_port)) {
+                seen.push((udp, host_port));
+                msgs.push(internal_published_input_drop(libc::NFPROTO_IPV4 as u8, &ib.name, udp, host_port));
+            }
+        }
+    }
     msgs
 }
 
@@ -1816,13 +1874,33 @@ fn masq6_rule(subnet: [u8; 16], prefix: u8) -> Msg {
 ///   }
 /// }
 /// ```
-pub fn install_nat6(subnets: &[([u8; 16], u8)], bridges: &[String], internal: &[InternalBridge], host_port: u16, redirect: bool, dnat: &[Dnat]) -> io::Result<()> {
+#[allow(clippy::too_many_arguments)]
+pub fn install_nat6(
+    subnets: &[([u8; 16], u8)],
+    bridges: &[String],
+    internal: &[InternalBridge],
+    no_icc: &[String],
+    internal_guards: &[InternalPortGuard],
+    host_port: u16,
+    redirect: bool,
+    dnat: &[Dnat],
+) -> io::Result<()> {
     let mut nl = Netlink::open(libc::NETLINK_NETFILTER)?;
-    let mut msgs = build_nat6_batch(subnets, bridges, internal, host_port, redirect, dnat);
+    let mut msgs = build_nat6_batch(subnets, bridges, internal, no_icc, internal_guards, host_port, redirect, dnat);
     nl.request(&mut msgs)
 }
 
-fn build_nat6_batch(subnets: &[([u8; 16], u8)], bridges: &[String], internal: &[InternalBridge], host_port: u16, redirect: bool, dnat: &[Dnat]) -> Vec<Msg> {
+#[allow(clippy::too_many_arguments)]
+fn build_nat6_batch(
+    subnets: &[([u8; 16], u8)],
+    bridges: &[String],
+    internal: &[InternalBridge],
+    no_icc: &[String],
+    internal_guards: &[InternalPortGuard],
+    host_port: u16,
+    redirect: bool,
+    dnat: &[Dnat],
+) -> Vec<Msg> {
     let v6 = libc::NFPROTO_IPV6 as u8;
     let mut begin = Msg::new(NFNL_MSG_BATCH_BEGIN, 0);
     begin.raw(&nfgen(libc::AF_UNSPEC as u8, NFNL_SUBSYS_NFTABLES));
@@ -1830,7 +1908,7 @@ fn build_nat6_batch(subnets: &[([u8; 16], u8)], bridges: &[String], internal: &[
     let mut end = Msg::new(NFNL_MSG_BATCH_END, 0);
     end.raw(&nfgen(libc::AF_UNSPEC as u8, NFNL_SUBSYS_NFTABLES));
     let mut msgs = vec![begin, add, delete];
-    let has_forward = !subnets.is_empty() || !bridges.is_empty() || !internal.is_empty();
+    let has_forward = !subnets.is_empty() || !bridges.is_empty() || !internal.is_empty() || !no_icc.is_empty();
     let has_input = redirect || !internal.is_empty();
     if has_forward || has_input {
         let mut table = nft_in(v6, NFT_MSG_NEWTABLE, NLM_F_ACK | NLM_F_CREATE);
@@ -1847,7 +1925,7 @@ fn build_nat6_batch(subnets: &[([u8; 16], u8)], bridges: &[String], internal: &[
     }
     if has_forward {
         let internal_names: Vec<String> = internal.iter().map(|ib| ib.name.clone()).collect();
-        msgs.extend(forward_filter_in(v6, bridges, &internal_names, &foreign_bridges(), false));
+        msgs.extend(forward_filter_in(v6, bridges, &internal_names, no_icc, &foreign_bridges(), false));
     }
     if has_input {
         let mut input = nft_in(v6, NFT_MSG_NEWCHAIN, NLM_F_ACK | NLM_F_CREATE);
@@ -1857,6 +1935,22 @@ fn build_nat6_batch(subnets: &[([u8; 16], u8)], bridges: &[String], internal: &[
         msgs.push(input);
         for ib in internal {
             msgs.extend(internal_input_rules6(&ib.name, ib.gw6));
+            if !redirect
+                && let Some(gw6) = ib.gw6
+            {
+                let mut seen: Vec<(bool, u16)> = Vec::new();
+                for g in internal_guards {
+                    let InternalPortGuard::V6 { udp, host_ip, host_port } = *g else { continue };
+                    // Kiri's embedded DNS binds IPv4 only, so IPv6 port 53 is also guarded when published.
+                    if host_ip != [0; 16] && host_ip != gw6 {
+                        continue;
+                    }
+                    if !seen.contains(&(udp, host_port)) {
+                        seen.push((udp, host_port));
+                        msgs.push(internal_published_input_drop(v6, &ib.name, udp, host_port));
+                    }
+                }
+            }
         }
         if redirect {
             msgs.push(host_relay_guard6(host_port));
@@ -2590,7 +2684,7 @@ pub fn install_nat_with_egress(
         .iter()
         .map(|&(net, prefix)| EgressRule { net, prefix, bypass: false })
         .collect();
-    install_nat_full(uplink_index, host_addr, host_port, redirect, dnat, gateway, bridges, &[], local, egress_port, &rules, egress_skip, None, &[], true)
+    install_nat_full(uplink_index, host_addr, host_port, redirect, dnat, gateway, bridges, &[], &[], &[], local, egress_port, &rules, egress_skip, None, &[], true)
 }
 
 const NFPROTO_BRIDGE: u8 = 7;
@@ -2658,6 +2752,8 @@ pub fn install_nat_full(
     gateway: [u8; 4],
     bridges: &[String],
     internal: &[InternalBridge],
+    no_icc: &[String],
+    internal_guards: &[InternalPortGuard],
     local: Option<&[[u8; 4]]>,
     egress_port: u16,
     egress_routes: &[EgressRule],
@@ -2676,6 +2772,8 @@ pub fn install_nat_full(
         gateway,
         bridges,
         internal,
+        no_icc,
+        internal_guards,
         local,
         egress_port,
         egress_routes,
@@ -2699,6 +2797,8 @@ fn build_nat_batch(
     gateway: [u8; 4],
     bridges: &[String],
     internal: &[InternalBridge],
+    no_icc: &[String],
+    internal_guards: &[InternalPortGuard],
     local: Option<&[[u8; 4]]>,
     egress_port: u16,
     egress_routes: &[EgressRule],
@@ -2717,6 +2817,8 @@ fn build_nat_batch(
         gateway,
         bridges,
         internal,
+        no_icc,
+        internal_guards,
         local,
         egress_port,
         egress_routes,
@@ -2740,6 +2842,8 @@ fn build_nat_batch_with(
     gateway: [u8; 4],
     bridges: &[String],
     internal: &[InternalBridge],
+    no_icc: &[String],
+    internal_guards: &[InternalPortGuard],
     local: Option<&[[u8; 4]]>,
     egress_port: u16,
     egress_routes: &[EgressRule],
@@ -2807,8 +2911,8 @@ fn build_nat_batch_with(
         // A Linux host: no host.docker.internal redirect, but its published
         // ports are DNATed here (prerouting for the LAN when kernel forwarding
         // allows it, output for the host itself), rebuilt atomically.
-        msgs.extend(forward_filter_v4(bridges, &internal_names, &foreign_bridges(), false));
-        msgs.extend(localnet_guard(internal));
+        msgs.extend(forward_filter_v4(bridges, &internal_names, no_icc, &foreign_bridges(), false));
+        msgs.extend(localnet_guard(internal, internal_guards));
         if have_egress {
             msgs.push(host_relay_guard(egress_port));
         }
@@ -2865,8 +2969,8 @@ fn build_nat_batch_with(
     // The host's own connections (and `--network host` containers).
     let out_rule = redirect_rule("output", host_addr, host_port, false);
     msgs.extend([dns_redirect_rule(host_addr), pre_rule, out_rule]);
-    msgs.extend(forward_filter_v4(bridges, &internal_names, &foreign_bridges(), !has_uplink));
-    msgs.extend(localnet_guard(internal));
+    msgs.extend(forward_filter_v4(bridges, &internal_names, no_icc, &foreign_bridges(), !has_uplink));
+    msgs.extend(localnet_guard(internal, &[]));
     msgs.push(host_relay_guard(host_port));
     if have_egress {
         msgs.push(host_relay_guard(egress_port));
@@ -3224,8 +3328,8 @@ mod tests {
         let bridges = ["kiri0".to_owned()];
         let foreign = ["docker0".to_owned(), "br-abc".to_owned()];
         for family in [libc::NFPROTO_IPV4 as u8, libc::NFPROTO_IPV6 as u8] {
-            let plain = forward_filter_in(family, &bridges, &[], &[], false);
-            let guarded = forward_filter_in(family, &bridges, &[], &foreign, false);
+            let plain = forward_filter_in(family, &bridges, &[], &[], &[], false);
+            let guarded = forward_filter_in(family, &bridges, &[], &[], &foreign, false);
             assert_eq!(guarded.len(), plain.len() + foreign.len());
             let start = if family == libc::NFPROTO_IPV4 as u8 { 3 } else { 2 };
             for (g, name) in guarded[start..start + foreign.len()].iter().zip(&foreign) {
@@ -3262,7 +3366,7 @@ mod tests {
         assert_eq!(get(&attrs(get(&e[1].1, 4)), 1)[..8], [255, 255, 255, 255, 255, 255, 255, 0xf8]);
         // the IPv6 forward filter is the IPv4 one without the IPv4-only IMDS rule.
         let bridges = ["kiri3".to_owned()];
-        let f = forward_filter_in(libc::NFPROTO_IPV6 as u8, &bridges, &[], &[], false);
+        let f = forward_filter_in(libc::NFPROTO_IPV6 as u8, &bridges, &[], &[], &[], false);
         assert_eq!(f.len() + 1, forward_filter(&bridges, &[]).len());
         assert!(f[1..].iter().all(|m| !names(m).contains(&"fib".to_owned())), "no nft_fib_ipv6 needed");
         assert!(f.iter().all(|m| m.buf[16] == libc::NFPROTO_IPV6 as u8));
@@ -3372,7 +3476,7 @@ mod tests {
     fn the_vm_table_takes_udp_for_the_host_address_ahead_of_nat() {
         let internal = [InternalBridge { name: "kiri1".into(), gw4: None, gw6: None }];
         for (redirect, host_udp) in [(true, true), (true, false), (false, true)] {
-            let batch = build_nat_batch_with(0, [198, 19, 248, 254], 1026, redirect, &[], [0; 4], &["kiri0".to_owned()], &internal, None, 0, &[], &[], None, &[], true, host_udp);
+            let batch = build_nat_batch_with(0, [198, 19, 248, 254], 1026, redirect, &[], [0; 4], &["kiri0".to_owned()], &internal, &[], &[], None, 0, &[], &[], None, &[], true, host_udp);
             let msg_ty = |m: &Msg| u16::from_ne_bytes([m.buf[4], m.buf[5]]);
             // A chain names itself, a rule names its chain.
             let chain_of = |m: &Msg| attrs(&m.buf[20..]).into_iter().find(|(t, _)| *t == 2 || *t == 3).map(|(_, d)| nl_str(d));
@@ -3504,6 +3608,8 @@ mod tests {
             [0; 4],
             &["kiri0".to_owned()],
             &[],
+            &[],
+            &[],
             None,
             1038,
             &[EgressRule { net: [0, 0, 0, 0], prefix: 0, bypass: false }],
@@ -3552,8 +3658,8 @@ mod tests {
     fn linux_host_masq_uses_bridge_subnets_and_skips_prerouting_when_forwarding_blocked() {
         let host_addr = crate::linux::net::HOST_ADDR;
         let d = Dnat { udp: false, host_ip: [0; 4], host_port: 8080, to_ip: [172, 17, 0, 2], to_port: 80 };
-        let open = build_nat_batch(0, host_addr, 1026, false, &[d], [0; 4], &["kiri0".to_owned()], &[], None, 0, &[], &[], None, &[([172, 17, 0, 0], 16)], true);
-        let blocked = build_nat_batch(0, host_addr, 1026, false, &[d], [0; 4], &["kiri0".to_owned()], &[], None, 0, &[], &[], None, &[([172, 17, 0, 0], 16)], false);
+        let open = build_nat_batch(0, host_addr, 1026, false, &[d], [0; 4], &["kiri0".to_owned()], &[], &[], &[], None, 0, &[], &[], None, &[([172, 17, 0, 0], 16)], true);
+        let blocked = build_nat_batch(0, host_addr, 1026, false, &[d], [0; 4], &["kiri0".to_owned()], &[], &[], &[], None, 0, &[], &[], None, &[([172, 17, 0, 0], 16)], false);
         let msg_ty = |m: &Msg| u16::from_ne_bytes([m.buf[4], m.buf[5]]);
         let newrule = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWRULE;
         let chain_of = |r: &Msg| nl_str(get(&attrs(&r.buf[20..]), 2));
@@ -3703,6 +3809,8 @@ mod tests {
                 [192, 168, 64, 1],
                 &bridges,
                 &internal,
+                &[],
+                &[],
                 None,
                 1038,
                 &[EgressRule { net: [0, 0, 0, 0], prefix: 0, bypass: false }],
@@ -3750,7 +3858,7 @@ mod tests {
             assert_eq!(verdict(iso_in), libc::NF_DROP as u32);
         }
 
-        let v6_batch = build_nat6_batch(&[], &["kiri1".into()], &internal, 1026, false, &[]);
+        let v6_batch = build_nat6_batch(&[], &["kiri1".into()], &internal, &[], &[], 1026, false, &[]);
         let newchain = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWCHAIN;
         let v6_chains: Vec<&[u8]> = v6_batch.iter().filter(|m| msg_ty(m) == newchain).map(|m| get(&attrs(&m.buf[20..]), 3)).collect();
         assert!(!v6_chains.contains(&&b"postrouting\0"[..]), "internal IPv6 subnets are never masqueraded");
@@ -3867,6 +3975,8 @@ mod tests {
             &[],
             [192, 168, 64, 1],
             &["kiri0".into()],
+            &[],
+            &[],
             &[],
             None,
             1038,
@@ -4111,6 +4221,8 @@ mod tests {
                     [192, 168, 64, 1],
                     &["kiri0".to_owned()],
                     &[],
+                    &[],
+                    &[],
                     None,
                     1038,
                     &routes,
@@ -4129,6 +4241,8 @@ mod tests {
                     &[],
                     [192, 168, 64, 1],
                     &["kiri0".to_owned()],
+                    &[],
+                    &[],
                     &[],
                     None,
                     1038,
@@ -4167,6 +4281,8 @@ mod tests {
             &[wild, lb],
             [0; 4],
             &["kiri0".to_owned()],
+            &[],
+            &[],
             &[],
             None,
             1038,
@@ -4216,7 +4332,7 @@ mod tests {
             .collect();
         assert_eq!(out_ports, vec![18080, 18081]);
 
-        let batch6 = build_nat6_batch(&[], &["kiri0".to_owned()], &[], 1026, true, &[wild, lb]);
+        let batch6 = build_nat6_batch(&[], &["kiri0".to_owned()], &[], &[], &[], 1026, true, &[wild, lb]);
         let out6_ports: Vec<u16> = batch6
             .iter()
             .filter(|m| msg_ty(m) == newrule && chain_of(m) == "output")
@@ -4234,7 +4350,7 @@ mod tests {
         // embedded TCP/UDP DNS on bridge gateways is never intercepted (#1352),
         // while still keeping the output loopback redirect for `--network host`.
         let dns53 = Dnat { udp: false, host_ip: [0; 4], host_port: 53, to_ip: [172, 18, 0, 2], to_port: 53 };
-        let b53 = build_nat_batch(0, host_addr, 1026, true, &[dns53], [0; 4], &["kiri0".into()], &[], None, 1038, &[], &[], None, &[], true);
+        let b53 = build_nat_batch(0, host_addr, 1026, true, &[dns53], [0; 4], &["kiri0".into()], &[], &[], &[], None, 1038, &[], &[], None, &[], true);
         assert!(
             !b53.iter().any(|m| msg_ty(m) == newrule && chain_of(m) == "prerouting" && names(m).contains(&"nat".to_owned())),
             "wildcard TCP/53 must never install bridge prerouting DNAT"
@@ -4249,7 +4365,7 @@ mod tests {
         // 1038 still get prerouting bridge DNAT.
         let p1026 = Dnat { udp: false, host_ip: [0; 4], host_port: 1026, to_ip: [172, 18, 0, 2], to_port: 80 };
         let p1038 = Dnat { udp: false, host_ip: [0; 4], host_port: 1038, to_ip: [172, 18, 0, 2], to_port: 81 };
-        let bcol = build_nat_batch(0, host_addr, 1026, true, &[p1026, p1038], [0; 4], &["kiri0".into()], &[], None, 1038, &[], &[], None, &[], true);
+        let bcol = build_nat_batch(0, host_addr, 1026, true, &[p1026, p1038], [0; 4], &["kiri0".into()], &[], &[], &[], None, 1038, &[], &[], None, &[], true);
         let col_pre: Vec<&Msg> = bcol.iter().filter(|m| msg_ty(m) == newrule && chain_of(m) == "prerouting" && names(m).contains(&"nat".to_owned())).collect();
         assert_eq!(col_pre.len(), 2, "ports 1026 and 1038 both get prerouting bridge DNAT");
         let col_out: Vec<u16> = bcol
@@ -4267,7 +4383,7 @@ mod tests {
         // NO_FIB4 fallback (`local = Some(addrs)`): emits per-address bridge DNAT
         // excluding loopback and `host_addr`.
         let addrs = [[127, 0, 0, 1], host_addr, [172, 18, 0, 1], [172, 19, 0, 1]];
-        let b_nofib = build_nat_batch(0, host_addr, 1026, true, &[wild], [0; 4], &["kiri0".into()], &[], Some(&addrs), 1038, &[], &[], None, &[], true);
+        let b_nofib = build_nat_batch(0, host_addr, 1026, true, &[wild], [0; 4], &["kiri0".into()], &[], &[], &[], Some(&addrs), 1038, &[], &[], None, &[], true);
         let nofib_pre: Vec<&Msg> = b_nofib.iter().filter(|m| msg_ty(m) == newrule && chain_of(m) == "prerouting" && names(m).contains(&"nat".to_owned())).collect();
         assert_eq!(nofib_pre.len(), 2, "NO_FIB4 emits one bridge DNAT rule per non-loopback non-host_addr local IP");
     }
@@ -4276,5 +4392,112 @@ mod tests {
     fn list_local_ipv4s_includes_loopback() {
         let ips = list_local_ipv4s().expect("RTM_GETADDR dump");
         assert!(ips.contains(&[127, 0, 0, 1]), "expected 127.0.0.1 in {ips:?}");
+    }
+
+    #[test]
+    fn no_icc_bridges_drop_same_bridge_l3_hairpin_ahead_of_accepts_in_v4_and_v6() {
+        let bridges = vec!["kiri0".to_owned(), "kiri_noicc".to_owned()];
+        let no_icc = vec!["kiri_noicc".to_owned()];
+        let full_noicc = ifname_full("kiri_noicc");
+        let full_ok = ifname_full("kiri0");
+        let msg_ty = |m: &Msg| u16::from_ne_bytes([m.buf[4], m.buf[5]]);
+        let newrule = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWRULE;
+        let chain_of = |r: &Msg| nl_str(get(&attrs(&r.buf[20..]), 2));
+
+        let is_same_bridge = |r: &Msg, full: &[u8; 16]| {
+            names(r) == ["meta", "cmp", "meta", "cmp", "immediate"]
+                && be32(get(&exprs(r)[0].1, 2)) == 6
+                && get(&attrs(get(&exprs(r)[1].1, 3)), 1) == &full[..]
+                && be32(get(&exprs(r)[2].1, 2)) == 7
+                && get(&attrs(get(&exprs(r)[3].1, 3)), 1) == &full[..]
+        };
+
+        for family in [libc::NFPROTO_IPV4 as u8, libc::NFPROTO_IPV6 as u8] {
+            let msgs = forward_filter_in(family, &bridges, &[], &no_icc, &[], false);
+            let rules: Vec<&Msg> = msgs.iter().filter(|m| msg_ty(m) == newrule).collect();
+            let drop_pos = rules
+                .iter()
+                .position(|r| is_same_bridge(r, &full_noicc) && verdict(r) == libc::NF_DROP as u32)
+                .expect("no_icc bridge must have same-bridge NF_DROP rule");
+            let first_accept = rules
+                .iter()
+                .position(|r| verdict(r) == libc::NF_ACCEPT as u32)
+                .expect("forward chain must have accept rules");
+            assert!(drop_pos < first_accept, "family={family}: no_icc drop must precede all accepts");
+            assert!(
+                !rules.iter().any(|r| is_same_bridge(r, &full_noicc) && verdict(r) == libc::NF_ACCEPT as u32),
+                "family={family}: no_icc bridge must not also emit same-bridge accept"
+            );
+            assert!(
+                rules.iter().any(|r| is_same_bridge(r, &full_ok) && verdict(r) == libc::NF_ACCEPT as u32),
+                "family={family}: normal bridge keeps same-bridge accept"
+            );
+        }
+
+        // build_nat6_batch creates ip6 forward chain even when subnets/bridges are empty if no_icc is non-empty.
+        let v6_only_noicc = build_nat6_batch(&[], &[], &[], &no_icc, &[], 1026, false, &[]);
+        assert!(
+            v6_only_noicc
+                .iter()
+                .any(|m| msg_ty(m) == newrule && chain_of(m) == "forward" && is_same_bridge(m, &full_noicc) && verdict(m) == libc::NF_DROP as u32),
+            "ip6 table must emit no_icc same-bridge drop even without IPv6 subnets"
+        );
+    }
+
+    #[test]
+    fn internal_bridges_drop_published_tcp_and_udp_ports_on_linux_input_but_keep_dns_and_other_ports() {
+        let gw4 = [172, 18, 0, 1];
+        let gw6 = [0xfd, 0, 0x18, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let internal = vec![InternalBridge { name: "kiri1".into(), gw4: Some(gw4), gw6: Some(gw6) }];
+        let guards = vec![
+            InternalPortGuard::V4 { udp: false, host_ip: [0; 4], host_port: 8080 },
+            InternalPortGuard::V4 { udp: true, host_ip: [0; 4], host_port: 8081 },
+            InternalPortGuard::V4 { udp: false, host_ip: [0; 4], host_port: 53 },
+            InternalPortGuard::V4 { udp: false, host_ip: [192, 0, 2, 10], host_port: 9090 },
+            // Separate IPv6 bindings: IPv4-only 8080/8081 must NOT drop IPv6, while
+            // IPv6-only 18080 and IPv6 port 53 DO drop on ip6 kiri input.
+            InternalPortGuard::V6 { udp: false, host_ip: [0; 16], host_port: 18080 },
+            InternalPortGuard::V6 { udp: true, host_ip: [0; 16], host_port: 53 },
+            InternalPortGuard::V6 { udp: false, host_ip: [0xfd, 0, 0x99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], host_port: 9091 },
+        ];
+        let msg_ty = |m: &Msg| u16::from_ne_bytes([m.buf[4], m.buf[5]]);
+        let newrule = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWRULE;
+        let chain_of = |r: &Msg| nl_str(get(&attrs(&r.buf[20..]), 2));
+        let full = ifname_full("kiri1");
+
+        let dropped_ports = |batch: &[Msg]| -> Vec<(u8, u16)> {
+            batch
+                .iter()
+                .filter(|m| msg_ty(m) == newrule && chain_of(m) == "input")
+                .filter(|r| {
+                    names(r) == ["meta", "cmp", "meta", "cmp", "payload", "cmp", "ct", "bitwise", "cmp", "immediate"]
+                        && get(&attrs(get(&exprs(r)[1].1, 3)), 1) == &full[..]
+                        && verdict(r) == libc::NF_DROP as u32
+                })
+                .map(|r| {
+                    let proto = get(&attrs(get(&exprs(r)[3].1, 3)), 1)[0];
+                    let port = u16::from_be_bytes(get(&attrs(get(&exprs(r)[5].1, 3)), 1).try_into().unwrap());
+                    (proto, port)
+                })
+                .collect()
+        };
+
+        // Even with empty dnat (e.g. forwarding_blocked() userspace fallback), guards apply.
+        let v4_linux = build_nat_batch(0, [198, 19, 248, 254], 1026, false, &[], [0; 4], &["kiri0".into(), "kiri1".into()], &internal, &[], &guards, None, 0, &[], &[], None, &[([172, 17, 0, 0], 16)], false);
+        assert_eq!(
+            dropped_ports(&v4_linux),
+            vec![(libc::IPPROTO_TCP as u8, 8080), (libc::IPPROTO_UDP as u8, 8081)],
+            "Linux IPv4 input drops guarded IPv4 ports on internal bridge even in fallback mode, skipping port 53 and unrelated host IP"
+        );
+
+        let v6_linux = build_nat6_batch(&[], &["kiri1".into()], &internal, &[], &guards, 1026, false, &[]);
+        assert_eq!(
+            dropped_ports(&v6_linux),
+            vec![(libc::IPPROTO_TCP as u8, 18080), (libc::IPPROTO_UDP as u8, 53)],
+            "Linux IPv6 input drops only IPv6-guarded ports (including IPv6 port 53) and does not touch IPv4-only ports"
+        );
+
+        let v4_vm = build_nat_batch(2, [198, 19, 248, 254], 1026, true, &[], [192, 168, 64, 1], &["kiri0".into(), "kiri1".into()], &internal, &[], &guards, None, 1038, &[], &[], None, &[], true);
+        assert!(dropped_ports(&v4_vm).is_empty(), "VM redirect mode does not install Linux host input published-port drops");
     }
 }

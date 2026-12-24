@@ -1043,3 +1043,11 @@ crates/kiri/src/daemon/domains.rs::domains_allow_preflights_and_local_developmen
 crates/kiri/src/daemon/buildfetch.rs::buildfetch_only_allows_remote_dns_for_a_remote_proxy_by_default	#1564	Build fetches required local DNS even when only a remote proxy could resolve the hostname
 crates/kiri/src/daemon/buildfetch.rs::buildfetch_retries_checked_ipv4_after_proxy_rejects_ipv6	#1564	Proxy tunnels tried only the first approved target address
 crates/kiri/src/hostrelay.rs::hostrelay_policy_lookup_times_out_on_a_silent_daemon	#1527	A slow domain policy query stalled dynamic forwarding on WSL
+crates/kiri-init/src/linux/mod.rs::delegated_recovery_inside_kiri_host_preserves_parent_cgroup_limits	#1590	agent recovery inside a delegated kiri-host cgroup with sibling processes fell back to root /sys/fs/cgroup/kiri and lost parent resource limits
+crates/kiri-init/src/linux/netlink.rs::no_icc_bridges_drop_same_bridge_l3_hairpin_ahead_of_accepts_in_v4_and_v6	#213	enable_icc=false only set L2 bridge port isolation and accepted same-bridge L3 hairpin forwarding in nftables
+crates/kiri-init/src/linux/netlink.rs::internal_bridges_drop_published_tcp_and_udp_ports_on_linux_input_but_keep_dns_and_other_ports	#1010	--internal network containers on Linux and WSL 2 could reach wildcard-published external container ports via their bridge gateway
+crates/kiri/src/daemon/ports.rs::listener_rejects_internal_ipv4_ipv6_and_mapped_peers_on_linux	#1010	Linux and WSL 2 wildcard TCP and UDP port listeners accepted peers from --internal network subnets and IPv6 link-local internal bridge scope_ids
+icc-off-no-l3-hairpin	#213	containers on an enable_icc=false network could bypass L2 isolation via L3 hairpin routing through the bridge gateway
+internal-no-wildcard-published-via-gw	#1010	--internal containers could reach an external container's wildcard-published port through their own bridge gateway
+internal-no-wildcard-published-tcp-udp	#1010	--internal containers on Linux could reach wildcard-published TCP and UDP external container ports via their bridge gateway
+icc-off-l3-hairpin-blocked	#213	enable_icc=false allowed L3 hairpin traffic through the bridge gateway on Linux

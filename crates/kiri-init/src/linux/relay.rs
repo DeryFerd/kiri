@@ -2504,6 +2504,8 @@ mod tests {
                 [0; 4],
                 &["kiri0".into(), "kiri1".into(), "kiri2".into()],
                 &internal,
+                &["kiri2".into()],
+                &[],
                 None,
                 net::EGRESS_RELAY_PORT,
                 &[],

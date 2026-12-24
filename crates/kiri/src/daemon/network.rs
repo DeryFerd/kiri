@@ -1042,6 +1042,26 @@ impl Networks {
             .map(|n| (n.subnet, n.prefix))
             .collect()
     }
+
+    /// IPv6 subnets of every `--internal` bridge network with IPv6 enabled.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn internal_subnets6(&self) -> Vec<([u8; 16], u8)> {
+        self.list
+            .iter()
+            .filter(|n| n.internal && !n.bridge.is_empty())
+            .filter_map(|n| n.v6.as_ref().map(|v| (v.subnet, v.prefix)))
+            .collect()
+    }
+
+    /// Bridge interface names of every `--internal` bridge network.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn internal_bridges(&self) -> Vec<String> {
+        self.list
+            .iter()
+            .filter(|n| n.internal && !n.bridge.is_empty())
+            .map(|n| n.bridge.clone())
+            .collect()
+    }
 }
 
 /// The default bridge's subnet, or an error when the whole pool is taken:
@@ -2148,13 +2168,22 @@ mod tests {
     fn internal_subnets_tracks_only_internal_bridge_networks() {
         let (mut n, dir) = nets();
         assert!(n.internal_subnets().is_empty());
-        let open_ipam = parse_ipam(&serde_json::json!({"Config": [{"Subnet": "10.90.0.0/24"}]})).unwrap();
-        let int_ipam = parse_ipam(&serde_json::json!({"Config": [{"Subnet": "10.91.0.0/24"}]})).unwrap();
-        n.create("open-net", Settings { ipam: open_ipam, internal: false, ..Default::default() }).unwrap();
-        n.create("int-net", Settings { ipam: int_ipam, internal: true, ..Default::default() }).unwrap();
+        assert!(n.internal_subnets6().is_empty());
+        assert!(n.internal_bridges().is_empty());
+        let open_ipam = parse_ipam(&serde_json::json!({"Config": [{"Subnet": "10.90.0.0/24"}, {"Subnet": "fd00:90::/64"}]})).unwrap();
+        let int_ipam = parse_ipam(&serde_json::json!({"Config": [{"Subnet": "10.91.0.0/24"}, {"Subnet": "fd00:91::/64"}]})).unwrap();
+        n.create("open-net", Settings { ipam: open_ipam, ipv6: true, internal: false, ..Default::default() }).unwrap();
+        n.create("int-net", Settings { ipam: int_ipam, ipv6: true, internal: true, ..Default::default() }).unwrap();
+        let int_net = n.find("int-net").unwrap();
+        let int_v6 = int_net.v6.as_ref().expect("internal network has ipv6");
+        let int_bridge = int_net.bridge.clone();
         assert_eq!(n.internal_subnets(), vec![([10, 91, 0, 0], 24)]);
+        assert_eq!(n.internal_subnets6(), vec![(int_v6.subnet, int_v6.prefix)]);
+        assert_eq!(n.internal_bridges(), vec![int_bridge]);
         n.remove("int-net").unwrap();
         assert!(n.internal_subnets().is_empty());
+        assert!(n.internal_subnets6().is_empty());
+        assert!(n.internal_bridges().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

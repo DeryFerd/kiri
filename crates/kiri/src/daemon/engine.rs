@@ -3823,7 +3823,15 @@ impl Engine {
         self.memory_min.store(memory_min, std::sync::atomic::Ordering::Relaxed);
         super::ports::set_shared_nat_active(Some(shared_nat));
         super::ports::set_userspace_nat_active(Some(userspace_nat));
-        super::ports::set_internal_subnets(self.lock_networks().internal_subnets());
+        {
+            let nets = self.lock_networks();
+            super::ports::set_internal_subnets(nets.internal_subnets());
+            #[cfg(target_os = "linux")]
+            {
+                super::ports::set_internal_subnets6(nets.internal_subnets6());
+                super::ports::set_internal_bridges(nets.internal_bridges());
+            }
+        }
         let t0 = std::time::Instant::now();
         #[cfg(test)]
         self.boot_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -9080,9 +9088,18 @@ impl Engine {
     }
 
     fn sync_internal_subnets(&self) {
-        let subnets = self.lock_networks().internal_subnets();
+        let nets = self.lock_networks();
+        let subnets = nets.internal_subnets();
+        #[cfg(target_os = "linux")]
+        let (subnets6, bridges) = (nets.internal_subnets6(), nets.internal_bridges());
+        drop(nets);
         if self.awake().is_some() {
             super::ports::set_internal_subnets(subnets);
+            #[cfg(target_os = "linux")]
+            {
+                super::ports::set_internal_subnets6(subnets6);
+                super::ports::set_internal_bridges(bridges);
+            }
         }
     }
 

@@ -713,10 +713,14 @@ pub enum Msg<'a> {
     /// recorded log root after kubelet log rotation (Piece 3l-1). Answered by
     /// `Ack` or `Error`.
     ReopenLog { id: &'a str },
-    /// Daemon → keeper: flush exits kept while detached and resume live exit
+    /// Daemon -> keeper: flush exits kept while detached and resume live exit
     /// reporting after `Attach` + `Inventory` adoption checks complete (Piece 3c-1).
     /// Answered by `Ack`.
     Resume,
+    /// Host -> Linux host agent: record actually-bound published ports (IPv4 and
+    /// IPv6, including userspace-fallback bindings) to drop on `--internal`
+    /// bridge `INPUT` chains. Answered by `Ack` or `Error`.
+    GuardPorts { id: &'a str, specs: &'a str },
     /// Success, for requests with nothing else to say.
     Ack,
 }
@@ -1591,6 +1595,7 @@ pub mod kind {
     pub const NETNS_UNPIN: u16 = 101;
     pub const REOPEN_LOG: u16 = 102;
     pub const RESUME: u16 = 103;
+    pub const GUARD_PORTS: u16 = 104;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2007,6 +2012,10 @@ impl Msg<'_> {
             Msg::NetnsUnpin { pod_id } => frame(out, kind::NETNS_UNPIN, |o| put_str(o, pod_id)),
             Msg::ReopenLog { id } => frame(out, kind::REOPEN_LOG, |o| put_str(o, id)),
             Msg::Resume => frame(out, kind::RESUME, |_| {}),
+            Msg::GuardPorts { id, specs } => frame(out, kind::GUARD_PORTS, |o| {
+                put_str(o, id);
+                put_str(o, specs);
+            }),
             Msg::SetTime(ns) => frame(out, kind::SET_TIME, |o| put_u64(o, ns)),
             Msg::Input { id, data } => frame(out, kind::INPUT, |o| {
                 put_str(o, id);
@@ -2399,6 +2408,7 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
         kind::NETNS_UNPIN => Msg::NetnsUnpin { pod_id: r.str()? },
         kind::REOPEN_LOG => Msg::ReopenLog { id: r.str()? },
         kind::RESUME => Msg::Resume,
+        kind::GUARD_PORTS => Msg::GuardPorts { id: r.str()?, specs: r.str()? },
         kind::SET_TIME => Msg::SetTime(r.u64()?),
         kind::INPUT => Msg::Input { id: r.str()?, data: r.bytes()? },
         kind::CLOSE_STDIN => Msg::CloseStdin { id: r.str()? },

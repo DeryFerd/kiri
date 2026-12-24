@@ -536,7 +536,7 @@ fn rebuild_nat_all() {
         eprintln!("kiri-init: NAT: {e}");
     }
     let nat6 = NAT6.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if (!nat6.0.is_empty() || !nat6.1.is_empty() || has_internal_bridges())
+    if (!nat6.0.is_empty() || !nat6.1.is_empty() || has_internal_bridges() || has_no_icc_bridges())
         && let Err(e) = refresh_nat6(&nat6.0, &nat6.1)
     {
         eprintln!("kiri-init: IPv6 NAT: {e}");
@@ -560,7 +560,7 @@ fn through_firewall(why: firewall::Why) {
         }
         let nat6 = NAT6.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if v6
-            && (!nat6.0.is_empty() || !nat6.1.is_empty() || has_internal_bridges())
+            && (!nat6.0.is_empty() || !nat6.1.is_empty() || has_internal_bridges() || has_no_icc_bridges())
             && let Err(e) = refresh_nat6(&nat6.0, &nat6.1)
         {
             eprintln!("kiri-init: IPv6 NAT: {e}");
@@ -574,20 +574,25 @@ fn through_firewall(why: firewall::Why) {
 static NAT6: std::sync::Mutex<(Vec<([u8; 16], u8)>, Vec<String>)> = std::sync::Mutex::new((Vec::new(), Vec::new()));
 
 /// Rebuilds Kiri's IPv6 table from `subnets`/`bridges`, active `--internal`
-/// bridges, and, in the VM, the loopback redirect and input guard for `HOST_RELAY_PORT`.
+/// and `enable_icc=false` bridges, and, in the VM, the loopback redirect and
+/// input guard for `HOST_RELAY_PORT`.
 fn refresh_nat6(subnets: &[([u8; 16], u8)], bridges: &[String]) -> io::Result<()> {
     let (redirect, dnat) = NAT
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .map_or((false, Vec::new()), |n| (n.redirect, n.dnat.clone()));
-    let internal = internal_bridges_of(&BRIDGE_SUBNETS.lock().unwrap_or_else(|e| e.into_inner()));
+    let (internal, no_icc) = {
+        let subs = BRIDGE_SUBNETS.lock().unwrap_or_else(|e| e.into_inner());
+        (internal_bridges_of(&subs), no_icc_bridges_of(&subs))
+    };
+    let guards = INTERNAL_PORT_GUARDS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if !redirect && !subnets.is_empty() && NO_MASQ4.load(std::sync::atomic::Ordering::Relaxed) {
-        return netlink::install_nat6(&[], bridges, &internal, HOST_RELAY_PORT, redirect, &dnat);
+        return netlink::install_nat6(&[], bridges, &internal, &no_icc, &guards, HOST_RELAY_PORT, redirect, &dnat);
     }
-    match netlink::install_nat6(subnets, bridges, &internal, HOST_RELAY_PORT, redirect, &dnat) {
+    match netlink::install_nat6(subnets, bridges, &internal, &no_icc, &guards, HOST_RELAY_PORT, redirect, &dnat) {
         Err(e) if !redirect && !subnets.is_empty() && e.raw_os_error() == Some(libc::ENOENT) => {
-            netlink::install_nat6(&[], bridges, &internal, HOST_RELAY_PORT, redirect, &dnat)
+            netlink::install_nat6(&[], bridges, &internal, &no_icc, &guards, HOST_RELAY_PORT, redirect, &dnat)
         }
         r => r,
     }
@@ -609,6 +614,7 @@ struct BridgeRecord {
     gw4: Option<[u8; 4]>,
     gw6: Option<[u8; 16]>,
     internal: bool,
+    no_icc: bool,
 }
 
 static NAT: std::sync::Mutex<Option<Nat>> = std::sync::Mutex::new(None);
@@ -616,6 +622,10 @@ static NAT: std::sync::Mutex<Option<Nat>> = std::sync::Mutex::new(None);
 static EGRESS_ROUTES: std::sync::Mutex<Vec<netlink::EgressRule>> = std::sync::Mutex::new(Vec::new());
 /// Active bridges with their IPv4/IPv6 gateways and `--internal` status.
 static BRIDGE_SUBNETS: std::sync::Mutex<Vec<BridgeRecord>> = std::sync::Mutex::new(Vec::new());
+/// Active Linux/WSL host published ports to block on `--internal` bridge `INPUT`
+/// chains, tracked separately from IPv4 kernel DNAT so IPv6-only and
+/// userspace-fallback publications stay guarded too.
+static INTERNAL_PORT_GUARDS: std::sync::Mutex<Vec<netlink::InternalPortGuard>> = std::sync::Mutex::new(Vec::new());
 /// The VM uplink's IPv4 subnet `(network, prefix)`, exempt from egress redirect.
 static UPLINK_SUBNET: std::sync::Mutex<Option<([u8; 4], u8)>> = std::sync::Mutex::new(None);
 /// The kernel has no nft_fib_ipv4 (`fib daddr type local`): ports
@@ -639,6 +649,10 @@ fn has_internal_bridges() -> bool {
     BRIDGE_SUBNETS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r.internal)
 }
 
+fn has_no_icc_bridges() -> bool {
+    BRIDGE_SUBNETS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r.no_icc)
+}
+
 fn masq4_subnets(records: &[BridgeRecord]) -> Vec<([u8; 4], u8)> {
     records.iter().filter(|r| !r.internal).filter_map(|r| r.subnet4).collect()
 }
@@ -649,6 +663,12 @@ fn internal_bridges_of(records: &[BridgeRecord]) -> Vec<netlink::InternalBridge>
         .filter(|r| r.internal)
         .map(|r| netlink::InternalBridge { name: r.name.clone(), gw4: r.gw4, gw6: r.gw6 })
         .collect()
+}
+
+fn no_icc_bridges_of(records: &[BridgeRecord]) -> Vec<String> {
+    let mut out: Vec<String> = records.iter().filter(|r| r.no_icc).map(|r| r.name.clone()).collect();
+    out.sort();
+    out
 }
 
 fn egress_skip_from(uplink: Option<([u8; 4], u8)>, records: &[BridgeRecord]) -> Vec<([u8; 4], u8)> {
@@ -800,12 +820,14 @@ fn install_nat(nat: Nat) -> io::Result<()> {
     let skip = if !has_active_egress(&egress) { Vec::new() } else { egress_skip_subnets() };
     let any_addr = nat.dnat.iter().any(|d| d.host_ip == [0; 4]);
     let wsl_host = (!nat.redirect && is_wsl()).then_some(WSL_HOST_ADDR);
-    let (internal, bridge_subnets) = {
+    let (internal, no_icc, bridge_subnets) = {
         let subs = BRIDGE_SUBNETS.lock().unwrap_or_else(|e| e.into_inner());
         let internal = internal_bridges_of(&subs);
+        let no_icc = no_icc_bridges_of(&subs);
         let masq = if nat.redirect { Vec::new() } else { masq4_subnets(&subs) };
-        (internal, masq)
+        (internal, no_icc, masq)
     };
+    let guards = INTERNAL_PORT_GUARDS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let allow_prerouting_dnat = nat.redirect || !firewall::forwarding_blocked();
     let attempt = || {
         install_nat_with_fallbacks(
@@ -828,6 +850,8 @@ fn install_nat(nat: Nat) -> io::Result<()> {
                     nat.gateway,
                     &bridges,
                     &internal,
+                    &no_icc,
+                    &guards,
                     local,
                     EGRESS_RELAY_PORT,
                     &egress,
@@ -859,9 +883,11 @@ fn install_nat(nat: Nat) -> io::Result<()> {
             }
             let _ = install_tproxy_routing();
         }
-        if redirect || !internal.is_empty() {
+        if redirect || !internal.is_empty() || !no_icc.is_empty() {
             let nat6 = NAT6.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let _ = refresh_nat6(&nat6.0, &nat6.1);
+            if let Err(e) = refresh_nat6(&nat6.0, &nat6.1) {
+                eprintln!("kiri-init: IPv6 NAT: {e}");
+            }
         }
     }
     r
@@ -987,6 +1013,32 @@ pub fn publish(dnat: &[netlink::Dnat]) -> io::Result<()> {
         return Err(io::Error::other("kernel forwarding is blocked by host firewall"));
     }
     install_nat(Nat { uplink: index, redirect: false, dnat: dnat.to_vec(), gateway: [0; 4] })
+}
+
+/// Linux host: updates the set of actually-bound published ports to drop on
+/// `--internal` bridge `INPUT` chains (works even when host firewall `FORWARD`
+/// blocks kernel DNAT, and tracks IPv4 and IPv6 independently).
+pub fn set_internal_port_guards(guards: Vec<netlink::InternalPortGuard>) -> io::Result<()> {
+    let has_v6_guard = guards.iter().any(|g| matches!(g, netlink::InternalPortGuard::V6 { .. }));
+    let prev = std::mem::replace(&mut *INTERNAL_PORT_GUARDS.lock().unwrap_or_else(|e| e.into_inner()), guards);
+    if let Err(e) = refresh_nat() {
+        *INTERNAL_PORT_GUARDS.lock().unwrap_or_else(|e| e.into_inner()) = prev;
+        return Err(e);
+    }
+    let has_v6_internal = BRIDGE_SUBNETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|r| r.internal && r.gw6.is_some());
+    if has_v6_internal && (has_v6_guard || prev.iter().any(|g| matches!(g, netlink::InternalPortGuard::V6 { .. }))) {
+        let nat6 = NAT6.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Err(e) = refresh_nat6(&nat6.0, &nat6.1) {
+            *INTERNAL_PORT_GUARDS.lock().unwrap_or_else(|e| e.into_inner()) = prev;
+            let _ = refresh_nat();
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// Linux host: updates Kiri's nftables table after unpublishing a container's
@@ -1291,13 +1343,22 @@ fn mac_of(name: &str) -> io::Result<[u8; 6]> {
 /// The IPv6 gateway and prefix a bridge has, if its network has IPv6.
 type Bridge6 = Option<([u8; 16], u8)>;
 
-/// Bridges that exist so far: name → (index, gateway (none when
-/// IPv6-only or isolated), prefix, IPv6, internal), plus a persistent host
+/// Cached state of an active bridge in [`Bridges`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BridgeEntry {
+    index: i32,
+    gateway: Option<[u8; 4]>,
+    prefix: u8,
+    v6: Bridge6,
+    internal: bool,
+    no_icc: bool,
+}
+
+/// Bridges that exist so far: name -> [`BridgeEntry`], plus a persistent host
 /// `NETLINK_ROUTE` socket.
 #[derive(Default)]
 pub struct Bridges {
-    #[allow(clippy::type_complexity)]
-    made: HashMap<String, (i32, Option<[u8; 4]>, u8, Bridge6, bool)>,
+    made: HashMap<String, BridgeEntry>,
     route: Option<Netlink>,
 }
 
@@ -1309,19 +1370,18 @@ enum BridgePlan {
     /// Already up with the same IPv4 gateway/prefix; add IPv6 in place so
     /// existing sockets and containers on the bridge are not disrupted.
     AddV6(i32),
-    /// A different subnet or internal flag took the bridge name: tear down and recreate.
+    /// A different subnet, internal, or ICC policy took the bridge name: tear down and recreate.
     Recreate,
     /// Not created yet.
     Create,
 }
 
-#[allow(clippy::type_complexity)]
-fn nat6_inputs(made: &HashMap<String, (i32, Option<[u8; 4]>, u8, Bridge6, bool)>) -> (Vec<([u8; 16], u8)>, Vec<String>) {
+fn nat6_inputs(made: &HashMap<String, BridgeEntry>) -> (Vec<([u8; 16], u8)>, Vec<String>) {
     let mut subnets: Vec<([u8; 16], u8)> = Vec::new();
     let mut names: Vec<String> = Vec::new();
-    for (name, &(.., b6, internal)) in made {
-        if let Some((g, p)) = b6 {
-            if !internal {
+    for (name, e) in made {
+        if let Some((g, p)) = e.v6 {
+            if !e.internal {
                 subnets.push((Ip6 { ip: g, prefix: p, gateway: g }.subnet(), p));
             }
             names.push(name.clone());
@@ -1341,18 +1401,18 @@ impl Bridges {
 
     /// Whether `name` currently exists with an IPv6 subnet configured.
     pub fn has_ipv6(&self, name: &str) -> bool {
-        matches!(self.made.get(name), Some((_, _, _, Some(_), _)))
+        self.made.get(name).is_some_and(|e| e.v6.is_some())
     }
 
-    fn plan(&self, name: &str, gateway: Option<[u8; 4]>, prefix: u8, want6: Bridge6, internal: bool) -> BridgePlan {
+    fn plan(&self, name: &str, gateway: Option<[u8; 4]>, prefix: u8, want6: Bridge6, internal: bool, no_icc: bool) -> BridgePlan {
         match self.made.get(name) {
-            Some(&(i, g, p, b6, int)) if (g, p, int) == (gateway, prefix, internal) => match (b6, want6) {
-                (None, None) => BridgePlan::Reuse(i),
-                (None, Some(_)) => BridgePlan::AddV6(i),
+            Some(e) if (e.gateway, e.prefix, e.internal, e.no_icc) == (gateway, prefix, internal, no_icc) => match (e.v6, want6) {
+                (None, None) => BridgePlan::Reuse(e.index),
+                (None, Some(_)) => BridgePlan::AddV6(e.index),
                 // Already has IPv6 (e.g. a later container with IPv6 disabled,
                 // or a host-network caller that only needs IPv4): keep it.
-                (Some(_), None) => BridgePlan::Reuse(i),
-                (Some(a), Some(b)) if a == b => BridgePlan::Reuse(i),
+                (Some(_), None) => BridgePlan::Reuse(e.index),
+                (Some(a), Some(b)) if a == b => BridgePlan::Reuse(e.index),
                 (Some(_), Some(_)) => BridgePlan::Recreate,
             },
             Some(_) => BridgePlan::Recreate,
@@ -1361,41 +1421,42 @@ impl Bridges {
     }
 
     pub fn ensure(&mut self, name: &str, gateway: Option<[u8; 4]>, prefix: u8, v6: Option<Ip6>) -> io::Result<i32> {
-        self.ensure_with(name, gateway, prefix, v6, false)
+        self.ensure_with(name, gateway, prefix, v6, false, false)
     }
 
     /// Creates the bridge (once) with its gateway address (and IPv6 one)
     /// and brings it up, with its rules in Kiri's tables. All or nothing: on
     /// an error the bridge is gone again and not recorded, so the next
     /// container tries afresh rather than starting with half the rules.
-    pub fn ensure_with(&mut self, name: &str, gateway: Option<[u8; 4]>, prefix: u8, v6: Option<Ip6>, internal: bool) -> io::Result<i32> {
+    pub fn ensure_with(&mut self, name: &str, gateway: Option<[u8; 4]>, prefix: u8, v6: Option<Ip6>, internal: bool, no_icc: bool) -> io::Result<i32> {
         let want6 = v6.map(|v| (v.gateway, v.prefix));
-        match self.plan(name, gateway, prefix, want6, internal) {
+        match self.plan(name, gateway, prefix, want6, internal, no_icc) {
             BridgePlan::Reuse(i) => return Ok(i),
-            BridgePlan::AddV6(i) => return self.add_v6(name, i, gateway, prefix, v6.expect("AddV6 requires v6"), internal),
+            BridgePlan::AddV6(i) => return self.add_v6(name, i, gateway, prefix, v6.expect("AddV6 requires v6"), internal, no_icc),
             // The network was removed and its bridge name reused for one
-            // with another subnet or internal setting: start the bridge afresh.
+            // with another subnet, internal, or ICC setting: start the bridge afresh.
             BridgePlan::Recreate => self.remove(name),
             BridgePlan::Create => {}
         }
         let mut created = false;
-        let r = self.bring_up(name, gateway, prefix, v6, internal, &mut created);
+        let r = self.bring_up(name, gateway, prefix, v6, internal, no_icc, &mut created);
         if r.is_err() {
             if created && let Ok(mut nl) = Netlink::open(libc::NETLINK_ROUTE) {
                 let _ = netlink::delete_link(&mut nl, name);
             }
             MADE_BRIDGES.lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m != name);
             BRIDGE_SUBNETS.lock().unwrap_or_else(|e| e.into_inner()).retain(|r| r.name != name);
-            let had6 = matches!(self.made.remove(name), Some((_, _, _, Some(_), _)));
+            let had6 = self.made.remove(name).is_some_and(|e| e.v6.is_some());
             let _ = refresh_nat();
-            if had6 || internal {
+            if had6 || internal || no_icc {
                 let _ = self.update_v6(None);
             }
         }
         r
     }
 
-    fn add_v6(&mut self, name: &str, index: i32, gateway: Option<[u8; 4]>, prefix: u8, v: Ip6, internal: bool) -> io::Result<i32> {
+    #[allow(clippy::too_many_arguments)]
+    fn add_v6(&mut self, name: &str, index: i32, gateway: Option<[u8; 4]>, prefix: u8, v: Ip6, internal: bool, no_icc: bool) -> io::Result<i32> {
         let _ = sys::write_file(&format!("/proc/sys/net/ipv6/conf/{name}/disable_ipv6"), "0");
         let mut nl = Netlink::open(libc::NETLINK_ROUTE)?;
         netlink::add_address6(&mut nl, index, v.gateway, v.prefix)?;
@@ -1405,15 +1466,16 @@ impl Bridges {
                 rec.gw6 = Some(v.gateway);
             }
         }
-        self.made.insert(name.to_owned(), (index, gateway, prefix, Some((v.gateway, v.prefix)), internal));
+        self.made.insert(name.to_owned(), BridgeEntry { index, gateway, prefix, v6: Some((v.gateway, v.prefix)), internal, no_icc });
         if let Err(e) = self.update_v6((!internal).then_some(v)) {
-            self.made.insert(name.to_owned(), (index, gateway, prefix, None, internal));
+            self.made.insert(name.to_owned(), BridgeEntry { index, gateway, prefix, v6: None, internal, no_icc });
             return Err(e);
         }
         Ok(index)
     }
 
-    fn bring_up(&mut self, name: &str, gateway: Option<[u8; 4]>, prefix: u8, v6: Option<Ip6>, internal: bool, created: &mut bool) -> io::Result<i32> {
+    #[allow(clippy::too_many_arguments)]
+    fn bring_up(&mut self, name: &str, gateway: Option<[u8; 4]>, prefix: u8, v6: Option<Ip6>, internal: bool, no_icc: bool, created: &mut bool) -> io::Result<i32> {
         let mut nl = Netlink::open(libc::NETLINK_ROUTE)?;
         *created = netlink::create_bridge(&mut nl, name)?;
         let mut made = MADE_BRIDGES.lock().unwrap_or_else(|e| e.into_inner());
@@ -1430,6 +1492,7 @@ impl Bridges {
                 gw4: gateway,
                 gw6: v6.map(|v| v.gateway),
                 internal,
+                no_icc,
             });
         }
         let index = netlink::index_of(name)?;
@@ -1460,8 +1523,8 @@ impl Bridges {
         }
         // The forward filter's rule for this bridge.
         refresh_nat()?;
-        self.made.insert(name.to_owned(), (index, gateway, prefix, v6.map(|v| (v.gateway, v.prefix)), internal));
-        if (v6.is_some() || internal)
+        self.made.insert(name.to_owned(), BridgeEntry { index, gateway, prefix, v6: v6.map(|v| (v.gateway, v.prefix)), internal, no_icc });
+        if (v6.is_some() || internal || no_icc)
             && let Err(e) = self.update_v6(v6.filter(|_| !internal))
             && v6.is_some()
         {
@@ -1482,7 +1545,7 @@ impl Bridges {
         if let Err(e) = refresh_nat() {
             eprintln!("kiri-init: NAT: {e}");
         }
-        if matches!(removed, Some((_, _, _, Some(_), _)) | Some((.., true)))
+        if removed.is_some_and(|e| e.v6.is_some() || e.internal || e.no_icc)
             && let Err(e) = self.update_v6(None)
         {
             eprintln!("kiri-init: IPv6 NAT: {e}");
@@ -1567,6 +1630,7 @@ pub fn remove_host_network(preserve_ipv6_forwarding: bool) {
     }
     let names = std::mem::take(&mut *MADE_BRIDGES.lock().unwrap_or_else(|e| e.into_inner()));
     BRIDGE_SUBNETS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    INTERNAL_PORT_GUARDS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     EGRESS_ROUTES.lock().unwrap_or_else(|e| e.into_inner()).clear();
     if let Ok(mut nl) = Netlink::open(libc::NETLINK_ROUTE) {
         for name in names {
@@ -1576,7 +1640,7 @@ pub fn remove_host_network(preserve_ipv6_forwarding: bool) {
     if let Err(e) = netlink::remove_nat() {
         eprintln!("kiri-init: removing the nftables table: {e}");
     }
-    let _ = netlink::install_nat6(&[], &[], &[], HOST_RELAY_PORT, false, &[]);
+    let _ = netlink::install_nat6(&[], &[], &[], &[], &[], HOST_RELAY_PORT, false, &[]);
     if NO_MASQ4.load(std::sync::atomic::Ordering::Relaxed) {
         let _ = firewall::sync_nat_masquerade(&[]);
     }
@@ -1638,7 +1702,7 @@ fn attach_with_ns(
 ) -> io::Result<()> {
     let Plug { internal, no_ipv4, no_icc, .. } = plug;
     let mac = Some(mac.unwrap_or_else(|| mac_for(ip)));
-    let bridge_index = bridges.ensure_with(bridge, plug.bridge_has_ipv4().then_some(gateway), prefix, v6, internal)?;
+    let bridge_index = bridges.ensure_with(bridge, plug.bridge_has_ipv4().then_some(gateway), prefix, v6, internal, no_icc)?;
     let opened_ns;
     let netns = match netns_fd {
         Some(f) => f,
@@ -1836,10 +1900,10 @@ mod tests {
         let gw6_ext = [0xfd, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
         let gw6_int = [0xfd, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
         let records = vec![
-            BridgeRecord { name: "kiri0".into(), subnet4: Some(([172, 17, 0, 0], 16)), gw4: Some([172, 17, 0, 1]), gw6: Some(gw6_ext), internal: false },
-            BridgeRecord { name: "kiri1".into(), subnet4: Some(([172, 18, 0, 0], 16)), gw4: Some([172, 18, 0, 1]), gw6: None, internal: true },
-            BridgeRecord { name: "kiri2".into(), subnet4: None, gw4: None, gw6: None, internal: true },
-            BridgeRecord { name: "kiri3".into(), subnet4: None, gw4: None, gw6: Some(gw6_int), internal: true },
+            BridgeRecord { name: "kiri0".into(), subnet4: Some(([172, 17, 0, 0], 16)), gw4: Some([172, 17, 0, 1]), gw6: Some(gw6_ext), internal: false, no_icc: false },
+            BridgeRecord { name: "kiri1".into(), subnet4: Some(([172, 18, 0, 0], 16)), gw4: Some([172, 18, 0, 1]), gw6: None, internal: true, no_icc: false },
+            BridgeRecord { name: "kiri2".into(), subnet4: None, gw4: None, gw6: None, internal: true, no_icc: true },
+            BridgeRecord { name: "kiri3".into(), subnet4: None, gw4: None, gw6: Some(gw6_int), internal: true, no_icc: false },
         ];
         assert_eq!(masq4_subnets(&records), vec![([172, 17, 0, 0], 16)], "internal subnets are never masqueraded in IPv4");
         assert_eq!(
@@ -1850,12 +1914,13 @@ mod tests {
                 netlink::InternalBridge { name: "kiri3".into(), gw4: None, gw6: Some(gw6_int) },
             ]
         );
+        assert_eq!(no_icc_bridges_of(&records), vec!["kiri2".to_owned()]);
         let skip = egress_skip_from(Some(([192, 168, 64, 0], 24)), &records);
         assert!(skip.contains(&([172, 17, 0, 0], 16)) && skip.contains(&([172, 18, 0, 0], 16)));
 
         let mut made = HashMap::new();
-        made.insert("kiri0".into(), (10, Some([172, 17, 0, 1]), 16, Some((gw6_ext, 64)), false));
-        made.insert("kiri3".into(), (13, None, 64, Some((gw6_int, 64)), true));
+        made.insert("kiri0".into(), BridgeEntry { index: 10, gateway: Some([172, 17, 0, 1]), prefix: 16, v6: Some((gw6_ext, 64)), internal: false, no_icc: false });
+        made.insert("kiri3".into(), BridgeEntry { index: 13, gateway: None, prefix: 64, v6: Some((gw6_int, 64)), internal: true, no_icc: false });
         let (subnets6, names6) = nat6_inputs(&made);
         assert_eq!(subnets6.len(), 1, "internal IPv6 subnets are never masqueraded");
         assert_eq!((subnets6[0].0[2], subnets6[0].1), (1, 64));
@@ -1920,25 +1985,26 @@ mod tests {
         let v6 = Ip6 { ip: gw6, prefix: 64, gateway: gw6 };
 
         let mut bridges = Bridges::default();
-        assert_eq!(bridges.plan("kiri0", Some(gw4), 16, None, false), BridgePlan::Create);
+        assert_eq!(bridges.plan("kiri0", Some(gw4), 16, None, false, false), BridgePlan::Create);
 
         // Once kiri0 is brought up IPv4-only (e.g. by host-network DNS on a fresh VM),
         // a repeat ensure reuses it without touching netlink, and a later IPv6 attach
         // upgrades it in place rather than tearing it down.
-        bridges.made.insert("kiri0".into(), (42, Some(gw4), 16, None, false));
+        bridges.made.insert("kiri0".into(), BridgeEntry { index: 42, gateway: Some(gw4), prefix: 16, v6: None, internal: false, no_icc: false });
         assert_eq!(bridges.ensure("kiri0", Some(gw4), 16, None).unwrap(), 42);
-        assert_eq!(bridges.plan("kiri0", Some(gw4), 16, Some((gw6, 64)), false), BridgePlan::AddV6(42));
-        assert_eq!(bridges.plan("kiri0", Some([172, 18, 0, 1]), 16, None, false), BridgePlan::Recreate);
-        assert_eq!(bridges.plan("kiri0", Some(gw4), 24, None, false), BridgePlan::Recreate);
-        assert_eq!(bridges.plan("kiri0", None, 16, Some((gw6, 64)), false), BridgePlan::Recreate);
-        assert_eq!(bridges.plan("kiri0", Some(gw4), 16, None, true), BridgePlan::Recreate, "switching internal flag recreates bridge");
+        assert_eq!(bridges.plan("kiri0", Some(gw4), 16, Some((gw6, 64)), false, false), BridgePlan::AddV6(42));
+        assert_eq!(bridges.plan("kiri0", Some([172, 18, 0, 1]), 16, None, false, false), BridgePlan::Recreate);
+        assert_eq!(bridges.plan("kiri0", Some(gw4), 24, None, false, false), BridgePlan::Recreate);
+        assert_eq!(bridges.plan("kiri0", None, 16, Some((gw6, 64)), false, false), BridgePlan::Recreate);
+        assert_eq!(bridges.plan("kiri0", Some(gw4), 16, None, true, false), BridgePlan::Recreate, "switching internal flag recreates bridge");
+        assert_eq!(bridges.plan("kiri0", Some(gw4), 16, None, false, true), BridgePlan::Recreate, "switching no_icc flag recreates bridge");
 
         // Once IPv6 is configured on kiri0, both matching IPv6 callers and IPv4-only
         // callers reuse the existing bridge; a different IPv6 subnet recreates it.
-        bridges.made.insert("kiri0".into(), (42, Some(gw4), 16, Some((gw6, 64)), false));
+        bridges.made.insert("kiri0".into(), BridgeEntry { index: 42, gateway: Some(gw4), prefix: 16, v6: Some((gw6, 64)), internal: false, no_icc: false });
         assert_eq!(bridges.ensure("kiri0", Some(gw4), 16, Some(v6)).unwrap(), 42);
         assert_eq!(bridges.ensure("kiri0", Some(gw4), 16, None).unwrap(), 42);
-        assert_eq!(bridges.plan("kiri0", Some(gw4), 16, Some((other6, 64)), false), BridgePlan::Recreate);
+        assert_eq!(bridges.plan("kiri0", Some(gw4), 16, Some((other6, 64)), false, false), BridgePlan::Recreate);
     }
 
     fn test_dhcp() -> Dhcp {

@@ -980,6 +980,13 @@ $D run -d --name isoweb --network isonet nginx:alpine >/dev/null
 nginx_up isoweb
 gw_of() { $D network inspect "$1" -f '{{range .IPAM.Config}}{{.Gateway}}{{end}}'; }
 t isolated-plain-internal-reaches-host "reached" $D run --rm --network plainint alpine sh -c "nc -z -w 3 $(gw_of plainint) 18997 && echo reached || echo unreached"
+# A plain --internal container must NOT reach another container's wildcard-published
+# host port through its own bridge gateway.
+$D rm -f isoextpub >/dev/null 2>&1
+$D run -d --name isoextpub -p 18998:80 nginx:alpine >/dev/null
+nginx_up isoextpub
+t internal-no-wildcard-published-via-gw "ready-blocked" bash -c "for _ in \$(seq 30); do curl -sf -m 1 http://127.0.0.1:18998 >/dev/null 2>&1 && break; sleep 0.2; done; curl -sf -m 2 http://127.0.0.1:18998 >/dev/null 2>&1 || { echo host-unready; exit 1; }; res=\$($D run --rm --network plainint alpine sh -c 'nc -z -w 2 $(gw_of plainint) 18998 && echo reached || echo blocked'); echo \"ready-\$res\""
+$D rm -f isoextpub >/dev/null
 t isolated-host-unreached "unreached" $D run --rm --network isonet alpine sh -c "nc -z -w 3 $(gw_of isonet) 18997 && echo reached || echo unreached"
 t isolated-names "Welcome to nginx" $D run --rm --network isonet alpine wget -qO- -T 5 http://isoweb
 t isolated-resolver "nameserver 127.0.0.11" $D run --rm --network isonet alpine grep nameserver /etc/resolv.conf
@@ -1013,6 +1020,9 @@ t icc-off-names "$(ipon noiccweb noicc)" $D run --rm --network noicc alpine sh -
 $D run -d --name noiccjoin alpine sleep 300 >/dev/null
 $D network connect noicc noiccjoin
 t icc-off-connect-no-peer "blocked" $D exec noiccjoin sh -c "wget -qO- -T 3 http://$(ipon noiccweb noicc) >/dev/null 2>&1 && echo reached || echo blocked"
+# Both endpoints route via the bridge gateway so L2 bridge-port isolation alone
+# does not block the return path; L3 hairpin drop in nftables must block it.
+t icc-off-no-l3-hairpin "blocked" bash -c "$D rm -f noicchp-srv noicchp-cli >/dev/null 2>&1; gw=$(gw_of noicc); $D run -d --name noicchp-srv --network noicc --cap-add NET_ADMIN nginx:alpine >/dev/null && $D run -d --name noicchp-cli --network noicc --cap-add NET_ADMIN alpine sleep 60 >/dev/null && for _ in \$(seq 30); do $D exec noicchp-srv wget -qO- -T 1 http://127.0.0.1 >/dev/null 2>&1 && break; sleep 0.2; done && $D exec noicchp-srv wget -qO- -T 1 http://127.0.0.1 >/dev/null 2>&1 && sip=\$($D inspect -f '{{(index .NetworkSettings.Networks \"noicc\").IPAddress}}' noicchp-srv) && cip=\$($D inspect -f '{{(index .NetworkSettings.Networks \"noicc\").IPAddress}}' noicchp-cli) && [ -n \"\$sip\" ] && [ -n \"\$cip\" ] && $D exec noicchp-srv sh -c \"ip route replace \$cip/32 via \$gw dev eth0\" && $D exec noicchp-cli sh -c \"ip route replace \$sip/32 via \$gw dev eth0\" && $D exec noicchp-cli sh -c \"wget -qO- -T 3 http://\$sip >/dev/null 2>&1 && echo reached || echo blocked\" || echo setup-failed; $D rm -f noicchp-srv noicchp-cli >/dev/null 2>&1"
 t icc-off-bad-value "invalid value \"no\" for the network option com.docker.network.bridge.enable_icc" $D network create -o com.docker.network.bridge.enable_icc=no noiccbad
 $D rm -f noiccweb noiccjoin >/dev/null; $D network rm noicc >/dev/null
 # com.docker.network.bridge.host_binding_ipv4 default host bind IP (#985).
