@@ -921,7 +921,7 @@ pub fn spawn_with_rootfs(
             cg
         }
         Some(parent) => {
-            let parent_dir = super::ensure_cgroup_parent(&paths.cgroup_root, parent)?;
+            let parent_dir = ensure_cgroup_parent_retry(&paths.cgroup_root, parent)?;
             let cg = parent_dir.join(spec.id);
             if paths.record_extra_cgroups {
                 if let Some(data_root) = paths.containers.parent() {
@@ -947,28 +947,51 @@ pub fn spawn_with_rootfs(
         undo_now(&undo, remove);
         e
     };
-    if !is_systemd_scope {
-        // A previous run may have left sub-cgroups (Kubernetes, Docker in
-        // Docker make them); its cgroup would then refuse processes.
-        remove_cgroup(&cgroup);
-        if host.cgroup_parent.is_none() && !paths.cgroup.is_dir() {
-            super::containers_cgroup(&paths.cgroup);
-        }
-        let _ = fs::create_dir(&cgroup);
-    }
-    if spec.limits != kiri_proto::Limits::default() {
+    let setup_cgroup = || -> io::Result<fs::File> {
         let mut limits = spec.limits;
         if is_systemd_scope && limits.pids_max > 0 {
             // The scope bootstrap helper still occupies 1 PID slot until after
             // clone3 returns; the daemon writes the exact pids.max once it exits.
             limits.pids_max = limits.pids_max.saturating_add(1);
         }
-        super::cgroup::apply_limits(&cgroup, &limits).map_err(cleanup)?;
-    }
-    if !host.cgroup_unified.is_empty() {
-        super::cgroup::apply_unified(&cgroup, &host.cgroup_unified).map_err(cleanup)?;
-    }
-    let cgroup_fd = fs::File::open(&cgroup).map_err(cleanup)?;
+        let max_passes = if is_systemd_scope { 1 } else { 3 };
+        let mut last_err = None;
+        for pass in 0..max_passes {
+            if pass > 0 {
+                std::thread::sleep(std::time::Duration::from_millis((pass as u64) * 5));
+            }
+            let fd = prepare_container_cgroup(&cgroup, is_systemd_scope, || match host.cgroup_parent.as_deref() {
+                None => {
+                    super::containers_cgroup(&paths.cgroup);
+                    Ok(())
+                }
+                Some(parent) => super::ensure_cgroup_parent(&paths.cgroup_root, parent)
+                    .map(|_| ())
+                    .map_err(|e| io::Error::new(e.kind(), format!("prepare cgroup parent {parent}: {e}"))),
+            })?;
+            if spec.limits != kiri_proto::Limits::default() {
+                if let Err(e) = super::cgroup::apply_limits(&cgroup, &limits) {
+                    if !is_systemd_scope && is_cgroup_vanished_err(&e) {
+                        last_err = Some(e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+            if !host.cgroup_unified.is_empty() {
+                if let Err(e) = super::cgroup::apply_unified(&cgroup, &host.cgroup_unified) {
+                    if !is_systemd_scope && is_cgroup_vanished_err(&e) {
+                        last_err = Some(e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+            return Ok(fd);
+        }
+        Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("cgroup {}: vanished", cgroup.display()))))
+    };
+    let mut cgroup_fd = setup_cgroup().map_err(cleanup)?;
     if spec.flags & run_flags::NET_HOST != 0 && host.sysctls.iter().any(|s| s.ns == super::hostopts::Ns::Net) {
         return Err(cleanup(io::Error::new(io::ErrorKind::InvalidInput, "net.* sysctls are not allowed in the host network namespace")));
     }
@@ -1288,7 +1311,28 @@ pub fn spawn_with_rootfs(
     // Worked out here, so the child's first step allocates nothing.
     let close_first = sys::close_ranges(&child_fds(&prepared, &child_io));
     // SAFETY: the agent is single-threaded, as clone3 without CLONE_VM needs.
-    let cloned = unsafe { sys::clone3_pidfd(&mut args) };
+    let mut cloned = unsafe { sys::clone3_pidfd(&mut args) };
+    if let Err(ref e) = cloned
+        && !is_systemd_scope
+        && is_cgroup_vanished_err(e)
+    {
+        // Systemd may have asynchronously pruned the empty cgroup directory
+        // between `setup_cgroup` and `clone3(CLONE_INTO_CGROUP)` (#1590).
+        // No child was created on `Err`, so recreate the cgroup, re-apply
+        // limits and device rules, and retry `clone3` once.
+        drop(cgroup_fd);
+        cgroup_fd = setup_cgroup().map_err(cleanup)?;
+        if !privileged && device_filtered {
+            if let Err(de) = super::devices::restrict(cgroup_fd.as_raw_fd(), &device_rules) {
+                eprintln!("kiri: device filter unavailable on cgroup retry, keeping CAP_MKNOD dropped: {de}");
+                prepared.caps &= !(1 << super::devices::CAP_MKNOD);
+                prepared.nodev_root = true;
+            }
+        }
+        args.cgroup = cgroup_fd.as_raw_fd() as u64;
+        // SAFETY: still single-threaded; `args` points at the freshly opened cgroup fd.
+        cloned = unsafe { sys::clone3_pidfd(&mut args) };
+    }
     if let Ok(c) = &cloned
         && c.pid == 0
     {
@@ -2283,11 +2327,144 @@ fn remove_subcgroups(dir: &std::path::Path) {
     }
 }
 
+/// True when an error indicates the cgroup directory was concurrently removed
+/// (for example by systemd's empty-cgroup reaper returning `ENOENT` on path
+/// ops or `ENODEV` on `clone3(CLONE_INTO_CGROUP)`).
+fn is_cgroup_vanished_err(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::NotFound
+        || matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENODEV))
+        || e.to_string().contains(&format!("os error {}", libc::ENODEV))
+}
+
+/// Ensures a custom `cgroup_parent` exists, retrying transient `ENOENT`/`EBUSY`
+/// races from concurrent parent pruning and wrapping any failure with the
+/// parent path (#1590).
+fn ensure_cgroup_parent_retry(cgroup_root: &Path, parent: &str) -> io::Result<PathBuf> {
+    let mut last_err = None;
+    for attempt in 0..4 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis((attempt as u64) * 5));
+        }
+        match super::ensure_cgroup_parent(cgroup_root, parent) {
+            Ok(dir) => return Ok(dir),
+            Err(e) if e.kind() == io::ErrorKind::NotFound || matches!(e.raw_os_error(), Some(libc::EBUSY | libc::EAGAIN)) => {
+                last_err = Some(io::Error::new(e.kind(), format!("prepare cgroup parent {parent}: {e}")));
+            }
+            Err(e) => {
+                return Err(io::Error::new(e.kind(), format!("prepare cgroup parent {parent}: {e}")));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("prepare cgroup parent {parent}: directory vanished"),
+        )
+    }))
+}
+
+/// Creates (unless managed as a systemd `.scope`) and opens a container's
+/// cgroup directory as an `O_DIRECTORY` descriptor.
+///
+/// On systemd 259+ hosts, stopping a container empties `kiri.service/kiri` and
+/// systemd may asynchronously prune that empty parent right between the
+/// existence check, `mkdir`, and `open` of an immediate `docker restart` or
+/// `docker stop && docker start` (#1590). Retrying parent recreation on
+/// `ENOENT`/`EBUSY`/`EAGAIN` closes the race, and never swallowing `create_dir`
+/// failures preserves the real path and errno if creation genuinely fails.
+fn prepare_container_cgroup(
+    cgroup: &Path,
+    is_systemd_scope: bool,
+    recreate_parent: impl Fn() -> io::Result<()>,
+) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let open_dir = |p: &Path| {
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(p)
+    };
+    let retryable_parent_err = |e: &io::Error| {
+        e.kind() == io::ErrorKind::NotFound || matches!(e.raw_os_error(), Some(libc::EBUSY | libc::EAGAIN))
+    };
+    if is_systemd_scope {
+        return open_dir(cgroup)
+            .map_err(|e| io::Error::new(e.kind(), format!("open cgroup {}: {e}", cgroup.display())));
+    }
+    // A previous run may have left sub-cgroups (Kubernetes, Docker in
+    // Docker make them); its cgroup would then refuse processes.
+    remove_cgroup(cgroup);
+    const MAX_ATTEMPTS: usize = 8;
+    let mut last_err = None;
+    for attempt in 0..MAX_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis((attempt as u64) * 5));
+        }
+        if cgroup.parent().is_some_and(|p| !p.is_dir()) {
+            if let Err(e) = recreate_parent() {
+                let wrapped = io::Error::new(e.kind(), format!("create cgroup {}: {e}", cgroup.display()));
+                if retryable_parent_err(&e) {
+                    last_err = Some(wrapped);
+                    continue;
+                }
+                return Err(wrapped);
+            }
+        }
+        match fs::create_dir(cgroup) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                last_err = Some(io::Error::new(e.kind(), format!("create cgroup {}: {e}", cgroup.display())));
+                if let Err(pe) = recreate_parent() {
+                    let wrapped = io::Error::new(pe.kind(), format!("create cgroup {}: {pe}", cgroup.display()));
+                    if !retryable_parent_err(&pe) {
+                        return Err(wrapped);
+                    }
+                    last_err = Some(wrapped);
+                }
+                continue;
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EBUSY | libc::EAGAIN)) => {
+                last_err = Some(io::Error::new(e.kind(), format!("create cgroup {}: {e}", cgroup.display())));
+                remove_cgroup(cgroup);
+                continue;
+            }
+            Err(e) => {
+                return Err(io::Error::new(e.kind(), format!("create cgroup {}: {e}", cgroup.display())));
+            }
+        }
+        match open_dir(cgroup) {
+            Ok(f) => return Ok(f),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                last_err = Some(io::Error::new(e.kind(), format!("open cgroup {}: {e}", cgroup.display())));
+                if let Err(pe) = recreate_parent() {
+                    let wrapped = io::Error::new(pe.kind(), format!("open cgroup {}: {pe}", cgroup.display()));
+                    if !retryable_parent_err(&pe) {
+                        return Err(wrapped);
+                    }
+                    last_err = Some(wrapped);
+                }
+                continue;
+            }
+            Err(e) => {
+                return Err(io::Error::new(e.kind(), format!("open cgroup {}: {e}", cgroup.display())));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("create cgroup {}: directory vanished", cgroup.display()),
+        )
+    }))
+}
+
 /// Removes a cgroup and every cgroup below it, deepest first. They are
 /// empty once the container's processes are gone; rmdir is all it takes.
 ///
 /// For systemd transient scopes (`kiri-*.scope`), only child sub-cgroups are
-/// removed — never the `.scope` directory itself. Removing a systemd scope's
+/// removed: never the `.scope` directory itself. Removing a systemd scope's
 /// cgroup directory directly races PID 1's `cgroup.events` inotify watch for
 /// `populated 0`, stranding the transient `.scope` unit in `active (running)`
 /// permanently.
@@ -9891,6 +10068,72 @@ mod tests {
 
         super::remove_cgroup(&plain);
         assert!(!plain.exists(), "plain cgroupfs directory must be removed");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Issue #1590: concurrent pruning of an empty parent cgroup (as systemd
+    /// does after the previous container exits) must be recovered by recreating
+    /// the parent and retrying, and unrecoverable errors must surface the
+    /// cgroup path instead of a bare `No such file or directory`.
+    #[test]
+    fn prepare_container_cgroup_recovers_from_parent_pruning_and_surfaces_errors() {
+        let base = std::env::temp_dir().join(format!("kiri-cg-prep-1590-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let parent = base.join("kiri");
+        let cgroup = parent.join("abc123");
+
+        // 1. Missing parent (pruned before mkdir): recreate_parent restores it and open succeeds.
+        std::fs::create_dir_all(&base).unwrap();
+        let calls = std::cell::Cell::new(0usize);
+        let fd = super::prepare_container_cgroup(&cgroup, false, || {
+            calls.set(calls.get() + 1);
+            std::fs::create_dir_all(&parent)
+        })
+        .expect("missing parent should be recreated");
+        drop(fd);
+        assert_eq!(calls.get(), 1);
+        assert!(cgroup.is_dir());
+
+        // 2. Parent pruned again on the first attempt (including recreate_parent
+        //    itself transiently returning ENOENT, as ensure_cgroup_parent can
+        //    when an ancestor is pruned mid-walk): retry loop recovers cleanly.
+        std::fs::remove_dir_all(&parent).unwrap();
+        let calls2 = std::cell::Cell::new(0usize);
+        let fd = super::prepare_container_cgroup(&cgroup, false, || {
+            let n = calls2.get() + 1;
+            calls2.set(n);
+            if n == 1 {
+                return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+            }
+            std::fs::create_dir_all(&parent)
+        })
+        .expect("transient parent disappearance should recover on retry");
+        drop(fd);
+        assert!(calls2.get() >= 2, "expected retry after transient ENOENT, got {}", calls2.get());
+        assert!(cgroup.is_dir());
+
+        // 2b. `is_cgroup_vanished_err` detects wrapped clone3 ENODEV as well as ENOENT.
+        assert!(super::is_cgroup_vanished_err(&std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("clone3: No such device (os error {})", libc::ENODEV),
+        )));
+        assert!(super::is_cgroup_vanished_err(&std::io::Error::from(std::io::ErrorKind::NotFound)));
+        assert!(!super::is_cgroup_vanished_err(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
+
+        // 3. Unrecoverable failure (parent is a regular file -> ENOTDIR) is never swallowed.
+        std::fs::remove_dir_all(&parent).unwrap();
+        std::fs::write(&parent, b"not-a-dir").unwrap();
+        let err = super::prepare_container_cgroup(&cgroup, false, || Ok(()))
+            .expect_err("non-directory parent must return a descriptive error");
+        let msg = err.to_string();
+        assert!(msg.contains("create cgroup") && msg.contains("abc123"), "unexpected error: {msg}");
+
+        // 4. Systemd .scope mode opens the existing scope dir and reports path context if missing.
+        let missing_scope = base.join("kiri-missing.scope");
+        let err = super::prepare_container_cgroup(&missing_scope, true, || Ok(()))
+            .expect_err("missing systemd scope must fail");
+        assert!(err.to_string().contains("open cgroup"), "unexpected scope error: {err}");
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }
