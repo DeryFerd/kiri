@@ -2311,6 +2311,29 @@ t tag "kiri-test/alp:v1" bash -c "$D tag alpine kiri-test/alp:v1 && $D images --
 t tag-same-id "same" bash -c "[ \"\$($D images -q alpine:latest)\" = \"\$($D images -q kiri-test/alp:v1)\" ] && echo same"
 t save "manifest.json" bash -c "$D save -o $IMD/a.tar kiri-test/alp:v1 && tar -tf $IMD/a.tar"
 t rmi-tag-only "Untagged" $D rmi kiri-test/alp:v1
+t tag-preserves-used-image "retag-1589-ok" env D="$D" bash -c '
+  set -euo pipefail
+  old_id=""
+  cleanup() {
+    $D rm -f kiri-retag-1589-src kiri-retag-1589-c >/dev/null 2>&1 || true
+    $D rmi -f kiri-test/retag-1589:v1 >/dev/null 2>&1 || true
+    if [ -n "$old_id" ]; then
+      $D rmi -f "$old_id" >/dev/null 2>&1 || true
+    fi
+  }
+  trap cleanup EXIT
+  cleanup
+  cid=$($D create --name kiri-retag-1589-src alpine:latest sh -c "echo retag-1589-ok")
+  $D commit "$cid" kiri-test/retag-1589:v1 >/dev/null
+  $D rm -f "$cid" >/dev/null
+  cid2=$($D create --name kiri-retag-1589-c kiri-test/retag-1589:v1 sh -c "echo retag-1589-ok")
+  old_id=$($D inspect -f "{{.Image}}" "$cid2")
+  $D tag alpine:latest kiri-test/retag-1589:v1
+  inspected=$($D image inspect -f "{{.Id}}" "$old_id")
+  [ "$inspected" = "$old_id" ]
+  out=$($D start -a "$cid2")
+  printf "%s\n" "$out"
+'
 t alpine-still-there "alpine" $D images --format '{{.Repository}}'
 t image-index-docker-io "Untagged: kiri-test/idx-hub:v1" bash -c "[ \"\$($D image inspect -f '{{.Id}}' index.docker.io/library/alpine:latest)\" = \"\$($D image inspect -f '{{.Id}}' alpine:latest)\" ] && $D tag index.docker.io/library/alpine:latest index.docker.io/kiri-test/idx-hub:v1 && [ \"\$($D image inspect -f '{{index .RepoTags 0}}' index.docker.io/kiri-test/idx-hub:v1)\" = 'kiri-test/idx-hub:v1' ] && $D rmi index.docker.io/kiri-test/idx-hub:v1"
 t load "Loaded image: kiri-test/alp:v1" $D load -i "$IMD/a.tar"

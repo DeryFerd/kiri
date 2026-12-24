@@ -304,6 +304,12 @@ fn pinned(p: &Path) -> bool {
 pub type Keeper = std::sync::Arc<dyn Fn(&[String]) -> std::collections::HashSet<String> + Send + Sync>;
 static KEEPERS: Mutex<std::collections::BTreeMap<PathBuf, Keeper>> = Mutex::new(std::collections::BTreeMap::new());
 
+/// Decides whether an image whose tag is being overwritten by [`Store::put_image`]
+/// is still referenced (for example by an existing container) and must be kept
+/// as an untagged (`sha256:...`) record instead of being evicted (#1589).
+pub type ImageRetainer = std::sync::Arc<dyn Fn(&Image) -> bool + Send + Sync>;
+static IMAGE_RETAINERS: Mutex<std::collections::BTreeMap<PathBuf, ImageRetainer>> = Mutex::new(std::collections::BTreeMap::new());
+
 /// Where the program writes error-level lines.
 pub type ErrorLog = fn(&str);
 static ERROR_LOG: OnceLock<ErrorLog> = OnceLock::new();
@@ -556,6 +562,25 @@ impl Store {
     /// from then on a removal leaves the blobs it holds.
     pub fn set_keeper(&self, keeper: Keeper) {
         KEEPERS.lock().unwrap_or_else(|e| e.into_inner()).insert(self.root.clone(), keeper);
+    }
+
+    /// Registers a predicate that tells [`Store::put_image`] whether a
+    /// replaced image is still referenced (for example by a container) and
+    /// should be kept as an untagged `sha256:...` record (#1589).
+    pub fn set_image_retainer(&self, retainer: ImageRetainer) {
+        IMAGE_RETAINERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(self.root.clone(), retainer);
+    }
+
+    fn retain_replaced_image(&self, old: &Image) -> bool {
+        let retainer = IMAGE_RETAINERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.root)
+            .cloned();
+        retainer.is_some_and(|r| r(old))
     }
 
     /// The blobs of `digests` that the registered [`Keeper`] holds.
@@ -1374,11 +1399,38 @@ impl Store {
 
     /// Adds `image`, replacing any image with the same name. The blobs only
     /// the replaced image used go, as [`Store::remove_image`] deletes them:
-    /// nothing would name them any more (#864).
+    /// nothing would name them any more (#864). When the registered
+    /// [`ImageRetainer`] reports that a replaced image is still in use (for
+    /// example by a container) and no other record keeps its config and
+    /// layers, it is preserved as an untagged `sha256:...` record (#1589).
     pub fn put_image(&self, image: Image) -> io::Result<()> {
+        let same_layers = |a: &[Layer], b: &[Layer]| {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(x, y)| x.digest == y.digest && x.size == y.size && x.media_type == y.media_type)
+        };
         let _lock = self.lock_index()?;
         let (replaced, mut images): (Vec<Image>, Vec<Image>) = self.read_locked()?.into_iter().partition(|i| i.name == image.name);
         images.push(image);
+        for old in &replaced {
+            if old.config_digest.is_empty() {
+                continue;
+            }
+            let still_kept = images
+                .iter()
+                .any(|i| i.config_digest == old.config_digest && same_layers(&i.layers, &old.layers));
+            if !still_kept
+                && !images.iter().any(|i| i.name == old.config_digest)
+                && self.retain_replaced_image(old)
+            {
+                let mut untagged = old.clone();
+                untagged.name = untagged.config_digest.clone();
+                untagged.digest = untagged.config_digest.clone();
+                untagged.index_digest = None;
+                images.push(untagged);
+            }
+        }
         self.write_index(&images)?;
         for old in &replaced {
             self.remove_unused_blobs(old, &images);
@@ -2848,6 +2900,60 @@ mod tests {
         assert!(!has(&held_cfg), "unpinned old config went");
         drop(pin);
         assert_eq!(store.images().unwrap().iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["app:latest", "app:v1", "held:1"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Issue #1589: when `put_image` replaces a tag whose old image is still
+    /// retained (for example by an existing container), the old image is kept
+    /// as an untagged `sha256:...` record with its config and layers intact,
+    /// while its old manifest/index blobs are freed and re-tagging the same
+    /// image later supersedes the untagged placeholder.
+    #[test]
+    fn put_image_preserves_retained_replaced_image_as_untagged() {
+        let root = scratch("retain-replaced-1589");
+        let _ = fs::remove_dir_all(&root);
+        let store = Store::open(&root).unwrap();
+        let put = |bytes: &[u8]| {
+            let mut w = store.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        let layer = |(digest, size): &(String, u64)| Layer::new(digest.clone(), *size, "application/vnd.oci.image.layer.v1.tar".into());
+        let (old_layer, new_layer) = (put(b"old-layer"), put(b"new-layer"));
+        let (old_cfg, new_cfg) = (put(b"{\"created\":\"old\"}"), put(b"{\"created\":\"new\"}"));
+        let (old_man, old_idx) = (put(b"{\"manifest\":\"old\"}"), put(b"{\"index\":\"old\"}"));
+        let img = |name: &str, cfg: &(String, u64), manifest: Option<&(String, u64)>, index: Option<&(String, u64)>, layers: &[&(String, u64)]| Image {
+            name: name.into(),
+            digest: manifest.map_or_else(|| cfg.0.clone(), |m| m.0.clone()),
+            index_digest: index.map(|i| i.0.clone()),
+            config_digest: cfg.0.clone(),
+            layers: layers.iter().map(|l| layer(l)).collect(),
+            size: 0,
+            platform: "linux/amd64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: RunConfig::default(),
+            mirror: None,
+        };
+        let has = |(digest, size): &(String, u64)| store.has_blob(digest, *size);
+
+        let retained_cfg = old_cfg.0.clone();
+        store.set_image_retainer(std::sync::Arc::new(move |i: &Image| i.config_digest == retained_cfg));
+
+        store.put_image(img("busybox:1.37", &old_cfg, Some(&old_man), Some(&old_idx), &[&old_layer])).unwrap();
+        store.put_image(img("busybox:1.37", &new_cfg, None, None, &[&new_layer])).unwrap();
+
+        let kept = store.find(&old_cfg.0).unwrap().expect("retained image must remain as untagged record");
+        assert_eq!(kept.name, old_cfg.0);
+        assert_eq!(kept.digest, old_cfg.0);
+        assert_eq!(kept.index_digest, None);
+        assert!(kept.repo_digest().is_none());
+        assert!(has(&old_cfg) && has(&old_layer), "retained config and layer must stay");
+        assert!(!has(&old_man) && !has(&old_idx), "dropped tag's manifest/index blobs should be freed");
+
+        let names: Vec<String> = store.images().unwrap().into_iter().map(|i| i.name).collect();
+        assert_eq!(names, ["busybox:1.37".to_owned(), old_cfg.0]);
+
         fs::remove_dir_all(&root).unwrap();
     }
 

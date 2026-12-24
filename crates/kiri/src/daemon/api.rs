@@ -1311,6 +1311,12 @@ fn image_tag(req: &Request, engine: &Engine, source: &str) -> Result<(), Error> 
         return Err(Error::BadRequest(format!("cannot tag image into reserved reference `{name}`")));
     }
     engine.store.put_image(i.tagged(name.clone()))?;
+    // Tagging an untagged (`sha256:...`) image gives it a real name; drop its
+    // bare untagged placeholder so `docker rmi` and `docker image prune` see
+    // only the named tag.
+    if i.name == i.config_digest && name != i.name {
+        let _ = engine.store.remove_image(&i.name);
+    }
     engine.prune_layers();
     engine.emit_image("tag", &i.config_digest, &name);
     Ok(())
@@ -13863,6 +13869,108 @@ mod ps_port_filter_tests {
             served.join().unwrap().unwrap();
             assert!(got.starts_with("HTTP/1.1 403 "), "{path} must reject Caller::Container: {got}");
         }
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #1589: repointing a tag (via `docker tag` or a re-pull of an
+    /// updated tag) must keep the previously tagged image as an untagged
+    /// (`<none>:<none>`) record while any container still references its
+    /// `ImageID`, so `GET /images/<ImageID>/json` keeps answering and the
+    /// container's blobs stay intact for `docker start`.
+    #[test]
+    fn retagging_preserves_image_used_by_container_as_untagged() {
+        let dir = std::env::temp_dir().join(format!("kiri-retag-1589-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = super::super::engine::boot_without_vm(&dir);
+        engine.skip_prepare_layers_for_test();
+
+        let write_blob = |data: &[u8]| -> (String, u64) {
+            let mut w = engine.store.ingest().unwrap();
+            std::io::Write::write_all(&mut w, data).unwrap();
+            w.finish().unwrap()
+        };
+        let put_img = |name: &str, created: &str, layer_bytes: &[u8]| -> (String, String, u64) {
+            let (layer_digest, layer_size) = write_blob(layer_bytes);
+            let cfg = json!({
+                "created": created,
+                "architecture": "amd64",
+                "os": "linux",
+                "config": {"Cmd": ["true"]},
+                "rootfs": {"type": "layers", "diff_ids": [layer_digest]},
+            });
+            let (cfg_digest, _) = write_blob(&serde_json::to_vec(&cfg).unwrap());
+            let mut img = kiri_image::archive::from_config(
+                name.to_owned(),
+                &cfg_digest,
+                &cfg,
+                vec![kiri_image::Layer::new(layer_digest.clone(), layer_size, "application/vnd.oci.image.layer.v1.tar".into())],
+            );
+            // Simulate a pulled image with a distinct manifest digest.
+            let (man_digest, _) = write_blob(format!("manifest-{name}").as_bytes());
+            img.digest = man_digest;
+            engine.store.put_image(img).unwrap();
+            (cfg_digest, layer_digest, layer_size)
+        };
+
+        let (busybox_id, busybox_layer, busybox_layer_sz) = put_img("busybox:1.37", "2026-01-01T00:00:00Z", b"busybox-layer");
+        let (alpine_id, _, _) = put_img("alpine:3.20", "2026-02-01T00:00:00Z", b"alpine-layer");
+        let (unused_id, unused_layer, unused_layer_sz) = put_img("unused:1", "2026-01-02T00:00:00Z", b"unused-layer");
+
+        // Create a container referencing `busybox:1.37`.
+        let create_req = Request::internal(
+            "POST",
+            "/containers/create",
+            &[("name", "c")],
+            serde_json::to_vec(&json!({"Image": "busybox:1.37", "Cmd": ["true"]})).unwrap(),
+        );
+        let created = super::create(&create_req, &engine).unwrap();
+        let cid = created["Id"].as_str().unwrap().to_owned();
+        assert_eq!(engine.with(&cid, |c| c.spec.image_id.clone()).unwrap(), busybox_id);
+
+        // Retag `alpine:3.20` onto `busybox:1.37` (same effect as re-pulling an updated tag).
+        let tag_req = Request::internal("POST", "/images/alpine:3.20/tag", &[("repo", "busybox"), ("tag", "1.37")], Vec::new());
+        super::image_tag(&tag_req, &engine, "alpine:3.20").unwrap();
+
+        // 1. Old image is still inspectable by ImageID, untagged (`RepoTags: []`, `RepoDigests: []`).
+        let inspected = super::image_inspect(&engine, &busybox_id).expect("used image must survive retag");
+        assert_eq!(inspected["Id"], busybox_id);
+        assert_eq!(inspected["RepoTags"], json!([]));
+        assert_eq!(inspected["RepoDigests"], json!([]));
+        assert!(engine.store.has_blob(&busybox_layer, busybox_layer_sz), "used image layer blob must stay");
+
+        // 2. `/images/json` lists the preserved untagged image alongside the repointed tag.
+        let list = super::images(&Request::internal("GET", "/images/json", &[], Vec::new()), &engine).unwrap();
+        let ids: Vec<&str> = list.as_array().unwrap().iter().filter_map(|v| v["Id"].as_str()).collect();
+        assert!(ids.contains(&busybox_id.as_str()), "missing old image id in {ids:?}");
+        assert!(ids.contains(&alpine_id.as_str()), "missing new image id in {ids:?}");
+
+        // 3. Removing the preserved untagged image is refused while container `c` uses it.
+        assert!(matches!(super::image_remove(&engine, &busybox_id, false), Err(Error::Conflict(_))));
+
+        // 4. Re-tagging the preserved untagged image supersedes the bare placeholder,
+        //    and removing that tag is still refused while container `c` uses it.
+        let retag_req = Request::internal("POST", &format!("/images/{busybox_id}/tag"), &[("repo", "busybox"), ("tag", "kept")], Vec::new());
+        super::image_tag(&retag_req, &engine, &busybox_id).unwrap();
+        assert!(matches!(super::image_remove(&engine, "busybox:kept", false), Err(Error::Conflict(_))));
+        assert!(
+            !engine.store.images().unwrap().iter().any(|i| i.name == busybox_id),
+            "bare untagged placeholder should be superseded on tag"
+        );
+
+        // 5. Once container `c` is removed, the image can be removed cleanly.
+        engine.remove(&cid, true, false).unwrap();
+        super::image_remove(&engine, "busybox:kept", false).expect("image must be removable after container rm");
+        assert!(super::image_inspect(&engine, &busybox_id).is_err());
+        assert!(!engine.store.has_blob(&busybox_layer, busybox_layer_sz), "layer freed after image rm");
+
+        // 6. Retagging an unused tag still evicts the old image and frees its blobs (#864).
+        let tag_unused = Request::internal("POST", "/images/alpine:3.20/tag", &[("repo", "unused"), ("tag", "1")], Vec::new());
+        super::image_tag(&tag_unused, &engine, "alpine:3.20").unwrap();
+        assert!(super::image_inspect(&engine, &unused_id).is_err(), "unused replaced image should be evicted");
+        assert!(!engine.store.has_blob(&unused_layer, unused_layer_sz), "unused replaced layer should be freed");
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);

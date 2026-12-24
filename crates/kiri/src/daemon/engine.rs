@@ -3486,6 +3486,26 @@ impl Engine {
             on_keeper_closed: Mutex::new(None),
         });
         let _ = engine.me.set(Arc::downgrade(&engine));
+        // Keep images referenced by existing containers (or an in-flight
+        // create, or a damaged container list) as untagged `sha256:...`
+        // records when a tag is repointed or re-pulled (#1589).
+        let retainer_engine = Arc::downgrade(&engine);
+        engine.store.set_image_retainer(Arc::new(move |img| {
+            let Some(e) = retainer_engine.upgrade() else {
+                return false;
+            };
+            if e.keeps_everything() {
+                return true;
+            }
+            let st = e.lock();
+            if st.containers.values().any(|c| {
+                c.spec.image_id == img.config_digest
+                    && (c.layers.is_empty() || c.layers.iter().eq(img.layers.iter().rev().map(|l| &l.digest)))
+            }) {
+                return true;
+            }
+            !img.layers.is_empty() && img.layers.iter().all(|l| st.pinned_layers.contains_key(&l.digest))
+        }));
         engine.plugins.set_bridge(Arc::new(crate::plugins::api::DaemonBridge(Arc::downgrade(&engine))));
         engine.start_syncer();
         engine.load()?;

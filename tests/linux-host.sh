@@ -1124,14 +1124,17 @@ t layer-gc-container-keeps-layer "KEPT-THEN-FREED" '
   base=$(ls /var/lib/kiri/layers | wc -l) &&
   docker run --name lh-lgc-tmp alpine sh -c "echo v1 > /ver" >/dev/null &&
   docker commit lh-lgc-tmp kiri-lh-lgc:2 >/dev/null &&
+  v1_id=$(docker image inspect -f "{{.Id}}" kiri-lh-lgc:2) &&
   docker rm lh-lgc-tmp >/dev/null &&
   docker run --name lh-lgc-hold kiri-lh-lgc:2 cat /ver >/dev/null &&
   docker run --name lh-lgc-tmp alpine sh -c "echo v2 > /ver" >/dev/null &&
   docker commit lh-lgc-tmp kiri-lh-lgc:2 >/dev/null &&
   docker rm lh-lgc-tmp >/dev/null &&
+  docker image prune -f >/dev/null &&
+  [ "$(docker image inspect -f "{{.Id}}" "$v1_id")" = "$v1_id" ] &&
   kept=$(docker start -a lh-lgc-hold) &&
   docker rm lh-lgc-hold >/dev/null &&
-  docker rmi kiri-lh-lgc:2 >/dev/null &&
+  docker rmi kiri-lh-lgc:2 "$v1_id" >/dev/null &&
   after=$(ls /var/lib/kiri/layers | wc -l) &&
   if [ "$kept" = "v1" ] && [ "$after" -eq "$base" ]; then
     echo KEPT-THEN-FREED
