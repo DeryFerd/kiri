@@ -45,6 +45,60 @@ const CREDIT_UPDATE_THRESHOLD: u32 = 64 * 1024;
 /// `VirtioVsock::handle_queue(0)` also dynamically splits any larger packet
 /// if a guest posts smaller RX buffers.
 const MAX_RW_CHUNK: usize = 4096;
+/// Maximum concurrent vsock streams; the last `AGENT_RESERVED_CONNS` slots are
+/// reserved for host-initiated dials and the guest agent's priority port so a
+/// container vsock flood cannot starve daemon control traffic.
+const MAX_VSOCK_CONNS: usize = 2048;
+const AGENT_RESERVED_CONNS: usize = 64;
+/// Data (`OP_RW`) queue soft cap and hard cap for control packets (`OP_RST`,
+/// `OP_RESPONSE`, `OP_SHUTDOWN`, `OP_CREDIT_*`) so control frames never starve
+/// behind data bursts and a guest flood cannot grow `rx_packets` without bound.
+/// Unsolicited `OP_RST` replies to unknown/rejected frames are capped at half
+/// of `MAX_RX_PACKETS`, and the last `AGENT_RESERVED_CONNS` slots are reserved
+/// for priority/host-initiated control frames.
+const RX_DATA_CAP: usize = 128;
+const MAX_RX_PACKETS: usize = 4096;
+const MAX_RX_UNSOLICITED: usize = MAX_RX_PACKETS / 2;
+/// Max `OP_RW` chunks read per connection per poll tick for round-robin fairness.
+const VSOCK_READS_PER_TICK: usize = 4;
+
+fn push_ctrl_with_limit(rx_packets: &mut VecDeque<VsockPacket>, pkt: VsockPacket, limit: usize) -> bool {
+    if rx_packets.len() < limit {
+        rx_packets.push_back(pkt);
+        true
+    } else {
+        false
+    }
+}
+
+fn push_ctrl(rx_packets: &mut VecDeque<VsockPacket>, pkt: VsockPacket) -> bool {
+    push_ctrl_with_limit(rx_packets, pkt, MAX_RX_PACKETS)
+}
+
+/// Pushes a teardown control packet (`OP_SHUTDOWN` or `OP_RST`) for an already
+/// tracked connection. Tracked connections are capped by `MAX_VSOCK_CONNS`, so
+/// teardown packets are strictly bounded and must never be silently dropped.
+fn push_tracked_teardown(rx_packets: &mut VecDeque<VsockPacket>, pkt: VsockPacket) {
+    rx_packets.push_back(pkt);
+}
+
+fn push_unsolicited_rst(rx_packets: &mut VecDeque<VsockPacket>, key: ConnKey) {
+    let _ = push_ctrl_with_limit(
+        rx_packets,
+        VsockPacket {
+            src_cid: HOST_CID,
+            dst_cid: GUEST_CID,
+            src_port: key.host_port,
+            dst_port: key.guest_port,
+            op: OP_RST,
+            flags: 0,
+            buf_alloc: 0,
+            fwd_cnt: 0,
+            payload: Vec::new(),
+        },
+        MAX_RX_UNSOLICITED,
+    );
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ConnKey {
@@ -140,6 +194,7 @@ struct Conn {
     /// unread host bytes until EOF (`n == 0`) or a real read error.
     host_write_closed: bool,
     credit_req_sent: bool,
+    credit_update_pending: bool,
     established: bool,
     pending_dial: Option<Arc<PendingDial>>,
 }
@@ -239,6 +294,8 @@ struct VsockInner {
     listeners: HashMap<u32, ListenerCallback>,
     conns: HashMap<ConnKey, Conn>,
     rx_packets: VecDeque<VsockPacket>,
+    priority_port: Option<u32>,
+    max_conns: usize,
 }
 
 /// Host-side handle to the vsock subsystem (register listeners, dial guest ports,
@@ -259,6 +316,8 @@ impl VsockHost {
                 listeners: HashMap::new(),
                 conns: HashMap::new(),
                 rx_packets: VecDeque::new(),
+                priority_port: None,
+                max_conns: MAX_VSOCK_CONNS,
             })),
             wake_w,
             next_ephemeral: AtomicU32::new(0x4000_0000),
@@ -266,6 +325,14 @@ impl VsockHost {
             stop: Arc::new(AtomicBool::new(false)),
         });
         Ok((host, wake_r))
+    }
+
+    /// Marks `port` (typically the guest agent control port) as eligible for
+    /// the reserved connection slots when the vsock connection table is near
+    /// capacity.
+    pub fn set_priority_port(&self, port: u32) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.priority_port = Some(port);
     }
 
     pub fn wake(&self) {
@@ -296,6 +363,12 @@ impl VsockHost {
             if self.stopped() {
                 return Err(io::Error::new(io::ErrorKind::NotConnected, "VM is stopping"));
             }
+            if g.conns.len() >= g.max_conns {
+                return Err(io::Error::new(io::ErrorKind::ResourceBusy, "vsock connection limit reached"));
+            }
+            if g.rx_packets.len() >= MAX_RX_PACKETS {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "vsock control queue full"));
+            }
             g.conns.insert(
                 key,
                 Conn {
@@ -310,21 +383,25 @@ impl VsockHost {
                     host_sent_eof: false,
                     host_write_closed: false,
                     credit_req_sent: false,
+                    credit_update_pending: false,
                     established: false,
                     pending_dial: Some(Arc::clone(&pending)),
                 },
             );
-            g.rx_packets.push_back(VsockPacket {
-                src_cid: HOST_CID,
-                dst_cid: GUEST_CID,
-                src_port: host_port,
-                dst_port: guest_port,
-                op: OP_REQUEST,
-                flags: 0,
-                buf_alloc: HOST_BUF_ALLOC,
-                fwd_cnt: 0,
-                payload: Vec::new(),
-            });
+            push_ctrl(
+                &mut g.rx_packets,
+                VsockPacket {
+                    src_cid: HOST_CID,
+                    dst_cid: GUEST_CID,
+                    src_port: host_port,
+                    dst_port: guest_port,
+                    op: OP_REQUEST,
+                    flags: 0,
+                    buf_alloc: HOST_BUF_ALLOC,
+                    fwd_cnt: 0,
+                    payload: Vec::new(),
+                },
+            );
         }
         self.wake();
 
@@ -408,69 +485,69 @@ impl VirtioVsock {
             // Connections are closing or already closed after the guest stopped.
             OP_REQUEST if self.host.stopped() => {}
             OP_REQUEST => {
-                if let Some(cb) = g.listeners.get(&pkt.dst_port).cloned() {
+                let is_priority = g.priority_port == Some(pkt.dst_port);
+                let limit = if is_priority {
+                    g.max_conns
+                } else {
+                    g.max_conns.saturating_sub(AGENT_RESERVED_CONNS.min(g.max_conns / 4))
+                };
+                let ctrl_limit = if is_priority {
+                    MAX_RX_PACKETS
+                } else {
+                    MAX_RX_PACKETS.saturating_sub(AGENT_RESERVED_CONNS)
+                };
+                if g.conns.len() >= limit || g.rx_packets.len() >= ctrl_limit {
+                    push_unsolicited_rst(&mut g.rx_packets, key);
+                } else if let Some(cb) = g.listeners.get(&pkt.dst_port).cloned() {
                     match make_socketpair() {
                         Ok((host_fd, vmm_fd)) => {
-                            g.conns.insert(
-                                key,
-                                Conn {
-                                    vmm_fd,
-                                    to_host: VecDeque::new(),
-                                    peer_buf_alloc: pkt.buf_alloc,
-                                    peer_fwd_cnt: pkt.fwd_cnt,
-                                    tx_cnt: 0,
-                                    host_fwd_cnt: 0,
-                                    last_reported_fwd_cnt: 0,
-                                    guest_sent_shutdown: false,
-                                    host_sent_eof: false,
-                                    host_write_closed: false,
-                                    credit_req_sent: false,
-                                    established: true,
-                                    pending_dial: None,
+                            let accepted = push_ctrl_with_limit(
+                                &mut g.rx_packets,
+                                VsockPacket {
+                                    src_cid: HOST_CID,
+                                    dst_cid: GUEST_CID,
+                                    src_port: key.host_port,
+                                    dst_port: key.guest_port,
+                                    op: OP_RESPONSE,
+                                    flags: 0,
+                                    buf_alloc: HOST_BUF_ALLOC,
+                                    fwd_cnt: 0,
+                                    payload: Vec::new(),
                                 },
+                                ctrl_limit,
                             );
-                            g.rx_packets.push_back(VsockPacket {
-                                src_cid: HOST_CID,
-                                dst_cid: GUEST_CID,
-                                src_port: key.host_port,
-                                dst_port: key.guest_port,
-                                op: OP_RESPONSE,
-                                flags: 0,
-                                buf_alloc: HOST_BUF_ALLOC,
-                                fwd_cnt: 0,
-                                payload: Vec::new(),
-                            });
-                            drop(g);
-                            cb(host_fd);
-                            self.host.wake();
-                            return;
+                            if accepted {
+                                g.conns.insert(
+                                    key,
+                                    Conn {
+                                        vmm_fd,
+                                        to_host: VecDeque::new(),
+                                        peer_buf_alloc: pkt.buf_alloc,
+                                        peer_fwd_cnt: pkt.fwd_cnt,
+                                        tx_cnt: 0,
+                                        host_fwd_cnt: 0,
+                                        last_reported_fwd_cnt: 0,
+                                        guest_sent_shutdown: false,
+                                        host_sent_eof: false,
+                                        host_write_closed: false,
+                                        credit_req_sent: false,
+                                        credit_update_pending: false,
+                                        established: true,
+                                        pending_dial: None,
+                                    },
+                                );
+                                drop(g);
+                                cb(host_fd);
+                                self.host.wake();
+                                return;
+                            }
                         }
                         Err(_) => {
-                            g.rx_packets.push_back(VsockPacket {
-                                src_cid: HOST_CID,
-                                dst_cid: GUEST_CID,
-                                src_port: key.host_port,
-                                dst_port: key.guest_port,
-                                op: OP_RST,
-                                flags: 0,
-                                buf_alloc: 0,
-                                fwd_cnt: 0,
-                                payload: Vec::new(),
-                            });
+                            push_unsolicited_rst(&mut g.rx_packets, key);
                         }
                     }
                 } else {
-                    g.rx_packets.push_back(VsockPacket {
-                        src_cid: HOST_CID,
-                        dst_cid: GUEST_CID,
-                        src_port: key.host_port,
-                        dst_port: key.guest_port,
-                        op: OP_RST,
-                        flags: 0,
-                        buf_alloc: 0,
-                        fwd_cnt: 0,
-                        payload: Vec::new(),
-                    });
+                    push_unsolicited_rst(&mut g.rx_packets, key);
                 }
             }
             OP_RESPONSE => {
@@ -488,17 +565,7 @@ impl VirtioVsock {
                         p.cv.notify_all();
                     }
                 } else {
-                    g.rx_packets.push_back(VsockPacket {
-                        src_cid: HOST_CID,
-                        dst_cid: GUEST_CID,
-                        src_port: key.host_port,
-                        dst_port: key.guest_port,
-                        op: OP_RST,
-                        flags: 0,
-                        buf_alloc: 0,
-                        fwd_cnt: 0,
-                        payload: Vec::new(),
-                    });
+                    push_unsolicited_rst(&mut g.rx_packets, key);
                 }
             }
             OP_RST => {
@@ -527,6 +594,11 @@ impl VirtioVsock {
                     }
                     if pkt.flags & SHUTDOWN_RCV != 0 {
                         c.host_sent_eof = true;
+                        // Propagate guest `SHUT_RD` to `vmm_fd` so the kernel
+                        // flushes unread receive buffers immediately.
+                        unsafe {
+                            let _ = libc::shutdown(c.vmm_fd.as_raw_fd(), libc::SHUT_RD);
+                        }
                     }
                     if (c.guest_sent_shutdown || c.host_write_closed) && c.host_sent_eof && c.to_host.is_empty() {
                         send_rst = true;
@@ -535,26 +607,36 @@ impl VirtioVsock {
                     send_rst = true;
                 }
                 if send_rst {
-                    if let Some(c) = g.conns.remove(&key)
-                        && let Some(p) = c.pending_dial
-                    {
-                        let mut r = p.result.lock().unwrap_or_else(|e| e.into_inner());
-                        if r.is_none() {
-                            *r = Some(Err(io::Error::new(io::ErrorKind::ConnectionRefused, "vsock connection closed")));
-                            p.cv.notify_all();
+                    let existed = if let Some(c) = g.conns.remove(&key) {
+                        if let Some(p) = c.pending_dial {
+                            let mut r = p.result.lock().unwrap_or_else(|e| e.into_inner());
+                            if r.is_none() {
+                                *r = Some(Err(io::Error::new(io::ErrorKind::ConnectionRefused, "vsock connection closed")));
+                                p.cv.notify_all();
+                            }
                         }
+                        true
+                    } else {
+                        false
+                    };
+                    if existed {
+                        push_tracked_teardown(
+                            &mut g.rx_packets,
+                            VsockPacket {
+                                src_cid: HOST_CID,
+                                dst_cid: GUEST_CID,
+                                src_port: key.host_port,
+                                dst_port: key.guest_port,
+                                op: OP_RST,
+                                flags: 0,
+                                buf_alloc: 0,
+                                fwd_cnt: 0,
+                                payload: Vec::new(),
+                            },
+                        );
+                    } else {
+                        push_unsolicited_rst(&mut g.rx_packets, key);
                     }
-                    g.rx_packets.push_back(VsockPacket {
-                        src_cid: HOST_CID,
-                        dst_cid: GUEST_CID,
-                        src_port: key.host_port,
-                        dst_port: key.guest_port,
-                        op: OP_RST,
-                        flags: 0,
-                        buf_alloc: 0,
-                        fwd_cnt: 0,
-                        payload: Vec::new(),
-                    });
                 }
             }
             OP_RW => {
@@ -587,45 +669,62 @@ impl VirtioVsock {
                         } else if c.guest_sent_shutdown && c.host_sent_eof && c.to_host.is_empty() {
                             send_rst = true;
                         } else if c.host_fwd_cnt.wrapping_sub(c.last_reported_fwd_cnt) >= CREDIT_UPDATE_THRESHOLD {
-                            c.last_reported_fwd_cnt = c.host_fwd_cnt;
                             let fwd = c.host_fwd_cnt;
-                            rx_packets.push_back(VsockPacket {
-                                src_cid: HOST_CID,
-                                dst_cid: GUEST_CID,
-                                src_port: key.host_port,
-                                dst_port: key.guest_port,
-                                op: OP_CREDIT_UPDATE,
-                                flags: 0,
-                                buf_alloc: HOST_BUF_ALLOC,
-                                fwd_cnt: fwd,
-                                payload: Vec::new(),
-                            });
+                            if push_ctrl(
+                                rx_packets,
+                                VsockPacket {
+                                    src_cid: HOST_CID,
+                                    dst_cid: GUEST_CID,
+                                    src_port: key.host_port,
+                                    dst_port: key.guest_port,
+                                    op: OP_CREDIT_UPDATE,
+                                    flags: 0,
+                                    buf_alloc: HOST_BUF_ALLOC,
+                                    fwd_cnt: fwd,
+                                    payload: Vec::new(),
+                                },
+                            ) {
+                                c.last_reported_fwd_cnt = fwd;
+                                c.credit_update_pending = false;
+                            } else {
+                                c.credit_update_pending = true;
+                            }
                         }
                     }
                 } else {
                     send_rst = true;
                 }
                 if send_rst {
-                    if let Some(c) = g.conns.remove(&key)
-                        && let Some(p) = c.pending_dial
-                    {
-                        let mut r = p.result.lock().unwrap_or_else(|e| e.into_inner());
-                        if r.is_none() {
-                            *r = Some(Err(io::Error::new(io::ErrorKind::ConnectionRefused, "vsock connection reset")));
-                            p.cv.notify_all();
+                    let existed = if let Some(c) = g.conns.remove(&key) {
+                        if let Some(p) = c.pending_dial {
+                            let mut r = p.result.lock().unwrap_or_else(|e| e.into_inner());
+                            if r.is_none() {
+                                *r = Some(Err(io::Error::new(io::ErrorKind::ConnectionRefused, "vsock connection reset")));
+                                p.cv.notify_all();
+                            }
                         }
+                        true
+                    } else {
+                        false
+                    };
+                    if existed {
+                        push_tracked_teardown(
+                            &mut g.rx_packets,
+                            VsockPacket {
+                                src_cid: HOST_CID,
+                                dst_cid: GUEST_CID,
+                                src_port: key.host_port,
+                                dst_port: key.guest_port,
+                                op: OP_RST,
+                                flags: 0,
+                                buf_alloc: 0,
+                                fwd_cnt: 0,
+                                payload: Vec::new(),
+                            },
+                        );
+                    } else {
+                        push_unsolicited_rst(&mut g.rx_packets, key);
                     }
-                    g.rx_packets.push_back(VsockPacket {
-                        src_cid: HOST_CID,
-                        dst_cid: GUEST_CID,
-                        src_port: key.host_port,
-                        dst_port: key.guest_port,
-                        op: OP_RST,
-                        flags: 0,
-                        buf_alloc: 0,
-                        fwd_cnt: 0,
-                        payload: Vec::new(),
-                    });
                 }
             }
             OP_CREDIT_UPDATE => {
@@ -638,37 +737,35 @@ impl VirtioVsock {
                 }
             }
             OP_CREDIT_REQUEST => {
-                if let Some(c) = g.conns.get_mut(&key) {
+                let VsockInner { conns, rx_packets, .. } = &mut *g;
+                if let Some(c) = conns.get_mut(&key) {
                     c.peer_buf_alloc = pkt.buf_alloc;
                     c.peer_fwd_cnt = pkt.fwd_cnt;
                     if c.peer_credit() > 0 {
                         c.credit_req_sent = false;
                     }
-                    c.last_reported_fwd_cnt = c.host_fwd_cnt;
                     let fwd = c.host_fwd_cnt;
-                    g.rx_packets.push_back(VsockPacket {
-                        src_cid: HOST_CID,
-                        dst_cid: GUEST_CID,
-                        src_port: key.host_port,
-                        dst_port: key.guest_port,
-                        op: OP_CREDIT_UPDATE,
-                        flags: 0,
-                        buf_alloc: HOST_BUF_ALLOC,
-                        fwd_cnt: fwd,
-                        payload: Vec::new(),
-                    });
+                    if push_ctrl(
+                        rx_packets,
+                        VsockPacket {
+                            src_cid: HOST_CID,
+                            dst_cid: GUEST_CID,
+                            src_port: key.host_port,
+                            dst_port: key.guest_port,
+                            op: OP_CREDIT_UPDATE,
+                            flags: 0,
+                            buf_alloc: HOST_BUF_ALLOC,
+                            fwd_cnt: fwd,
+                            payload: Vec::new(),
+                        },
+                    ) {
+                        c.last_reported_fwd_cnt = fwd;
+                        c.credit_update_pending = false;
+                    } else {
+                        c.credit_update_pending = true;
+                    }
                 } else {
-                    g.rx_packets.push_back(VsockPacket {
-                        src_cid: HOST_CID,
-                        dst_cid: GUEST_CID,
-                        src_port: key.host_port,
-                        dst_port: key.guest_port,
-                        op: OP_RST,
-                        flags: 0,
-                        buf_alloc: 0,
-                        fwd_cnt: 0,
-                        payload: Vec::new(),
-                    });
+                    push_unsolicited_rst(rx_packets, key);
                 }
             }
             _ => {}
@@ -831,17 +928,21 @@ fn mark_host_write_closed(key: ConnKey, c: &mut Conn, rx_packets: &mut VecDeque<
         c.host_write_closed = true;
         let fwd = c.host_fwd_cnt;
         c.last_reported_fwd_cnt = fwd;
-        rx_packets.push_back(VsockPacket {
-            src_cid: HOST_CID,
-            dst_cid: GUEST_CID,
-            src_port: key.host_port,
-            dst_port: key.guest_port,
-            op: OP_SHUTDOWN,
-            flags: SHUTDOWN_RCV,
-            buf_alloc: HOST_BUF_ALLOC,
-            fwd_cnt: fwd,
-            payload: Vec::new(),
-        });
+        c.credit_update_pending = false;
+        push_tracked_teardown(
+            rx_packets,
+            VsockPacket {
+                src_cid: HOST_CID,
+                dst_cid: GUEST_CID,
+                src_port: key.host_port,
+                dst_port: key.guest_port,
+                op: OP_SHUTDOWN,
+                flags: SHUTDOWN_RCV,
+                buf_alloc: HOST_BUF_ALLOC,
+                fwd_cnt: fwd,
+                payload: Vec::new(),
+            },
+        );
     }
     c.host_sent_eof || !c.established
 }
@@ -854,6 +955,7 @@ fn process_conn_poll_event(
     rev: i16,
     rx_packets: &mut VecDeque<VsockPacket>,
     read_buf: &mut [u8],
+    max_reads: usize,
 ) -> (bool, Option<bool>) {
     let fd: RawFd = c.vmm_fd.as_raw_fd();
     let mut produced = false;
@@ -875,26 +977,33 @@ fn process_conn_poll_event(
             || (c.host_buf_space() >= (HOST_BUF_ALLOC as usize) / 2
                 && c.host_fwd_cnt != c.last_reported_fwd_cnt)
         {
-            c.last_reported_fwd_cnt = c.host_fwd_cnt;
             let fwd = c.host_fwd_cnt;
-            rx_packets.push_back(VsockPacket {
-                src_cid: HOST_CID,
-                dst_cid: GUEST_CID,
-                src_port: key.host_port,
-                dst_port: key.guest_port,
-                op: OP_CREDIT_UPDATE,
-                flags: 0,
-                buf_alloc: HOST_BUF_ALLOC,
-                fwd_cnt: fwd,
-                payload: Vec::new(),
-            });
-            produced = true;
+            if push_ctrl(
+                rx_packets,
+                VsockPacket {
+                    src_cid: HOST_CID,
+                    dst_cid: GUEST_CID,
+                    src_port: key.host_port,
+                    dst_port: key.guest_port,
+                    op: OP_CREDIT_UPDATE,
+                    flags: 0,
+                    buf_alloc: HOST_BUF_ALLOC,
+                    fwd_cnt: fwd,
+                    payload: Vec::new(),
+                },
+            ) {
+                c.last_reported_fwd_cnt = fwd;
+                c.credit_update_pending = false;
+                produced = true;
+            } else {
+                c.credit_update_pending = true;
+            }
         }
     }
 
     if rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 && !c.host_sent_eof {
-        for _ in 0..16 {
-            if rx_packets.len() >= 128 {
+        for _ in 0..max_reads {
+            if rx_packets.len() >= RX_DATA_CAP {
                 break;
             }
             let credit = c.peer_credit().min(MAX_RW_CHUNK);
@@ -907,6 +1016,7 @@ fn process_conn_poll_event(
                 c.tx_cnt = c.tx_cnt.wrapping_add(n as u32);
                 let fwd = c.host_fwd_cnt;
                 c.last_reported_fwd_cnt = fwd;
+                c.credit_update_pending = false;
                 rx_packets.push_back(VsockPacket {
                     src_cid: HOST_CID,
                     dst_cid: GUEST_CID,
@@ -925,22 +1035,27 @@ fn process_conn_poll_event(
             } else if n == 0 {
                 c.host_sent_eof = true;
                 let fwd = c.host_fwd_cnt;
+                c.last_reported_fwd_cnt = fwd;
+                c.credit_update_pending = false;
                 let flags = if c.host_write_closed {
                     SHUTDOWN_RCV | SHUTDOWN_SEND
                 } else {
                     SHUTDOWN_SEND
                 };
-                rx_packets.push_back(VsockPacket {
-                    src_cid: HOST_CID,
-                    dst_cid: GUEST_CID,
-                    src_port: key.host_port,
-                    dst_port: key.guest_port,
-                    op: OP_SHUTDOWN,
-                    flags,
-                    buf_alloc: HOST_BUF_ALLOC,
-                    fwd_cnt: fwd,
-                    payload: Vec::new(),
-                });
+                push_tracked_teardown(
+                    rx_packets,
+                    VsockPacket {
+                        src_cid: HOST_CID,
+                        dst_cid: GUEST_CID,
+                        src_port: key.host_port,
+                        dst_port: key.guest_port,
+                        op: OP_SHUTDOWN,
+                        flags,
+                        buf_alloc: HOST_BUF_ALLOC,
+                        fwd_cnt: fwd,
+                        payload: Vec::new(),
+                    },
+                );
                 produced = true;
                 if (c.guest_sent_shutdown || c.host_write_closed) && c.to_host.is_empty() {
                     // Send OP_RST once both directions are closed so Linux wakes
@@ -962,6 +1077,36 @@ fn process_conn_poll_event(
     (produced, remove_with_rst)
 }
 
+fn make_eof_kqueue() -> io::Result<OwnedFd> {
+    // SAFETY: standard macOS kqueue creation.
+    let kq = unsafe { libc::kqueue() };
+    if kq < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    set_cloexec(kq);
+    Ok(unsafe { OwnedFd::from_raw_fd(kq) })
+}
+
+/// Registers `fd` for edge-triggered `EVFILT_WRITE` on `eof_kq` without
+/// consuming any queued events, so events belonging to other sockets are never
+/// lost. If the peer has already fully closed, macOS marks `eof_kq` readable
+/// immediately and the main `poll()` loop drains `EV_EOF`.
+fn register_eof_watch(kq: RawFd, fd: RawFd) -> io::Result<()> {
+    let change = libc::kevent {
+        ident: fd as usize,
+        filter: libc::EVFILT_WRITE,
+        flags: libc::EV_ADD | libc::EV_CLEAR,
+        fflags: 0,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let rc = unsafe { libc::kevent(kq, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Spawns the background vsock I/O worker that polls host socketpairs and
 /// delivers host->guest `OP_RW` / `OP_SHUTDOWN` / `OP_CREDIT_UPDATE` packets
 /// into the vsock RX virtqueue. `serve_queue` runs the device's side of one
@@ -971,15 +1116,20 @@ pub fn spawn_vsock_worker(
     wake_r: OwnedFd,
     mut serve_queue: impl FnMut(usize) + Send + 'static,
 ) -> io::Result<JoinHandle<()>> {
+    let eof_kq = make_eof_kqueue()?;
     thread::Builder::new().name("kiri-vsock-io".into()).spawn(move || {
         let mut pollfds: Vec<libc::pollfd> = Vec::new();
         let mut keys: Vec<ConnKey> = Vec::new();
+        let mut eof_watched: HashMap<RawFd, ConnKey> = HashMap::new();
+        let mut kevs: [libc::kevent; 32] = [unsafe { std::mem::zeroed() }; 32];
         let mut read_buf = vec![0u8; MAX_RW_CHUNK];
+        let mut rr_cursor: usize = 0;
 
         while !host.stop.load(Ordering::Acquire) {
             pollfds.clear();
             keys.clear();
             pollfds.push(libc::pollfd { fd: wake_r.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+            pollfds.push(libc::pollfd { fd: eof_kq.as_raw_fd(), events: libc::POLLIN, revents: 0 });
 
             let guest_stopped = host.guest_stopped.load(Ordering::Acquire);
             if guest_stopped {
@@ -996,30 +1146,79 @@ pub fn spawn_vsock_worker(
                     // `true` from the drain: the host's end is gone too, so nobody reads the rest.
                     conns.retain(|_, c| !drain_to_host(c) && !c.to_host.is_empty());
                     rx_packets.clear();
+                    eof_watched.clear();
+                } else {
+                    // Prune stale EOF watches for connections that closed or changed fd.
+                    eof_watched.retain(|&fd, k| {
+                        conns.get(k).is_some_and(|c| c.vmm_fd.as_raw_fd() == fd && c.host_sent_eof && !c.host_write_closed)
+                    });
                 }
+
                 for (&k, c) in conns.iter_mut() {
                     let mut ev = 0i16;
-                    if !guest_stopped && c.established && !c.host_sent_eof && rx_packets.len() < 128 {
-                        if c.peer_credit() > 0 {
-                            ev |= libc::POLLIN;
-                        } else if !c.credit_req_sent {
-                            c.credit_req_sent = true;
-                            let fwd = c.host_fwd_cnt;
-                            rx_packets.push_back(VsockPacket {
+                    // Retry any deferred credit update (including a deferred
+                    // `OP_CREDIT_REQUEST` response) or pending credit delta as
+                    // soon as `rx_packets` has capacity.
+                    if !guest_stopped
+                        && c.established
+                        && !c.host_write_closed
+                        && (c.credit_update_pending || c.host_fwd_cnt != c.last_reported_fwd_cnt)
+                    {
+                        let fwd = c.host_fwd_cnt;
+                        if push_ctrl(
+                            rx_packets,
+                            VsockPacket {
                                 src_cid: HOST_CID,
                                 dst_cid: GUEST_CID,
                                 src_port: k.host_port,
                                 dst_port: k.guest_port,
-                                op: OP_CREDIT_REQUEST,
+                                op: OP_CREDIT_UPDATE,
                                 flags: 0,
                                 buf_alloc: HOST_BUF_ALLOC,
                                 fwd_cnt: fwd,
                                 payload: Vec::new(),
-                            });
+                            },
+                        ) {
+                            c.last_reported_fwd_cnt = fwd;
+                            c.credit_update_pending = false;
+                        } else {
+                            c.credit_update_pending = true;
+                        }
+                    }
+                    if !guest_stopped && c.established && !c.host_sent_eof && rx_packets.len() < RX_DATA_CAP {
+                        if c.peer_credit() > 0 {
+                            ev |= libc::POLLIN;
+                        } else if !c.credit_req_sent {
+                            let fwd = c.host_fwd_cnt;
+                            if push_ctrl(
+                                rx_packets,
+                                VsockPacket {
+                                    src_cid: HOST_CID,
+                                    dst_cid: GUEST_CID,
+                                    src_port: k.host_port,
+                                    dst_port: k.guest_port,
+                                    op: OP_CREDIT_REQUEST,
+                                    flags: 0,
+                                    buf_alloc: HOST_BUF_ALLOC,
+                                    fwd_cnt: fwd,
+                                    payload: Vec::new(),
+                                },
+                            ) {
+                                c.credit_req_sent = true;
+                            }
                         }
                     }
                     if !c.to_host.is_empty() {
                         ev |= libc::POLLOUT;
+                    } else if !guest_stopped && c.established && c.host_sent_eof && !c.host_write_closed {
+                        // Watch for full host close (`EV_EOF` on `EVFILT_WRITE`) so
+                        // half-closed connections don't leak when the host drops its fd.
+                        let fd = c.vmm_fd.as_raw_fd();
+                        if let std::collections::hash_map::Entry::Vacant(e) = eof_watched.entry(fd)
+                            && register_eof_watch(eof_kq.as_raw_fd(), fd).is_ok()
+                        {
+                            e.insert(k);
+                        }
                     }
                     if ev != 0 {
                         pollfds.push(libc::pollfd { fd: c.vmm_fd.as_raw_fd(), events: ev, revents: 0 });
@@ -1035,7 +1234,7 @@ pub fn spawn_vsock_worker(
                 serve_queue(RX);
             }
 
-            // SAFETY: valid `pollfds` slice; block until wake pipe or socket activity
+            // SAFETY: valid `pollfds` slice; block until wake pipe, eof kqueue, or socket activity
             // (zero periodic idle wakeups).
             let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, -1) };
             if rc <= 0 {
@@ -1054,34 +1253,81 @@ pub fn spawn_vsock_worker(
                 let mut g = host.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let VsockInner { conns, rx_packets, .. } = &mut *g;
                 let mut to_remove = Vec::new();
-                for (i, &key) in keys.iter().enumerate() {
-                    let rev = pollfds[i + 1].revents;
-                    if rev == 0 {
-                        continue;
+
+                // Handle full-close (`EV_EOF`) notifications on half-closed connections.
+                if pollfds[1].revents & libc::POLLIN != 0 {
+                    let zero = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+                    loop {
+                        let n = unsafe {
+                            libc::kevent(eof_kq.as_raw_fd(), std::ptr::null(), 0, kevs.as_mut_ptr(), kevs.len() as i32, &zero)
+                        };
+                        if n <= 0 {
+                            break;
+                        }
+                        for ev in &kevs[..n as usize] {
+                            let fd = ev.ident as RawFd;
+                            if (ev.flags & libc::EV_EOF) != 0
+                                && let Some(&key) = eof_watched.get(&fd)
+                                && let Some(c) = conns.get_mut(&key)
+                                && c.vmm_fd.as_raw_fd() == fd
+                            {
+                                eof_watched.remove(&fd);
+                                let done = mark_host_write_closed(key, c, rx_packets);
+                                produced = true;
+                                if done {
+                                    to_remove.push((key, true));
+                                }
+                            }
+                        }
+                        if (n as usize) < kevs.len() {
+                            break;
+                        }
                     }
-                    let Some(c) = conns.get_mut(&key) else { continue };
-                    let (p, remove) = process_conn_poll_event(key, c, rev, rx_packets, &mut read_buf);
-                    if p {
-                        produced = true;
-                    }
-                    if let Some(send_rst) = remove {
-                        to_remove.push((key, send_rst));
+                }
+
+                // Rotate starting index across ready connections so one busy
+                // stream cannot fill `RX_DATA_CAP` and starve other streams.
+                let nkeys = keys.len();
+                if nkeys > 0 {
+                    let start = rr_cursor % nkeys;
+                    rr_cursor = rr_cursor.wrapping_add(1);
+                    for offset in 0..nkeys {
+                        let i = (start + offset) % nkeys;
+                        let rev = pollfds[i + 2].revents;
+                        if rev == 0 {
+                            continue;
+                        }
+                        let key = keys[i];
+                        let Some(c) = conns.get_mut(&key) else { continue };
+                        let (p, remove) =
+                            process_conn_poll_event(key, c, rev, rx_packets, &mut read_buf, VSOCK_READS_PER_TICK);
+                        if p {
+                            produced = true;
+                        }
+                        if let Some(send_rst) = remove {
+                            to_remove.push((key, send_rst));
+                        }
                     }
                 }
                 for (key, send_rst) in to_remove {
-                    conns.remove(&key);
+                    if let Some(c) = conns.remove(&key) {
+                        eof_watched.remove(&c.vmm_fd.as_raw_fd());
+                    }
                     if send_rst {
-                        rx_packets.push_back(VsockPacket {
-                            src_cid: HOST_CID,
-                            dst_cid: GUEST_CID,
-                            src_port: key.host_port,
-                            dst_port: key.guest_port,
-                            op: OP_RST,
-                            flags: 0,
-                            buf_alloc: 0,
-                            fwd_cnt: 0,
-                            payload: Vec::new(),
-                        });
+                        push_tracked_teardown(
+                            rx_packets,
+                            VsockPacket {
+                                src_cid: HOST_CID,
+                                dst_cid: GUEST_CID,
+                                src_port: key.host_port,
+                                dst_port: key.guest_port,
+                                op: OP_RST,
+                                flags: 0,
+                                buf_alloc: 0,
+                                fwd_cnt: 0,
+                                payload: Vec::new(),
+                            },
+                        );
                         produced = true;
                     }
                 }
@@ -1464,6 +1710,7 @@ mod tests {
                     host_sent_eof: false,
                     host_write_closed: false,
                     credit_req_sent: false,
+                    credit_update_pending: false,
                     established: true,
                     pending_dial: None,
                 },
@@ -1523,6 +1770,7 @@ mod tests {
                     host_sent_eof: false,
                     host_write_closed: false,
                     credit_req_sent: true,
+                    credit_update_pending: false,
                     established: true,
                     pending_dial: None,
                 },
@@ -1585,11 +1833,12 @@ mod tests {
             host_sent_eof: false,
             host_write_closed: false,
             credit_req_sent: false,
+            credit_update_pending: false,
             established: true,
             pending_dial: None,
         };
         let mut rx = VecDeque::new();
-        let (produced, remove) = process_conn_poll_event(key, &mut conn, libc::POLLIN | libc::POLLHUP, &mut rx, &mut buf);
+        let (produced, remove) = process_conn_poll_event(key, &mut conn, libc::POLLIN | libc::POLLHUP, &mut rx, &mut buf, 16);
         assert!(produced);
         assert!(conn.host_write_closed);
         assert!(conn.to_host.is_empty(), "failed write must clear to_host to prevent POLLOUT spin");
@@ -1625,11 +1874,12 @@ mod tests {
             host_sent_eof: false,
             host_write_closed: false,
             credit_req_sent: false,
+            credit_update_pending: false,
             established: true,
             pending_dial: None,
         };
         rx.clear();
-        let (p2, r2) = process_conn_poll_event(key, &mut conn2, libc::POLLIN | libc::POLLHUP, &mut rx, &mut buf);
+        let (p2, r2) = process_conn_poll_event(key, &mut conn2, libc::POLLIN | libc::POLLHUP, &mut rx, &mut buf, 16);
         assert!(p2);
         assert_eq!(r2, None, "zero credit at EPIPE must keep conn alive until unread bytes drain");
         assert!(conn2.host_write_closed);
@@ -1639,7 +1889,7 @@ mod tests {
         // Guest restores credit -> second pass drains unread bytes + EOF + OP_RST.
         conn2.peer_fwd_cnt = 4096;
         rx.clear();
-        let (p2b, r2b) = process_conn_poll_event(key, &mut conn2, libc::POLLIN | libc::POLLHUP, &mut rx, &mut buf);
+        let (p2b, r2b) = process_conn_poll_event(key, &mut conn2, libc::POLLIN | libc::POLLHUP, &mut rx, &mut buf, 16);
         assert!(p2b);
         assert_eq!(r2b, Some(true));
         assert_eq!(rx[0].op, OP_RW);
@@ -1679,6 +1929,7 @@ mod tests {
                 host_sent_eof: false,
                 host_write_closed: false,
                 credit_req_sent: false,
+                credit_update_pending: false,
                 established: true,
                 pending_dial: None,
             },
@@ -1710,7 +1961,7 @@ mod tests {
             let mut g = host.inner.lock().unwrap();
             let VsockInner { conns, rx_packets, .. } = &mut *g;
             let c = conns.get_mut(&key3).unwrap();
-            let (p, rem) = process_conn_poll_event(key3, c, libc::POLLIN | libc::POLLHUP, rx_packets, &mut buf);
+            let (p, rem) = process_conn_poll_event(key3, c, libc::POLLIN | libc::POLLHUP, rx_packets, &mut buf, 16);
             assert!(p);
             assert_eq!(rem, None, "pass 1 still has 16 KiB left to read");
             while let Some(pkt) = rx_packets.pop_front() {
@@ -1736,7 +1987,7 @@ mod tests {
             let mut g = host.inner.lock().unwrap();
             let VsockInner { conns, rx_packets, .. } = &mut *g;
             let c = conns.get_mut(&key3).unwrap();
-            let (p, rem) = process_conn_poll_event(key3, c, libc::POLLIN | libc::POLLHUP, rx_packets, &mut buf);
+            let (p, rem) = process_conn_poll_event(key3, c, libc::POLLIN | libc::POLLHUP, rx_packets, &mut buf, 16);
             assert!(p);
             assert_eq!(rem, Some(true), "pass 2 reaches EOF and tears down with OP_RST");
             let mut saw_shutdown = false;
@@ -1752,5 +2003,174 @@ mod tests {
             assert!(saw_shutdown);
         }
         assert_eq!(received, big_reply, "full 80 KiB reply must arrive byte-for-byte intact");
+    }
+
+    #[test]
+    fn vsock_caps_conns_with_agent_reservation_propagates_shut_rd_and_detects_post_eof_close() {
+        // 1. Connection cap reserves slots for priority (agent) port and caps control packets.
+        let (host, _wake_r) = VsockHost::new().unwrap();
+        host.inner.lock().unwrap().max_conns = 8;
+        host.set_priority_port(1024);
+        let dev = VirtioVsock::new(Arc::clone(&host));
+        let accepted = Arc::new(AtomicU32::new(0));
+        let a1 = Arc::clone(&accepted);
+        host.listen(2000, Arc::new(move |_fd| { a1.fetch_add(1, Ordering::SeqCst); }));
+        let a2 = Arc::clone(&accepted);
+        host.listen(1024, Arc::new(move |_fd| { a2.fetch_add(1, Ordering::SeqCst); }));
+
+        // Non-priority limit is 8 - min(64, 8/4) = 6; 7th non-priority gets OP_RST.
+        for gp in 1..=7u32 {
+            dev.handle_tx_packet(VsockPacket {
+                src_cid: GUEST_CID,
+                dst_cid: HOST_CID,
+                src_port: gp,
+                dst_port: 2000,
+                op: OP_REQUEST,
+                flags: 0,
+                buf_alloc: 65536,
+                fwd_cnt: 0,
+                payload: Vec::new(),
+            });
+        }
+        assert_eq!(host.inner.lock().unwrap().conns.len(), 6);
+        assert_eq!(host.inner.lock().unwrap().rx_packets.back().unwrap().op, OP_RST);
+
+        // Priority agent port (1024) still succeeds into the reserved slots.
+        dev.handle_tx_packet(VsockPacket {
+            src_cid: GUEST_CID,
+            dst_cid: HOST_CID,
+            src_port: 99,
+            dst_port: 1024,
+            op: OP_REQUEST,
+            flags: 0,
+            buf_alloc: 65536,
+            fwd_cnt: 0,
+            payload: Vec::new(),
+        });
+        assert_eq!(host.inner.lock().unwrap().conns.len(), 7);
+        assert_eq!(host.inner.lock().unwrap().rx_packets.back().unwrap().op, OP_RESPONSE);
+
+        // Control packet cap never grows past MAX_RX_PACKETS, and a full
+        // control queue rejects new dials without stranding connections.
+        {
+            let mut g = host.inner.lock().unwrap();
+            for i in 0..(MAX_RX_PACKETS + 50) {
+                let _ = push_ctrl(
+                    &mut g.rx_packets,
+                    VsockPacket {
+                        src_cid: HOST_CID,
+                        dst_cid: GUEST_CID,
+                        src_port: 1,
+                        dst_port: i as u32,
+                        op: OP_RST,
+                        flags: 0,
+                        buf_alloc: 0,
+                        fwd_cnt: 0,
+                        payload: Vec::new(),
+                    },
+                );
+            }
+            assert_eq!(g.rx_packets.len(), MAX_RX_PACKETS);
+        }
+        dev.handle_tx_packet(VsockPacket {
+            src_cid: GUEST_CID,
+            dst_cid: HOST_CID,
+            src_port: 100,
+            dst_port: 1024,
+            op: OP_REQUEST,
+            flags: 0,
+            buf_alloc: 65536,
+            fwd_cnt: 0,
+            payload: Vec::new(),
+        });
+        assert_eq!(host.inner.lock().unwrap().conns.len(), 7, "full control queue must not strand an accepted conn");
+        assert!(host.connect(9000, Duration::from_millis(10)).is_err(), "full control queue must refuse host dial");
+
+        // 2. Guest OP_SHUTDOWN(SHUTDOWN_RCV) calls shutdown(vmm_fd, SHUT_RD) so
+        //    unread kernel rx buffers are flushed and reads return EOF immediately.
+        let (host2, guest2, _guard2) = running_host();
+        let mut hconn = guest_connects(&host2, &guest2);
+        hconn.write_all(b"discard-me").unwrap();
+        guest2.handle_tx_packet(VsockPacket {
+            src_cid: GUEST_CID,
+            dst_cid: HOST_CID,
+            src_port: 5000,
+            dst_port: PORT,
+            op: OP_SHUTDOWN,
+            flags: SHUTDOWN_RCV,
+            buf_alloc: 0,
+            fwd_cnt: 0,
+            payload: Vec::new(),
+        });
+        {
+            let g = host2.inner.lock().unwrap();
+            let c = g.conns.get(&ConnKey { host_port: PORT, guest_port: 5000 }).unwrap();
+            assert!(c.host_sent_eof);
+            let mut probe = [0u8; 16];
+            let n = unsafe { libc::read(c.vmm_fd.as_raw_fd(), probe.as_mut_ptr().cast(), probe.len()) };
+            assert_eq!(n, 0, "shutdown(vmm_fd, SHUT_RD) must flush rx buffer and return EOF");
+        }
+
+        // 3. Host full-close after half-close (SHUT_WR -> host_sent_eof) is detected
+        //    by the kqueue EOF watcher across multiple concurrent sockets without
+        //    losing another socket's EV_EOF during registration.
+        let (host3, guest3, _guard3) = running_host();
+        let (tx3, rx3) = std::sync::mpsc::channel::<OwnedFd>();
+        host3.listen(PORT, Arc::new(move |fd| { let _ = tx3.send(fd); }));
+        for gp in [5000u32, 5001u32] {
+            guest3.handle_tx_packet(VsockPacket {
+                src_cid: GUEST_CID,
+                dst_cid: HOST_CID,
+                src_port: gp,
+                dst_port: PORT,
+                op: OP_REQUEST,
+                flags: 0,
+                buf_alloc: 65536,
+                fwd_cnt: 0,
+                payload: Vec::new(),
+            });
+            guest3.handle_tx_packet(VsockPacket {
+                src_cid: GUEST_CID,
+                dst_cid: HOST_CID,
+                src_port: gp,
+                dst_port: PORT,
+                op: OP_CREDIT_UPDATE,
+                flags: 0,
+                buf_alloc: 65536,
+                fwd_cnt: 0,
+                payload: Vec::new(),
+            });
+        }
+        let hconn3a = std::os::unix::net::UnixStream::from(rx3.recv_timeout(Duration::from_secs(2)).unwrap());
+        let hconn3b = std::os::unix::net::UnixStream::from(rx3.recv_timeout(Duration::from_secs(2)).unwrap());
+        // Half-close socket A first so it is registered on eof_kq.
+        hconn3a.shutdown(std::net::Shutdown::Write).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while host3.inner.lock().unwrap().conns.values().filter(|c| c.host_sent_eof).count() < 1 {
+            assert!(Instant::now() < deadline, "worker did not observe host SHUT_WR EOF on conn A");
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(host3.inner.lock().unwrap().conns.len(), 2, "half-closed conn must stay open");
+        // Drop A (queuing EV_EOF on eof_kq) right as B enters half-close (triggering
+        // register_eof_watch on B): registering B must NOT swallow A's EV_EOF.
+        drop(hconn3a);
+        hconn3b.shutdown(std::net::Shutdown::Write).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while host3.inner.lock().unwrap().conns.len() != 1
+            || !host3.inner.lock().unwrap().conns.values().all(|c| c.host_sent_eof)
+        {
+            assert!(Instant::now() < deadline, "post-EOF close on conn A was lost or B did not half-close");
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(hconn3b);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !host3.inner.lock().unwrap().conns.is_empty() {
+            assert!(Instant::now() < deadline, "post-EOF host full close on conn B was not detected");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let g = host3.inner.lock().unwrap();
+        assert!(g.rx_packets.iter().any(|p| p.op == OP_SHUTDOWN && p.flags == SHUTDOWN_RCV));
+        assert!(g.rx_packets.iter().any(|p| p.op == OP_RST));
     }
 }

@@ -241,10 +241,11 @@ impl Guest {
             return Err(io::Error::other("this is Kiri for Intel Macs, and this Mac has Apple silicon: install Kiri for Apple silicon from runkiri.com"));
         }
         #[cfg(target_os = "macos")]
-        if let Some(vmm) = opts.vmm {
-            kiri_vmm::set_vmm_config(Some(vmm));
-        } else {
-            kiri_vmm::set_vmm_config(crate::daemon::engine::vm_vmm_config());
+        {
+            let vmm_pref = opts.vmm.or_else(crate::daemon::engine::vm_vmm_config);
+            let nested = opts.nested_virtualization.unwrap_or(false)
+                && kiri_vmm::nested_virtualization_supported_for(vmm_pref);
+            kiri_vmm::set_vmm_state(vmm_pref, nested);
         }
         if !Vm::is_supported() {
             return Err(io::Error::other(if cfg!(target_os = "linux") {
@@ -280,6 +281,7 @@ impl Guest {
             nat_userspace: false,
             host_loopback: false,
             router_port: None,
+            dns_resolver: None,
             nested_virtualization: false,
         };
         #[cfg(target_os = "macos")]
@@ -343,6 +345,7 @@ impl Guest {
             nat_userspace: userspace_nat,
             host_loopback: crate::daemon::ports::host_loopback(),
             router_port: Some(crate::daemon::domains::routes),
+            dns_resolver: Some(kiri_vmm::DnsResolver(std::sync::Arc::new(crate::daemon::dns::resolve_wire_query))),
             // The Mac's folders a bind mount may name: /mnt/mac in the guest.
             share: opts.data_disk.then(mac_share),
             rosetta_tag: (opts.data_disk && !kiri_vmm::hvf_active()).then(|| "rosetta".to_owned()),

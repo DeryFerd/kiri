@@ -57,6 +57,8 @@ pub struct Config {
     /// Predicate returning true for host loopback ports served by the
     /// container-domain router, which userspace NAT must never forward to.
     pub router_port: Option<fn(u16) -> bool>,
+    /// Optional split-horizon host DNS resolver for userspace NAT gateway port 53.
+    pub dns_resolver: Option<crate::DnsResolver>,
     /// Enable nested virtualization (EL2 / `/dev/kvm` in the guest) on Apple
     /// Silicon M3+ / macOS 15+ (#1437).
     pub nested_virtualization: bool,
@@ -219,7 +221,7 @@ impl Vm {
             return crate::hvf::HvfVm::start(cfg).map(|h| Vm(VmBackend::Hvf(h)));
         }
         #[cfg(target_arch = "aarch64")]
-        if hvf_requested() && !crate::hvf::is_supported() {
+        if hvf_explicit() && !crate::hvf::is_supported() {
             eprintln!("[kiri-vmm] warning: vm.json requests vmm=hvf, which requires Apple Silicon and macOS 15+; falling back to Virtualization.framework");
         }
         VzVm::start(cfg).map(|v| Vm(VmBackend::Vz(v)))
@@ -347,6 +349,7 @@ impl VzVm {
                 nat_userspace: cfg.nat_userspace,
                 host_loopback: cfg.host_loopback,
                 router_port: cfg.router_port,
+                dns_resolver: cfg.dns_resolver.clone(),
                 nested_virtualization: cfg.nested_virtualization,
             };
             match Self::start_once(attempt_cfg) {
@@ -369,7 +372,12 @@ impl VzVm {
         // The userspace NAT runs before the VM, and stops with it.
         let (nat, nat_fd) = match (&cfg.nat_mac, cfg.nat_userspace) {
             (Some(mac), true) => {
-                let (nat, fd) = crate::usernet::SocketNat::start(mac, cfg.host_loopback, cfg.router_port)?;
+                let (nat, fd) = crate::usernet::SocketNat::start_with_dns(
+                    mac,
+                    cfg.host_loopback,
+                    cfg.router_port,
+                    cfg.dns_resolver.clone(),
+                )?;
                 (Some(nat), Some(fd))
             }
             _ => (None, None),
@@ -664,38 +672,83 @@ fn is_transient_storage_lock_error(err: &io::Error) -> bool {
     lower.contains("storage device")
 }
 
-/// Configured VMM backend from `vm.json` (`0 = auto/unset`, `1 = vz`, `2 = hvf`).
-/// `KIRI_VMM` in the environment always takes precedence over `vm.json`.
-static VMM_CONFIG: AtomicU8 = AtomicU8::new(0);
+/// Packed VMM state from `vm.json`:
+/// - bits `0..=1`: `vmm` (`0 = auto/unset`, `1 = vz`, `2 = hvf`)
+/// - bit `2` (`0x04`): whether nested virtualization (`/dev/kvm`) is enabled
+///   for capability-aware `"auto"` backend resolution.
+///
+/// Storing both fields in one `AtomicU8` guarantees readers never observe a
+/// torn `(vmm, nested)` combination. `KIRI_VMM` in the environment always takes
+/// precedence over `vm.json`.
+static VMM_STATE: AtomicU8 = AtomicU8::new(0);
 
-/// Records the `"vmm"` setting read from `vm.json` (`"auto"`, `"vz"`, or `"hvf"`).
-pub fn set_vmm_config(vmm: Option<&str>) {
-    let v = match vmm.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+const VMM_CFG_MASK: u8 = 0x03;
+const VMM_NESTED_BIT: u8 = 0x04;
+
+fn encode_vmm_cfg(vmm: Option<&str>) -> u8 {
+    match vmm.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("vz") => 1,
         Some("hvf") => 2,
         _ => 0,
-    };
-    VMM_CONFIG.store(v, Ordering::Relaxed);
+    }
+}
+
+/// Atomically records both `"vmm"` and effective nested-virtualization state
+/// from one configuration snapshot so readers never see a torn pair.
+pub fn set_vmm_state(vmm: Option<&str>, nested: bool) {
+    let bits = encode_vmm_cfg(vmm) | if nested { VMM_NESTED_BIT } else { 0 };
+    VMM_STATE.store(bits, Ordering::Relaxed);
+}
+
+/// Records the `"vmm"` setting read from `vm.json` (`"auto"`, `"vz"`, or `"hvf"`).
+pub fn set_vmm_config(vmm: Option<&str>) {
+    let cfg = encode_vmm_cfg(vmm);
+    let _ = VMM_STATE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some((cur & !VMM_CFG_MASK) | cfg));
+}
+
+/// Records whether nested virtualization is enabled for capability-aware
+/// `"auto"` VMM selection.
+pub fn set_vmm_nested_config(nested: bool) {
+    let _ = VMM_STATE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        Some(if nested { cur | VMM_NESTED_BIT } else { cur & !VMM_NESTED_BIT })
+    });
 }
 
 #[cfg(any(target_arch = "aarch64", test))]
-fn hvf_requested_for(env: Option<&str>, cfg: u8) -> bool {
+fn effective_vmm_pref_for(env: Option<&str>, cfg: u8) -> Option<&'static str> {
     if let Some(raw) = env {
         let t = raw.trim();
         if t.eq_ignore_ascii_case("hvf") {
-            return true;
+            return Some("hvf");
         }
-        if t.eq_ignore_ascii_case("vz") || t.eq_ignore_ascii_case("auto") {
-            return false;
+        if t.eq_ignore_ascii_case("vz") {
+            return Some("vz");
+        }
+        if t.eq_ignore_ascii_case("auto") {
+            return Some("auto");
         }
     }
-    cfg == 2
+    match cfg & VMM_CFG_MASK {
+        1 => Some("vz"),
+        2 => Some("hvf"),
+        _ => None,
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", test))]
+fn hvf_explicit_for(env: Option<&str>, cfg: u8) -> bool {
+    effective_vmm_pref_for(env, cfg) == Some("hvf")
+}
+
+#[cfg(any(target_arch = "aarch64", test))]
+fn hvf_selected_for(env: Option<&str>, cfg: u8, hvf_supported: bool, nested: bool) -> bool {
+    crate::resolve_vmm_backend(effective_vmm_pref_for(env, cfg), hvf_supported, nested) == "hvf"
 }
 
 #[cfg(target_arch = "aarch64")]
-fn hvf_requested() -> bool {
+fn hvf_explicit() -> bool {
     let env = std::env::var("KIRI_VMM").ok();
-    hvf_requested_for(env.as_deref(), VMM_CONFIG.load(Ordering::Relaxed))
+    hvf_explicit_for(env.as_deref(), VMM_STATE.load(Ordering::Relaxed) & VMM_CFG_MASK)
 }
 
 /// True when this Mac can run Kiri's native Hypervisor.framework backend
@@ -715,7 +768,14 @@ pub fn hvf_supported() -> bool {
 pub fn hvf_active() -> bool {
     #[cfg(target_arch = "aarch64")]
     {
-        hvf_requested() && crate::hvf::is_supported()
+        let env = std::env::var("KIRI_VMM").ok();
+        let state = VMM_STATE.load(Ordering::Relaxed);
+        hvf_selected_for(
+            env.as_deref(),
+            state & VMM_CFG_MASK,
+            crate::hvf::is_supported(),
+            (state & VMM_NESTED_BIT) != 0,
+        )
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -762,13 +822,13 @@ pub fn rosetta_installed() -> bool {
 }
 
 /// Whether Apple's Virtualization.framework supports nested virtualization
-/// (`/dev/kvm` inside the Linux guest) on this Mac (Apple M3+ and macOS 15+).
-/// Uses a runtime selector check so macOS 12.3-14.x never crashes (#1437).
-/// Never with Kiri's own Hypervisor.framework backend, which has no EL2.
-pub fn nested_virtualization_supported() -> bool {
+/// (`/dev/kvm` inside the Linux guest) on this Mac (Apple M3+ and macOS 15+)
+/// for an explicit candidate `vmm` preference without mutating global state.
+pub fn nested_virtualization_supported_for(vmm: Option<&str>) -> bool {
     #[cfg(target_arch = "aarch64")]
     {
-        if hvf_active() {
+        let env = std::env::var("KIRI_VMM").ok();
+        if hvf_explicit_for(env.as_deref(), encode_vmm_cfg(vmm)) && crate::hvf::is_supported() {
             return false;
         }
         use objc2::ClassType;
@@ -782,13 +842,36 @@ pub fn nested_virtualization_supported() -> bool {
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
+        let _ = vmm;
+        false
+    }
+}
+
+/// Whether Apple's Virtualization.framework supports nested virtualization
+/// (`/dev/kvm` inside the Linux guest) on this Mac (Apple M3+ and macOS 15+).
+/// Uses a runtime selector check so macOS 12.3-14.x never crashes (#1437).
+/// Returns false only when explicitly pinned to Hypervisor.framework (which has
+/// no EL2); under `"auto"`, nested virtualization remains selectable and
+/// automatically switches the backend to Virtualization.framework.
+pub fn nested_virtualization_supported() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let cfg = match VMM_STATE.load(Ordering::Relaxed) & VMM_CFG_MASK {
+            1 => Some("vz"),
+            2 => Some("hvf"),
+            _ => None,
+        };
+        nested_virtualization_supported_for(cfg)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
         false
     }
 }
 
 #[cfg(any(target_arch = "aarch64", test))]
-fn nested_virtualization_reason_for(hvf: bool) -> &'static str {
-    if hvf {
+fn nested_virtualization_reason_for(hvf_explicit_active: bool) -> &'static str {
+    if hvf_explicit_active {
         #[cfg(target_arch = "aarch64")]
         {
             return crate::hvf::NO_NESTED_VIRTUALIZATION;
@@ -801,12 +884,29 @@ fn nested_virtualization_reason_for(hvf: bool) -> &'static str {
     "requires Apple M3 or newer and macOS 15 or newer"
 }
 
+/// Human-readable explanation when nested virtualization cannot be enabled for
+/// a candidate `vmm` preference without mutating global state.
+pub fn nested_virtualization_unsupported_reason_for(vmm: Option<&str>) -> &'static str {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let env = std::env::var("KIRI_VMM").ok();
+        nested_virtualization_reason_for(
+            hvf_explicit_for(env.as_deref(), encode_vmm_cfg(vmm)) && crate::hvf::is_supported(),
+        )
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = vmm;
+        "requires Apple Silicon (M3 or newer) and macOS 15 or newer"
+    }
+}
+
 /// Human-readable explanation when nested virtualization cannot be enabled on
 /// this Mac (#1437).
 pub fn nested_virtualization_unsupported_reason() -> &'static str {
     #[cfg(target_arch = "aarch64")]
     {
-        nested_virtualization_reason_for(hvf_active())
+        nested_virtualization_reason_for(hvf_explicit() && crate::hvf::is_supported())
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -1138,19 +1238,34 @@ mod tests {
 
     #[test]
     fn hvf_preference_honors_env_over_config() {
-        // Default / auto stays on VZ unless configured or overridden.
-        assert!(!hvf_requested_for(None, 0));
-        assert!(!hvf_requested_for(None, 1));
-        assert!(hvf_requested_for(None, 2));
-        // Explicit KIRI_VMM env overrides vm.json in both directions.
-        assert!(hvf_requested_for(Some("hvf"), 0));
-        assert!(hvf_requested_for(Some("HVF"), 1));
-        assert!(!hvf_requested_for(Some("vz"), 2));
-        assert!(!hvf_requested_for(Some("auto"), 2));
+        // Default / auto selects HVF when supported and nested virt is off,
+        // and automatically selects VZ when nested virt is on or HVF unsupported.
+        assert!(hvf_selected_for(None, 0, true, false));
+        assert!(!hvf_selected_for(None, 0, true, true));
+        assert!(!hvf_selected_for(None, 0, false, false));
+        // Explicit vm.json vz / hvf.
+        assert!(!hvf_selected_for(None, 1, true, false));
+        assert!(hvf_selected_for(None, 2, true, false));
+        assert!(hvf_selected_for(None, 2, true, true));
+        assert!(!hvf_selected_for(None, 2, false, false));
+        // Explicit KIRI_VMM env overrides vm.json in all directions.
+        assert!(hvf_selected_for(Some("hvf"), 0, true, true));
+        assert!(hvf_selected_for(Some("HVF"), 1, true, false));
+        assert!(!hvf_selected_for(Some("vz"), 2, true, false));
+        assert!(hvf_selected_for(Some("auto"), 1, true, false));
+        assert!(!hvf_selected_for(Some("auto"), 2, true, true));
         // Unrecognized env falls back to vm.json config.
-        assert!(hvf_requested_for(Some("bogus"), 2));
-        assert!(!hvf_requested_for(Some("bogus"), 1));
-        // Nested virtualization reason follows active HVF state regardless of source.
+        assert!(hvf_selected_for(Some("bogus"), 2, true, false));
+        assert!(!hvf_selected_for(Some("bogus"), 1, true, false));
+        assert!(hvf_selected_for(Some("bogus"), 0, true, false));
+        assert!(!hvf_selected_for(Some("bogus"), 0, true, true));
+        // Explicit HVF pinning vs auto (auto keeps nested virt selectable).
+        assert!(!hvf_explicit_for(None, 0));
+        assert!(!hvf_explicit_for(Some("auto"), 2));
+        assert!(!hvf_explicit_for(Some("vz"), 2));
+        assert!(hvf_explicit_for(None, 2));
+        assert!(hvf_explicit_for(Some("hvf"), 0));
+        // Nested virtualization reason follows explicit HVF state.
         assert!(nested_virtualization_reason_for(true).contains("Hypervisor.framework"));
         assert!(nested_virtualization_reason_for(false).contains("Apple M3"));
     }

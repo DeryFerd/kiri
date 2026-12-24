@@ -143,17 +143,43 @@ fn relay_one(stream: &kiri_vmm::VsockStream) {
         crate::diag::warn!("the VM's DNS at its gateway did not answer; container lookups go through the Mac");
     }
     let scutil = cached_scutil_dns();
-    let reply = resolve_relayed_query(
+    let reply = resolve_relayed_query_policy(
         query,
         Path::new("/etc/resolv.conf"),
         Path::new("/etc/resolver"),
         &scutil,
         super::ports::host_port_53_published(),
+        super::ports::host_loopback(),
         Some(&SELF_LOOP_WARNED),
     );
     let rlen = reply.len().min(usize::from(u16::MAX));
     let hdr = (rlen as u16).to_be_bytes();
     let _ = conn.write_all(&hdr).and_then(|()| conn.write_all(&reply[..rlen]));
+}
+
+/// Resolves a raw DNS wire query using macOS's full split-horizon resolver
+/// stack (`scutil --dns`, `/etc/resolver`, `/etc/resolv.conf`, Happy-Eyeballs
+/// failover, and `DNSServiceGetAddrInfo` DoH/DoT fallback). Keeps the blanket
+/// `allow_host_loopback` policy (`KIRI_HOST_LOOPBACK=off`) separate from the
+/// port-53 relay-loop guard (`skip_loopback_53`). Returns `None` if `query` is
+/// not a valid standard DNS query.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn resolve_wire_query(query: &[u8], allow_host_loopback: bool, skip_loopback_53: bool) -> Option<Vec<u8>> {
+    if !(12..=4096).contains(&query.len()) || !is_query(query) {
+        return None;
+    }
+    let scutil = cached_scutil_dns();
+    let allow_lb = allow_host_loopback && super::ports::host_loopback();
+    let skip_53 = skip_loopback_53 || super::ports::host_port_53_published();
+    Some(resolve_relayed_query_policy(
+        query,
+        Path::new("/etc/resolv.conf"),
+        Path::new("/etc/resolver"),
+        &scutil,
+        skip_53,
+        allow_lb,
+        Some(&SELF_LOOP_WARNED),
+    ))
 }
 
 fn should_warn_gateway_dns(shared_nat_active: bool, said: &AtomicBool) -> bool {
@@ -581,6 +607,7 @@ fn parse_scutil_dns(text: &str) -> ScutilDns {
     out
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn resolve_relayed_query(
     query: &[u8],
     resolv_conf: &Path,
@@ -589,12 +616,26 @@ fn resolve_relayed_query(
     skip_loopback_53: bool,
     warn_once: Option<&AtomicBool>,
 ) -> Vec<u8> {
-    resolve_relayed_query_with(
+    resolve_relayed_query_policy(query, resolv_conf, resolver_dir, scutil, skip_loopback_53, true, warn_once)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_relayed_query_policy(
+    query: &[u8],
+    resolv_conf: &Path,
+    resolver_dir: &Path,
+    scutil: &ScutilDns,
+    skip_loopback_53: bool,
+    allow_host_loopback: bool,
+    warn_once: Option<&AtomicBool>,
+) -> Vec<u8> {
+    resolve_relayed_query_policy_with(
         query,
         resolv_conf,
         resolver_dir,
         scutil,
         skip_loopback_53,
+        allow_host_loopback,
         warn_once,
         RELAY_STAGGER,
         RELAY_BUDGET,
@@ -609,6 +650,7 @@ enum SystemLookup {
     Failed,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn resolve_relayed_query_with<F>(
     query: &[u8],
@@ -624,15 +666,53 @@ fn resolve_relayed_query_with<F>(
 where
     F: FnOnce(&str, u16) -> SystemLookup,
 {
+    resolve_relayed_query_policy_with(
+        query,
+        resolv_conf,
+        resolver_dir,
+        scutil,
+        skip_loopback_53,
+        true,
+        warn_once,
+        stagger,
+        budget,
+        sys_lookup,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_relayed_query_policy_with<F>(
+    query: &[u8],
+    resolv_conf: &Path,
+    resolver_dir: &Path,
+    scutil: &ScutilDns,
+    skip_loopback_53: bool,
+    allow_host_loopback: bool,
+    warn_once: Option<&AtomicBool>,
+    stagger: Duration,
+    budget: Duration,
+    sys_lookup: F,
+) -> Vec<u8>
+where
+    F: FnOnce(&str, u16) -> SystemLookup,
+{
     let name = question_name(query).unwrap_or_default();
-    let (servers, system_supplemental, domain_scoped) =
-        select_mac_resolvers_full(&name, resolv_conf, resolver_dir, scutil, skip_loopback_53, warn_once);
+    let (servers, system_supplemental, domain_scoped) = select_mac_resolvers_full(
+        &name,
+        resolv_conf,
+        resolver_dir,
+        scutil,
+        skip_loopback_53,
+        allow_host_loopback,
+        warn_once,
+    );
     let nxdomain_on_empty = servers.is_empty() && system_supplemental;
     let outcome = relay_query_outcome(query, &servers, stagger, budget);
     match outcome {
         RelayOutcome::Answered(reply) => reply,
         RelayOutcome::UpstreamError(err_reply) => {
             if !skip_loopback_53
+                && allow_host_loopback
                 && (!domain_scoped || system_supplemental)
                 && let Some(reply) = system_resolve_reply_with(query, &name, nxdomain_on_empty, sys_lookup)
             {
@@ -642,6 +722,7 @@ where
         }
         RelayOutcome::Unanswered => {
             if !skip_loopback_53
+                && allow_host_loopback
                 && (!domain_scoped || system_supplemental)
                 && let Some(reply) = system_resolve_reply_with(query, &name, nxdomain_on_empty, sys_lookup)
             {
@@ -996,17 +1077,26 @@ fn select_mac_resolvers(
     skip_loopback_53: bool,
     warn_once: Option<&AtomicBool>,
 ) -> (Vec<SocketAddr>, bool) {
-    let (servers, system_supplemental, _) =
-        select_mac_resolvers_full(raw_name, resolv_conf, resolver_dir, scutil, skip_loopback_53, warn_once);
+    let (servers, system_supplemental, _) = select_mac_resolvers_full(
+        raw_name,
+        resolv_conf,
+        resolver_dir,
+        scutil,
+        skip_loopback_53,
+        true,
+        warn_once,
+    );
     (servers, system_supplemental)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn select_mac_resolvers_full(
     raw_name: &str,
     resolv_conf: &Path,
     resolver_dir: &Path,
     scutil: &ScutilDns,
     skip_loopback_53: bool,
+    allow_host_loopback: bool,
     warn_once: Option<&AtomicBool>,
 ) -> (Vec<SocketAddr>, bool, bool) {
     let name = raw_name.trim_matches('.').to_ascii_lowercase();
@@ -1090,6 +1180,11 @@ fn select_mac_resolvers_full(
         }
     };
 
+    if !allow_host_loopback {
+        // KIRI_HOST_LOOPBACK=off forbids reaching any host loopback resolver
+        // regardless of port (e.g. 127.0.0.1:5353).
+        servers.retain(|s| !s.ip().to_canonical().is_loopback());
+    }
     if skip_loopback_53 {
         let before = servers.len();
         servers.retain(|s| !(s.port() == 53 && s.ip().to_canonical().is_loopback()));
@@ -1292,6 +1387,29 @@ mod tests {
             strs(super::mac_resolvers_with("a.highport.example", &conf, &resolvers, true, Some(&warned))),
             ["127.0.0.1:5353"]
         );
+
+        // When KIRI_HOST_LOOPBACK=off (allow_host_loopback == false), ALL loopback
+        // resolvers on any port (including 127.0.0.1:5353) are filtered out.
+        let (no_lb_high, _, _) = super::select_mac_resolvers_full(
+            "a.highport.example",
+            &conf,
+            &resolvers,
+            &super::ScutilDns::default(),
+            false,
+            false,
+            None,
+        );
+        assert!(no_lb_high.is_empty(), "KIRI_HOST_LOOPBACK=off must filter 127.0.0.1:5353");
+        let (no_lb_primary, _, _) = super::select_mac_resolvers_full(
+            "example.com",
+            &conf,
+            &resolvers,
+            &super::ScutilDns::default(),
+            false,
+            false,
+            None,
+        );
+        assert_eq!(strs(no_lb_primary), ["192.168.1.1:53"]);
 
         // With only loopback :53 in resolv.conf, filtering returns empty (SERVFAIL) instead of looping.
         std::fs::write(&conf, "nameserver 127.0.0.1\nnameserver ::1\n").unwrap();

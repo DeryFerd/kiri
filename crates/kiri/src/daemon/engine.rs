@@ -682,6 +682,28 @@ pub fn vm_vmm_config() -> Option<&'static str> {
     resources()["vmm"].as_str().and_then(parse_vmm_setting)
 }
 
+/// Reads `"vmm"` and `"nested_virtualization"` from a single `vm.json` snapshot
+/// (combining with `KIRI_NESTED_VIRTUALIZATION`) so callers never observe
+/// mismatched fields across a concurrent config rewrite.
+pub fn vm_vmm_and_nested_snapshot() -> (Option<&'static str>, bool) {
+    if !cfg!(target_os = "macos") {
+        return (None, false);
+    }
+    let res = resources();
+    let vmm = res["vmm"].as_str().and_then(parse_vmm_setting);
+    let env_nested = std::env::var("KIRI_NESTED_VIRTUALIZATION").ok();
+    let nested = nested_virtualization_for(env_nested.as_deref(), res["nested_virtualization"].as_bool());
+    (vmm, nested)
+}
+
+/// Synchronizes `kiri_vmm`'s cached VMM and nested-virtualization preferences
+/// from a single `vm.json` snapshot and publishes them atomically.
+pub fn sync_vmm_config() {
+    let (vmm, want_nested) = vm_vmm_and_nested_snapshot();
+    let active_nested = want_nested && kiri_vmm::nested_virtualization_supported_for(vmm);
+    kiri_vmm::set_vmm_state(vmm, active_nested);
+}
+
 /// Explicit `KIRI_VMM` override from the environment, if valid.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn vmm_env() -> Option<&'static str> {
@@ -3615,11 +3637,12 @@ impl Engine {
         self.uplink.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Waits up to 2 s for macOS `bootpd` to lease `eth0` in the VM; if DHCP
-    /// does not answer (e.g. another app bound UDP port 67), configures the
-    /// VM's uplink directly from the Mac's `vmnet` bridge (#435).
+    /// Waits up to 2 s for `eth0` DHCP in the VM. Under macOS shared NAT, falls
+    /// back to discovering the Mac's `vmnet` bridge (`#435`). Under userspace
+    /// NAT (always active on HVF), skips `vmnet::discover_uplink()` and configures
+    /// the deterministic userspace NAT subnet (`192.168.64.2/24`, gw `192.168.64.1`).
     #[cfg(target_os = "macos")]
-    fn ensure_uplink(&self, vm: &VmLink) {
+    fn ensure_uplink(&self, vm: &VmLink, userspace_nat: bool) {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {
             if let Ok((ip, gw)) = vm.uplink() {
@@ -3638,6 +3661,31 @@ impl Engine {
                 break;
             }
             std::thread::sleep(left.min(Duration::from_millis(100)));
+        }
+        if userspace_nat {
+            let ip_bytes = kiri_vmm::usernet::GUEST_IP;
+            let gw_bytes = kiri_vmm::usernet::GW_IP;
+            let status = match vm.set_uplink(ip_bytes, 24, gw_bytes, gw_bytes) {
+                Ok(()) => {
+                    let ip = format!("{}/24", std::net::Ipv4Addr::from(ip_bytes));
+                    let gw = std::net::Ipv4Addr::from(gw_bytes).to_string();
+                    crate::diag::warn!(
+                        "userspace NAT DHCP did not finish within 2 s; configured static userspace uplink",
+                        ip = ip,
+                        gateway = gw,
+                        dns = gw
+                    );
+                    serde_json::json!({"mode": "static-fallback", "nat": "userspace", "ip": ip, "gateway": gw, "dns": gw})
+                }
+                Err(reason) => {
+                    let reason = reason.to_string();
+                    let warning = format!("VM has no IPv4 uplink: userspace NAT static fallback failed: {reason}");
+                    crate::diag::warn!("userspace NAT static uplink fallback failed", error = reason);
+                    serde_json::json!({"mode": "fallback-failed", "nat": "userspace", "reason": reason, "warning": warning})
+                }
+            };
+            *self.uplink.lock().unwrap_or_else(|e| e.into_inner()) = status;
+            return;
         }
         let udp67 = super::vmnet::udp67_holder();
         let status = match super::vmnet::discover_uplink(self.store.root())
@@ -3733,21 +3781,21 @@ impl Engine {
         if recovery && !self.lock().containers.values().any(recover_after_vm_loss) {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "VM recovery was canceled"));
         }
-        kiri_vmm::set_vmm_config(vm_vmm_config());
-        let active_hvf = kiri_vmm::hvf_active();
-        let (ceiling, cpus, disk_cfg, shared_nat_cfg, balloon, swap) = (memory_ceiling(), vm_cpus(), vm_disk_gb_config(), shared_nat(), balloon_enabled(), vm_swap_mib());
-        // Kiri's userspace NAT (and the native HVF backend) replaces shared NAT (InternetSharing).
-        let (shared_nat, userspace_nat) = effective_nat_modes(shared_nat_cfg, userspace_nat(), active_hvf);
-        let want_nested = nested_virtualization();
-        let active_nested = if want_nested && !nested_virtualization_supported() {
+        let (vmm_cfg, want_nested) = vm_vmm_and_nested_snapshot();
+        let active_nested = if want_nested && !kiri_vmm::nested_virtualization_supported_for(vmm_cfg) {
             crate::diag::warn!(
                 "nested virtualization requested but not supported on this Mac; booting without /dev/kvm",
-                reason = nested_virtualization_unsupported_reason()
+                reason = kiri_vmm::nested_virtualization_unsupported_reason_for(vmm_cfg)
             );
             false
         } else {
             want_nested
         };
+        kiri_vmm::set_vmm_state(vmm_cfg, active_nested);
+        let active_hvf = kiri_vmm::hvf_active();
+        let (ceiling, cpus, disk_cfg, shared_nat_cfg, balloon, swap) = (memory_ceiling(), vm_cpus(), vm_disk_gb_config(), shared_nat(), balloon_enabled(), vm_swap_mib());
+        // Kiri's userspace NAT (and the native HVF backend) replaces shared NAT (InternetSharing).
+        let (shared_nat, userspace_nat) = effective_nat_modes(shared_nat_cfg, userspace_nat(), active_hvf);
         let memory_min = memory_min_bytes(ceiling);
         self.ceiling.store(ceiling, std::sync::atomic::Ordering::Relaxed);
         self.cpus.store(cpus, std::sync::atomic::Ordering::Relaxed);
@@ -3773,7 +3821,7 @@ impl Engine {
             userspace_nat: Some(userspace_nat),
             swap_mib: Some(swap),
             nested_virtualization: Some(active_nested),
-            vmm: Some(if active_hvf { "hvf" } else { "vz" }),
+            vmm: Some(vmm_cfg.unwrap_or("auto")),
             ..Default::default()
         })
         .map_err(|e| {
@@ -3885,7 +3933,7 @@ impl Engine {
         }
         #[cfg(target_os = "macos")]
         if shared_nat || userspace_nat {
-            self.ensure_uplink(&vm);
+            self.ensure_uplink(&vm, userspace_nat);
             if userspace_nat {
                 self.uplink.lock().unwrap_or_else(|e| e.into_inner())["nat"] = serde_json::json!("userspace");
             }
@@ -6182,7 +6230,7 @@ impl Engine {
     /// `kiri vm set --vmm` without racing an in-progress boot or overwriting a
     /// live VM's active backend.
     pub fn sync_vmm_if_asleep(&self) {
-        self.sync_vmm_if_asleep_with(|| kiri_vmm::set_vmm_config(vm_vmm_config()));
+        self.sync_vmm_if_asleep_with(sync_vmm_config);
     }
 
     /// Running VM backend when awake or booting, or live configured backend when asleep.
@@ -6199,7 +6247,7 @@ impl Engine {
         if self.is_awake() {
             if self.running_hvf.load(std::sync::atomic::Ordering::Relaxed) { "hvf" } else { "vz" }
         } else {
-            kiri_vmm::set_vmm_config(vm_vmm_config());
+            sync_vmm_config();
             kiri_vmm::vmm_backend()
         }
     }

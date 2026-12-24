@@ -18,9 +18,11 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use crate::DnsResolver;
 
 const ETH_HLEN: usize = 14;
 const ETH_P_IPV4: u16 = 0x0800;
@@ -43,19 +45,30 @@ const GW_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x01];
 
 const TCP_MSS: usize = 1460;
 const TCP_RECV_WIN: u16 = 65535;
-const TCP_MAX_INFLIGHT: usize = 128 * 1024;
+/// RFC 7323 Window Scale shift advertised when the guest offers WScale on SYN.
+/// Shift 2 scales 16-bit window values up to 262,140 bytes (`MAX_TCP_TO_HOST`).
+const TCP_OUR_WSCALE: u8 = 2;
+const TCP_MAX_INFLIGHT: usize = 1024 * 1024;
 const MAX_UDP_PAYLOAD: usize = 1472;
 const MAX_UDP_FLOWS: usize = 2048;
+const MAX_UDP_RECV_PER_TICK: usize = 64;
 const MAX_TCP_FLOWS: usize = 1024;
-const MAX_TCP_TO_HOST: usize = TCP_RECV_WIN as usize;
+const MAX_TCP_TO_HOST: usize = 256 * 1024;
 const RX_DATA_CAP: usize = 1024;
 const RX_CTRL_CAP: usize = 4096;
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const UDP_DNS_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const TCP_RETX_INTERVAL: Duration = Duration::from_millis(250);
+const TCP_PERSIST_INTERVAL: Duration = Duration::from_millis(500);
+const TCP_ZERO_WIN_TIMEOUT: Duration = Duration::from_secs(120);
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const TCP_UNACKED_TIMEOUT: Duration = Duration::from_secs(30);
 const TCP_FIN_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_FRAG_ENTRIES: usize = 32;
+const MAX_FRAG_BYTES: usize = 256 * 1024;
+const FRAG_TIMEOUT: Duration = Duration::from_secs(5);
+const DNS_WORKERS: usize = 4;
+const DNS_QUEUE_CAP: usize = 64;
 
 /// Refcount incremented by the daemon while a container publishes host port 53
 /// so userspace NAT skips host loopback DNS (`127.0.0.1`/`::1`) and prevents a
@@ -218,7 +231,25 @@ fn build_tcp_frame(
     mss_opt: bool,
     data: &[u8],
 ) -> Vec<u8> {
-    let hdr_len = if mss_opt { 24 } else { 20 };
+    build_tcp_frame_opts(dst_mac, src_ip, src_port, dst_ip, dst_port, seq, ack, flags, window, mss_opt, None, data)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_tcp_frame_opts(
+    dst_mac: [u8; 6],
+    src_ip: [u8; 4],
+    src_port: u16,
+    dst_ip: [u8; 4],
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    mss_opt: bool,
+    wscale_opt: Option<u8>,
+    data: &[u8],
+) -> Vec<u8> {
+    let hdr_len = 20 + if mss_opt { 4 } else { 0 } + if wscale_opt.is_some() { 4 } else { 0 };
     let mut tcp = Vec::with_capacity(hdr_len + data.len());
     tcp.extend_from_slice(&src_port.to_be_bytes());
     tcp.extend_from_slice(&dst_port.to_be_bytes());
@@ -231,6 +262,10 @@ fn build_tcp_frame(
     tcp.extend_from_slice(&0u16.to_be_bytes()); // urgent
     if mss_opt {
         tcp.extend_from_slice(&[2, 4, (TCP_MSS >> 8) as u8, (TCP_MSS & 0xff) as u8]);
+    }
+    if let Some(ws) = wscale_opt {
+        // NOP (1) + Window Scale (kind=3, len=3, shift=ws) keeps 32-bit alignment.
+        tcp.extend_from_slice(&[1, 3, 3, ws.min(14)]);
     }
     tcp.extend_from_slice(data);
     let csum = transport_checksum(src_ip, dst_ip, IPPROTO_TCP, &tcp);
@@ -354,9 +389,22 @@ fn next_tcp_flow_id() -> u64 {
     NEXT_TCP_FLOW_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+#[derive(Default)]
+struct TcpDnsState {
+    rx_buf: Vec<u8>,
+    tx_buf: VecDeque<u8>,
+    queries_served: u8,
+    in_flight: bool,
+    closing: bool,
+}
+
+const MAX_TCP_DNS_RX: usize = 4096 + 2;
+const TCP_DNS_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+
 struct TcpFlow {
     id: u64,
-    fd: OwnedFd,
+    fd: Option<OwnedFd>,
+    tcp_dns: Option<TcpDnsState>,
     state: TcpState,
     /// Next sequence number we will send to the guest.
     host_seq: u32,
@@ -367,6 +415,8 @@ struct TcpFlow {
     /// Guest's advertised receive window (scaled if negotiated).
     guest_win: usize,
     guest_wscale: u8,
+    /// Host receive window scale shift advertised in SYN+ACK (`0` if unscaled).
+    host_wscale: u8,
     /// Bytes received from guest waiting to be written to host socket.
     to_host: VecDeque<u8>,
     /// Unacknowledged bytes sent to guest (starts after any unacked SYN).
@@ -380,16 +430,25 @@ struct TcpFlow {
     /// bytes are ACKed & discarded while the poll worker finishes draining
     /// unread peer response bytes (e.g. HTTP 413) until EOF (`FIN`) or read error.
     host_write_closed: bool,
-    /// Most recent receive window advertised to the guest.
+    /// Most recent receive window advertised to the guest (raw wire `u16`).
     last_rx_win: u16,
     last_tx: Instant,
     /// Last time `unacked` became empty or made forward ACK progress.
     last_ack_progress: Instant,
+    /// When the guest first advertised `guest_win == 0` (cleared when > 0).
+    zero_win_since: Option<Instant>,
+    /// Last time we sent a zero-window persist probe (`seq = host_seq - 1`).
+    last_persist_probe: Instant,
     last_active: Instant,
 }
 
 fn tcp_recv_win(flow: &TcpFlow) -> u16 {
-    (TCP_RECV_WIN as usize).saturating_sub(flow.to_host.len()).min(TCP_RECV_WIN as usize) as u16
+    let room = MAX_TCP_TO_HOST.saturating_sub(flow.to_host.len());
+    (room >> flow.host_wscale).min(TCP_RECV_WIN as usize) as u16
+}
+
+fn tcp_syn_wscale_opt(flow: &TcpFlow) -> Option<u8> {
+    (flow.host_wscale > 0).then_some(flow.host_wscale)
 }
 
 /// Drains `flow.to_host` into the host socket; returns `(reset, win_update_ack)`.
@@ -400,7 +459,9 @@ fn drain_tcp_and_maybe_ack(guest_mac: [u8; 6], k: FlowKey, flow: &mut TcpFlow) -
         return (true, None);
     }
     let after_win = tcp_recv_win(flow);
-    let reopened = flow.last_rx_win < TCP_MSS as u16 && (after_win >= TCP_MSS as u16 || (flow.to_host.is_empty() && after_win > flow.last_rx_win));
+    let prev_bytes = (flow.last_rx_win as usize) << flow.host_wscale;
+    let after_bytes = (after_win as usize) << flow.host_wscale;
+    let reopened = prev_bytes < TCP_MSS && (after_bytes >= TCP_MSS || (flow.to_host.is_empty() && after_win > flow.last_rx_win));
     if reopened {
         flow.last_rx_win = after_win;
         let ack = build_tcp_frame(
@@ -488,12 +549,368 @@ struct IcmpFlow {
     last_active: Instant,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FragKey {
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    ip_id: u16,
+    proto: u8,
+}
+
+struct FragEntry {
+    /// Non-overlapping `(offset, payload)` chunks buffered so far.
+    chunks: Vec<(usize, Vec<u8>)>,
+    first_ihl: Option<usize>,
+    max_end: usize,
+    total_len: Option<usize>,
+    stored_bytes: usize,
+    created: Instant,
+}
+
+#[derive(Default)]
+struct FragTable {
+    entries: HashMap<FragKey, FragEntry>,
+    total_bytes: usize,
+}
+
+impl FragTable {
+    fn reap(&mut self, now: Instant) {
+        let mut freed = 0usize;
+        self.entries.retain(|_, e| {
+            let keep = now.saturating_duration_since(e.created) < FRAG_TIMEOUT;
+            if !keep {
+                freed += e.stored_bytes;
+            }
+            keep
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(freed);
+    }
+
+    /// Inserts one IPv4 fragment. Returns `Some(reassembled_payload)` once every
+    /// byte in `[0..total_len)` has arrived without gaps. Enforces strict entry,
+    /// byte, and RFC 791 `65535 - first_ihl` length bounds.
+    fn insert(&mut self, key: FragKey, ihl: usize, frag_off: usize, mf: bool, data: &[u8], now: Instant) -> Option<Vec<u8>> {
+        if data.is_empty() || !(20..=60).contains(&ihl) {
+            return None;
+        }
+        // RFC 791: non-final fragments must be 8-byte multiples.
+        if mf && !data.len().is_multiple_of(8) {
+            return None;
+        }
+        let end = frag_off.checked_add(data.len())?;
+        let preliminary_max = 65_535usize.saturating_sub(if frag_off == 0 { ihl } else { 20 });
+        if end > preliminary_max {
+            return None;
+        }
+        if !self.entries.contains_key(&key) {
+            if self.entries.len() >= MAX_FRAG_ENTRIES {
+                self.reap(now);
+            }
+            if self.entries.len() >= MAX_FRAG_ENTRIES
+                && let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.created).map(|(&k, _)| k)
+                && let Some(removed) = self.entries.remove(&oldest)
+            {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.stored_bytes);
+            }
+        }
+        if self.total_bytes.saturating_add(data.len()) > MAX_FRAG_BYTES {
+            self.reap(now);
+            if self.total_bytes.saturating_add(data.len()) > MAX_FRAG_BYTES {
+                return None;
+            }
+        }
+        let entry = self.entries.entry(key).or_insert_with(|| FragEntry {
+            chunks: Vec::new(),
+            first_ihl: None,
+            max_end: 0,
+            total_len: None,
+            stored_bytes: 0,
+            created: now,
+        });
+        // Reject overlapping or duplicate fragment offsets cleanly (RFC 5722).
+        for (off, existing) in &entry.chunks {
+            let ex_end = off + existing.len();
+            if frag_off < ex_end && end > *off {
+                if let Some(removed) = self.entries.remove(&key) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.stored_bytes);
+                }
+                return None;
+            }
+        }
+        let effective_first_ihl = if frag_off == 0 { Some(ihl) } else { entry.first_ihl };
+        let new_max_end = entry.max_end.max(end);
+        if let Some(f_ihl) = effective_first_ihl
+            && new_max_end > 65_535usize.saturating_sub(f_ihl)
+        {
+            if let Some(removed) = self.entries.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.stored_bytes);
+            }
+            return None;
+        }
+        if !mf {
+            if let Some(prev) = entry.total_len
+                && prev != end
+            {
+                if let Some(removed) = self.entries.remove(&key) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.stored_bytes);
+                }
+                return None;
+            }
+            entry.total_len = Some(end);
+        }
+        if frag_off == 0 {
+            entry.first_ihl = Some(ihl);
+        }
+        entry.max_end = new_max_end;
+        entry.chunks.push((frag_off, data.to_vec()));
+        entry.stored_bytes += data.len();
+        self.total_bytes += data.len();
+
+        let total = entry.total_len?;
+        if entry.stored_bytes != total {
+            return None;
+        }
+        let mut removed = self.entries.remove(&key)?;
+        self.total_bytes = self.total_bytes.saturating_sub(removed.stored_bytes);
+        removed.chunks.sort_unstable_by_key(|(off, _)| *off);
+        let mut cursor = 0usize;
+        let mut out = Vec::with_capacity(total);
+        for (off, chunk) in removed.chunks {
+            if off != cursor {
+                return None;
+            }
+            out.extend_from_slice(&chunk);
+            cursor += chunk.len();
+        }
+        (cursor == total).then_some(out)
+    }
+}
+
+enum DnsJob {
+    Udp { src_ip: [u8; 4], src_port: u16, query: Vec<u8>, allow_host_loopback: bool, skip_loopback_53: bool },
+    TcpQuery { key: FlowKey, flow_id: u64, query: Vec<u8>, allow_host_loopback: bool, skip_loopback_53: bool },
+}
+
+struct DnsQueue {
+    jobs: VecDeque<DnsJob>,
+    stop: bool,
+}
+
+/// Bounded 4-worker DNS pool handling `GW_IP:53` (UDP and complete TCP queries)
+/// through the daemon's split-horizon macOS resolver (`scutil --dns`,
+/// `/etc/resolver`, Happy-Eyeballs failover, DoH/DoT fallback) without
+/// blocking `kiri-net-io` or holding workers on idle guest TCP connections.
+struct DnsPool {
+    queue: Arc<(Mutex<DnsQueue>, Condvar)>,
+}
+
+impl DnsPool {
+    fn spawn(resolver: DnsResolver, host: Weak<NetHost>) -> io::Result<Self> {
+        let pool = Self {
+            queue: Arc::new((Mutex::new(DnsQueue { jobs: VecDeque::new(), stop: false }), Condvar::new())),
+        };
+        for idx in 0..DNS_WORKERS {
+            let q = Arc::clone(&pool.queue);
+            let res = resolver.clone();
+            let h = Weak::clone(&host);
+            thread::Builder::new().name(format!("kiri-dns-nat-{idx}")).spawn(move || {
+                loop {
+                    let job = {
+                        let mut g = q.0.lock().unwrap_or_else(|e| e.into_inner());
+                        while g.jobs.is_empty() && !g.stop {
+                            g = q.1.wait(g).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if g.stop {
+                            break;
+                        }
+                        g.jobs.pop_front()
+                    };
+                    let Some(job) = job else { continue };
+                    match job {
+                        DnsJob::Udp { src_ip, src_port, query, allow_host_loopback, skip_loopback_53 } => {
+                            let Some(reply) = (res.0)(&query, allow_host_loopback, skip_loopback_53) else { continue };
+                            let Some(host) = h.upgrade() else { break };
+                            if host.stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let wire = truncate_udp_dns_if_needed(&query, reply);
+                            let guest_mac = host.state().guest_mac;
+                            let frame = build_udp_frame(guest_mac, GW_IP, 53, src_ip, src_port, &wire);
+                            host.state().push_rx(frame);
+                            host.wake();
+                        }
+                        DnsJob::TcpQuery { key, flow_id, query, allow_host_loopback, skip_loopback_53 } => {
+                            let reply = (res.0)(&query, allow_host_loopback, skip_loopback_53);
+                            let Some(host) = h.upgrade() else { break };
+                            if host.stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            {
+                                let mut g = host.state();
+                                if let Some(flow) = g.tcp.get_mut(&key)
+                                    && flow.id == flow_id
+                                    && let Some(dns) = flow.tcp_dns.as_mut()
+                                {
+                                    dns.in_flight = false;
+                                    if let Some(reply) = reply
+                                        && let Ok(rlen) = u16::try_from(reply.len())
+                                    {
+                                        dns.tx_buf.extend(rlen.to_be_bytes());
+                                        dns.tx_buf.extend(reply);
+                                    } else {
+                                        dns.closing = true;
+                                    }
+                                    g.pump_tcp_dns(key);
+                                }
+                            }
+                            host.wake();
+                        }
+                    }
+                }
+            })?;
+        }
+        Ok(pool)
+    }
+
+    fn submit(&self, job: DnsJob) -> bool {
+        let mut g = self.queue.0.lock().unwrap_or_else(|e| e.into_inner());
+        if g.stop || g.jobs.len() >= DNS_QUEUE_CAP {
+            return false;
+        }
+        g.jobs.push_back(job);
+        self.queue.1.notify_one();
+        true
+    }
+
+    fn shutdown(&self) {
+        let mut g = self.queue.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.stop = true;
+        g.jobs.clear();
+        self.queue.1.notify_all();
+    }
+}
+
+impl Drop for DnsPool {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn skip_dns_name(msg: &[u8], mut i: usize) -> Option<usize> {
+    let mut labels = 0usize;
+    while let Some(&len) = msg.get(i) {
+        if len == 0 {
+            return Some(i + 1);
+        }
+        if (len & 0xc0) == 0xc0 {
+            return (i + 2 <= msg.len()).then_some(i + 2);
+        }
+        if len > 63 || labels >= 128 {
+            return None;
+        }
+        i = i.checked_add(1 + len as usize)?;
+        if i > msg.len() {
+            return None;
+        }
+        labels += 1;
+    }
+    None
+}
+
+/// Returns the client's UDP DNS payload limit: classic 512 bytes unless the
+/// query carries an EDNS0 OPT record (RFC 6891), clamped to `512..=MAX_UDP_PAYLOAD`.
+fn query_udp_payload_limit(query: &[u8]) -> usize {
+    if query.len() < 12 {
+        return 512;
+    }
+    let qdcount = u16::from_be_bytes([query[4], query[5]]) as usize;
+    let ancount = u16::from_be_bytes([query[6], query[7]]) as usize;
+    let nscount = u16::from_be_bytes([query[8], query[9]]) as usize;
+    let arcount = u16::from_be_bytes([query[10], query[11]]) as usize;
+    if arcount == 0 {
+        return 512;
+    }
+    let mut off = 12usize;
+    for _ in 0..qdcount {
+        let Some(next) = skip_dns_name(query, off) else { return 512 };
+        off = next.saturating_add(4);
+        if off > query.len() {
+            return 512;
+        }
+    }
+    for _ in 0..(ancount + nscount) {
+        let Some(next) = skip_dns_name(query, off) else { return 512 };
+        if next + 10 > query.len() {
+            return 512;
+        }
+        let rdlen = u16::from_be_bytes([query[next + 8], query[next + 9]]) as usize;
+        off = next + 10 + rdlen;
+        if off > query.len() {
+            return 512;
+        }
+    }
+    for _ in 0..arcount {
+        let Some(next) = skip_dns_name(query, off) else { return 512 };
+        if next + 10 > query.len() {
+            return 512;
+        }
+        let rtype = u16::from_be_bytes([query[next], query[next + 1]]);
+        let rclass = u16::from_be_bytes([query[next + 2], query[next + 3]]) as usize;
+        let rdlen = u16::from_be_bytes([query[next + 8], query[next + 9]]) as usize;
+        if rtype == 41 {
+            return rclass.clamp(512, MAX_UDP_PAYLOAD);
+        }
+        off = next + 10 + rdlen;
+        if off > query.len() {
+            return 512;
+        }
+    }
+    512
+}
+
+/// If a resolved DNS reply exceeds the client's advertised UDP limit (512 bytes
+/// classic or EDNS0 UDP payload size capped at `MAX_UDP_PAYLOAD`), returns a
+/// valid RFC 1035 truncated (`TC=1`) header+question so the guest retries over TCP.
+fn truncate_udp_dns_if_needed(query: &[u8], reply: Vec<u8>) -> Vec<u8> {
+    let limit = query_udp_payload_limit(query);
+    if reply.len() <= limit {
+        return reply;
+    }
+    let mut end = 12usize;
+    if query.len() >= 12
+        && u16::from_be_bytes([query[4], query[5]]) >= 1
+        && let Some(qname_end) = skip_dns_name(query, 12)
+        && qname_end + 4 <= query.len()
+        && qname_end + 4 <= limit
+    {
+        end = qname_end + 4;
+    }
+    let mut out = if end <= query.len() && end >= 12 {
+        query[..end].to_vec()
+    } else if reply.len() >= 12 {
+        reply[..12].to_vec()
+    } else {
+        return reply;
+    };
+    let q_b2 = query.get(2).copied().unwrap_or(0);
+    let q_b3 = query.get(3).copied().unwrap_or(0);
+    let r_b2 = reply.get(2).copied().unwrap_or(q_b2);
+    let r_b3 = reply.get(3).copied().unwrap_or(0);
+    out[2] = 0x82 | (r_b2 & 0x79); // QR=1, TC=1, keep Opcode + RD, clear AA
+    out[3] = 0x80 | (r_b3 & 0x1f) | (q_b3 & 0x10); // RA=1, keep CD + RCODE
+    out[4..6].copy_from_slice(&(if end > 12 { 1u16 } else { 0u16 }).to_be_bytes());
+    out[6..12].fill(0);
+    out
+}
+
 struct NetState {
     guest_mac: [u8; 6],
     host_loopback: bool,
     /// Predicate returning true for host loopback ports serving the container-domain
     /// router (`domains::routes`), which must never be reached via the gateway rewrite.
     router_port: Option<fn(u16) -> bool>,
+    dns_pool: Option<Arc<DnsPool>>,
+    frags: FragTable,
     rx_frames: VecDeque<Vec<u8>>,
     tcp: HashMap<FlowKey, TcpFlow>,
     udp: HashMap<FlowKey, UdpFlow>,
@@ -615,13 +1032,35 @@ impl NetState {
         }
         let ihl = ((pkt[0] & 0x0f) as usize) * 4;
         let total_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
-        if ihl < 20 || total_len < ihl || total_len > pkt.len() {
+        if ihl < 20 || total_len < ihl || total_len > pkt.len() || ip_checksum(&pkt[..ihl]) != 0 {
             return;
         }
+        let ip_id = u16::from_be_bytes([pkt[4], pkt[5]]);
+        let flags_frag = u16::from_be_bytes([pkt[6], pkt[7]]);
+        let mf = (flags_frag & 0x2000) != 0;
+        let frag_off = ((flags_frag & 0x1fff) as usize) * 8;
         let proto = pkt[9];
         let src_ip: [u8; 4] = pkt[12..16].try_into().unwrap();
         let dst_ip: [u8; 4] = pkt[16..20].try_into().unwrap();
         let body = &pkt[ihl..total_len];
+
+        if mf || frag_off != 0 {
+            // Reassemble fragmented UDP/ICMP packets cleanly so non-zero offset
+            // fragments are never misparsed as fresh transport headers. Drop
+            // fragmented TCP (MSS 1460 fits in one frame).
+            if proto != IPPROTO_UDP && proto != IPPROTO_ICMP {
+                return;
+            }
+            let key = FragKey { src_ip, dst_ip, ip_id, proto };
+            if let Some(full) = self.frags.insert(key, ihl, frag_off, mf, body, Instant::now()) {
+                match proto {
+                    IPPROTO_UDP => self.handle_udp(src_ip, dst_ip, &full),
+                    IPPROTO_ICMP => self.handle_icmp(src_ip, dst_ip, &full),
+                    _ => {}
+                }
+            }
+            return;
+        }
 
         match proto {
             IPPROTO_UDP => self.handle_udp(src_ip, dst_ip, body),
@@ -795,6 +1234,41 @@ impl NetState {
                     ));
                     return false;
                 }
+                if f.zero_win_since.is_some_and(|t| now.saturating_duration_since(t) >= TCP_ZERO_WIN_TIMEOUT) {
+                    rsts.push(build_tcp_frame(
+                        guest_mac,
+                        k.remote_ip,
+                        k.remote_port,
+                        k.guest_ip,
+                        k.guest_port,
+                        f.host_seq,
+                        f.guest_rcv_nxt,
+                        TCP_RST | TCP_ACK,
+                        0,
+                        false,
+                        &[],
+                    ));
+                    return false;
+                }
+                if f.tcp_dns.as_ref().is_some_and(|d| !d.in_flight && d.tx_buf.is_empty())
+                    && f.unacked.is_empty()
+                    && now.saturating_duration_since(f.last_active) >= TCP_DNS_IDLE_TIMEOUT
+                {
+                    rsts.push(build_tcp_frame(
+                        guest_mac,
+                        k.remote_ip,
+                        k.remote_port,
+                        k.guest_ip,
+                        k.guest_port,
+                        f.host_seq,
+                        f.guest_rcv_nxt,
+                        TCP_RST | TCP_ACK,
+                        0,
+                        false,
+                        &[],
+                    ));
+                    return false;
+                }
                 true
             }
         });
@@ -905,6 +1379,22 @@ impl NetState {
         let payload = &udp[8..len];
         if src_port == 68 && dst_port == 67 {
             self.handle_dhcp(payload);
+            return;
+        }
+        // Route gateway port 53 through the daemon's split-horizon macOS DNS
+        // pool when configured (non-blocking) so corporate VPNs, /etc/resolver,
+        // and DoH/DoT work under HVF and userspace NAT.
+        if dst_ip == GW_IP
+            && dst_port == 53
+            && let Some(pool) = &self.dns_pool
+        {
+            let _ = pool.submit(DnsJob::Udp {
+                src_ip,
+                src_port,
+                query: payload.to_vec(),
+                allow_host_loopback: self.host_loopback,
+                skip_loopback_53: SKIP_LOOPBACK_DNS_REFS.load(Ordering::Relaxed) > 0,
+            });
             return;
         }
 
@@ -1066,6 +1556,11 @@ impl NetState {
 
         if flags & TCP_ACK != 0 {
             flow.guest_win = (win as usize) << flow.guest_wscale;
+            if flow.guest_win == 0 {
+                flow.zero_win_since.get_or_insert(now);
+            } else {
+                flow.zero_win_since = None;
+            }
             let acked = ack.wrapping_sub(flow.host_ack_from_guest) as i32;
             // RFC 1122 4.2.2.17: a valid zero-window ACK shows the guest is
             // still alive under receive-buffer pressure; keep the unacked
@@ -1170,8 +1665,10 @@ impl NetState {
             flow.guest_rcv_nxt = flow.guest_rcv_nxt.wrapping_add(1);
             need_ack = true;
             if flow.to_host.is_empty() {
-                unsafe {
-                    let _ = libc::shutdown(flow.fd.as_raw_fd(), libc::SHUT_WR);
+                if let Some(fd) = flow.fd.as_ref() {
+                    unsafe {
+                        let _ = libc::shutdown(fd.as_raw_fd(), libc::SHUT_WR);
+                    }
                 }
                 if flow.host_fin_acked {
                     flow.state = TcpState::Closed;
@@ -1179,6 +1676,7 @@ impl NetState {
             }
         }
 
+        let is_tcp_dns = flow.tcp_dns.is_some();
         let closed = flow.state == TcpState::Closed;
         let ack_frame = if need_ack {
             let rx_win = tcp_recv_win(flow);
@@ -1205,7 +1703,173 @@ impl NetState {
 
         if closed {
             self.tcp.remove(&key);
+        } else if is_tcp_dns {
+            self.pump_tcp_dns(key);
         }
+    }
+
+    /// Drives non-blocking TCP DNS framing for a `GW_IP:53` flow: drains
+    /// outbound reply bytes to the guest, extracts complete 2-byte length-prefixed
+    /// queries to `DnsPool`, and sends `FIN` once done. Never blocks DNS workers
+    /// on idle or partial guest TCP connections.
+    fn pump_tcp_dns(&mut self, key: FlowKey) -> bool {
+        let mut produced = false;
+        let mut out_frames: Vec<(Vec<u8>, bool)> = Vec::new();
+        let guest_mac = self.guest_mac;
+        let rx_base = self.rx_frames.len();
+        let pool = self.dns_pool.clone();
+        let allow_host_loopback = self.host_loopback;
+        let skip_loopback_53 = SKIP_LOOPBACK_DNS_REFS.load(Ordering::Relaxed) > 0;
+        let now = Instant::now();
+
+        if let Some(flow) = self.tcp.get_mut(&key) {
+            if flow.syn_ack_seq.is_some() {
+                return false;
+            }
+            // 1. Drain buffered DNS replies to the guest within guest_win / inflight caps.
+            if flow.state == TcpState::Established {
+                loop {
+                    let avail_win = flow.guest_win.saturating_sub(flow.unacked.len());
+                    let max_in_flight = TCP_MAX_INFLIGHT.saturating_sub(flow.unacked.len());
+                    let budget = avail_win.min(max_in_flight);
+                    let has_tx = flow.tcp_dns.as_ref().is_some_and(|d| !d.tx_buf.is_empty());
+                    if !has_tx || budget == 0 || rx_base + out_frames.len() >= RX_DATA_CAP {
+                        break;
+                    }
+                    let take = {
+                        let dns = flow.tcp_dns.as_mut().unwrap();
+                        let n = budget.min(TCP_MSS).min(dns.tx_buf.len());
+                        dns.tx_buf.drain(..n).collect::<Vec<u8>>()
+                    };
+                    let seq = flow.host_seq;
+                    flow.host_seq = flow.host_seq.wrapping_add(take.len() as u32);
+                    if flow.unacked.is_empty() {
+                        flow.last_ack_progress = now;
+                    }
+                    flow.unacked.extend(&take);
+                    flow.last_tx = now;
+                    flow.last_active = now;
+                    let rx_win = tcp_recv_win(flow);
+                    flow.last_rx_win = rx_win;
+                    out_frames.push((
+                        build_tcp_frame(
+                            guest_mac,
+                            key.remote_ip,
+                            key.remote_port,
+                            key.guest_ip,
+                            key.guest_port,
+                            seq,
+                            flow.guest_rcv_nxt,
+                            TCP_ACK | TCP_PSH,
+                            rx_win,
+                            false,
+                            &take,
+                        ),
+                        false,
+                    ));
+                    produced = true;
+                }
+            }
+
+            // 2. Pull any queued upload bytes into `dns.rx_buf` and submit at most one
+            //    complete DNS query at a time per flow.
+            let prev_win_bytes = (flow.last_rx_win as usize) << flow.host_wscale;
+            let _ = drain_tcp_to_host(flow);
+            let new_win = tcp_recv_win(flow);
+            let new_win_bytes = (new_win as usize) << flow.host_wscale;
+            if new_win_bytes.saturating_sub(prev_win_bytes) >= TCP_MSS {
+                flow.last_rx_win = new_win;
+                out_frames.push((
+                    build_tcp_frame(
+                        guest_mac,
+                        key.remote_ip,
+                        key.remote_port,
+                        key.guest_ip,
+                        key.guest_port,
+                        flow.host_seq,
+                        flow.guest_rcv_nxt,
+                        TCP_ACK,
+                        new_win,
+                        false,
+                        &[],
+                    ),
+                    true,
+                ));
+                produced = true;
+            }
+
+            if flow.state == TcpState::Established
+                && let Some(dns) = flow.tcp_dns.as_mut()
+            {
+                if !dns.in_flight && !dns.closing {
+                    if dns.queries_served >= 16 {
+                        dns.closing = true;
+                    } else if dns.rx_buf.len() >= 2 {
+                        let qlen = usize::from(u16::from_be_bytes([dns.rx_buf[0], dns.rx_buf[1]]));
+                        if !(12..=4096).contains(&qlen) {
+                            dns.closing = true;
+                        } else if dns.rx_buf.len() >= 2 + qlen {
+                            let query = dns.rx_buf[2..2 + qlen].to_vec();
+                            dns.rx_buf.drain(..2 + qlen);
+                            dns.queries_served = dns.queries_served.saturating_add(1);
+                            if pool.as_ref().is_some_and(|p| {
+                                p.submit(DnsJob::TcpQuery {
+                                    key,
+                                    flow_id: flow.id,
+                                    query,
+                                    allow_host_loopback,
+                                    skip_loopback_53,
+                                })
+                            }) {
+                                dns.in_flight = true;
+                            } else {
+                                dns.closing = true;
+                            }
+                        }
+                    }
+                }
+                let done_serving = !dns.in_flight
+                    && dns.tx_buf.is_empty()
+                    && (dns.closing
+                        || dns.queries_served >= 16
+                        || (flow.guest_fin && flow.to_host.is_empty() && dns.rx_buf.is_empty()));
+                if done_serving && flow.host_fin_seq.is_none() {
+                    let seq = flow.host_seq;
+                    flow.host_fin_seq = Some(seq);
+                    flow.host_seq = flow.host_seq.wrapping_add(1);
+                    flow.state = TcpState::FinSent;
+                    flow.last_tx = now;
+                    let rx_win = tcp_recv_win(flow);
+                    flow.last_rx_win = rx_win;
+                    out_frames.push((
+                        build_tcp_frame(
+                            guest_mac,
+                            key.remote_ip,
+                            key.remote_port,
+                            key.guest_ip,
+                            key.guest_port,
+                            seq,
+                            flow.guest_rcv_nxt,
+                            TCP_FIN | TCP_ACK,
+                            rx_win,
+                            false,
+                            &[],
+                        ),
+                        true,
+                    ));
+                    produced = true;
+                }
+            }
+        }
+
+        for (frame, is_ctrl) in out_frames {
+            if is_ctrl {
+                self.push_rx_control(frame);
+            } else {
+                self.push_rx(frame);
+            }
+        }
+        produced
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1237,9 +1901,10 @@ impl NetState {
             {
                 existing.last_tx = now;
                 let rcv_nxt = existing.guest_rcv_nxt;
-                let rx_win = tcp_recv_win(existing);
-                existing.last_rx_win = rx_win;
-                self.push_rx_control(build_tcp_frame(
+                let ws_opt = tcp_syn_wscale_opt(existing);
+                // RFC 7323 §2.2: SYN+ACK window is always unscaled.
+                existing.last_rx_win = TCP_RECV_WIN;
+                self.push_rx_control(build_tcp_frame_opts(
                     self.guest_mac,
                     dst_ip,
                     dst_port,
@@ -1248,15 +1913,16 @@ impl NetState {
                     isn,
                     rcv_nxt,
                     TCP_SYN | TCP_ACK,
-                    rx_win,
+                    TCP_RECV_WIN,
                     true,
+                    ws_opt,
                     &[],
                 ));
                 return;
             }
         }
 
-        let mut wscale = 0u8;
+        let mut guest_wscale_opt: Option<u8> = None;
         let mut oi = 20;
         while oi < data_off {
             let kind = tcp[oi];
@@ -1275,18 +1941,12 @@ impl NetState {
                 break;
             }
             if kind == 3 && olen == 3 {
-                wscale = tcp[oi + 2].min(14);
+                guest_wscale_opt = Some(tcp[oi + 2].min(14));
             }
             oi += olen;
         }
-
-        let allow_lb = self.allow_loopback_dns();
-        let Some(target_ip) = resolve_nat_dst_ip(dst_ip, dst_port, self.host_loopback, self.router_port, || read_host_dns_ip(allow_lb)) else {
-            self.push_rx_control(build_tcp_frame(
-                self.guest_mac, dst_ip, dst_port, src_ip, src_port, 0, seq.wrapping_add(1), TCP_RST | TCP_ACK, 0, false, &[],
-            ));
-            return;
-        };
+        let guest_wscale = guest_wscale_opt.unwrap_or(0);
+        let host_wscale = if guest_wscale_opt.is_some() { TCP_OUR_WSCALE } else { 0 };
 
         if !self.tcp.contains_key(&key) && self.tcp.len() >= max_flows {
             self.reap_tcp_flows(now);
@@ -1298,72 +1958,89 @@ impl NetState {
             return;
         }
 
-        let domain = match target_ip {
-            IpAddr::V4(_) => libc::AF_INET,
-            IpAddr::V6(_) => libc::AF_INET6,
-        };
-        let sock = match make_nonblock_sock(domain, libc::SOCK_STREAM, 0) {
-            Ok(s) => s,
-            Err(e) if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
-                let _ = self.free_one_udp_fd(now);
-                match make_nonblock_sock(domain, libc::SOCK_STREAM, 0) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        self.push_rx_control(build_tcp_frame(
-                            self.guest_mac, dst_ip, dst_port, src_ip, src_port, 0, seq.wrapping_add(1), TCP_RST | TCP_ACK, 0, false, &[],
-                        ));
-                        return;
+        // Handle TCP DNS to `GW_IP:53` non-blockingly in `NetState` so idle or
+        // slow TCP connections never hold a DNS worker thread; complete queries
+        // are dispatched individually to `DnsPool`.
+        let (sock, tcp_dns, connected_now) = if dst_ip == GW_IP && dst_port == 53 && self.dns_pool.is_some() {
+            (None, Some(TcpDnsState::default()), true)
+        } else {
+            let allow_lb = self.allow_loopback_dns();
+            let Some(target_ip) = resolve_nat_dst_ip(dst_ip, dst_port, self.host_loopback, self.router_port, || read_host_dns_ip(allow_lb)) else {
+                self.push_rx_control(build_tcp_frame(
+                    self.guest_mac, dst_ip, dst_port, src_ip, src_port, 0, seq.wrapping_add(1), TCP_RST | TCP_ACK, 0, false, &[],
+                ));
+                return;
+            };
+
+            let domain = match target_ip {
+                IpAddr::V4(_) => libc::AF_INET,
+                IpAddr::V6(_) => libc::AF_INET6,
+            };
+            let sock = match make_nonblock_sock(domain, libc::SOCK_STREAM, 0) {
+                Ok(s) => s,
+                Err(e) if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
+                    let _ = self.free_one_udp_fd(now);
+                    match make_nonblock_sock(domain, libc::SOCK_STREAM, 0) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            self.push_rx_control(build_tcp_frame(
+                                self.guest_mac, dst_ip, dst_port, src_ip, src_port, 0, seq.wrapping_add(1), TCP_RST | TCP_ACK, 0, false, &[],
+                            ));
+                            return;
+                        }
                     }
                 }
+                Err(_) => {
+                    self.push_rx_control(build_tcp_frame(
+                        self.guest_mac, dst_ip, dst_port, src_ip, src_port, 0, seq.wrapping_add(1), TCP_RST | TCP_ACK, 0, false, &[],
+                    ));
+                    return;
+                }
+            };
+            unsafe {
+                let one: libc::c_int = 1;
+                libc::setsockopt(
+                    sock.as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    libc::TCP_NODELAY,
+                    (&one as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                libc::setsockopt(
+                    sock.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_KEEPALIVE,
+                    (&one as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
             }
-            Err(_) => {
-                self.push_rx_control(build_tcp_frame(
-                    self.guest_mac, dst_ip, dst_port, src_ip, src_port, 0, seq.wrapping_add(1), TCP_RST | TCP_ACK, 0, false, &[],
-                ));
-                return;
+            let rc = connect_sock_ip(sock.as_raw_fd(), target_ip, dst_port);
+            let connected_now = rc == 0;
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EINPROGRESS) {
+                    self.push_rx_control(build_tcp_frame(
+                        self.guest_mac, dst_ip, dst_port, src_ip, src_port, 0, seq.wrapping_add(1), TCP_RST | TCP_ACK, 0, false, &[],
+                    ));
+                    return;
+                }
             }
+            (Some(sock), None, connected_now)
         };
-        unsafe {
-            let one: libc::c_int = 1;
-            libc::setsockopt(
-                sock.as_raw_fd(),
-                libc::IPPROTO_TCP,
-                libc::TCP_NODELAY,
-                (&one as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-            libc::setsockopt(
-                sock.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_KEEPALIVE,
-                (&one as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-        }
-        let rc = connect_sock_ip(sock.as_raw_fd(), target_ip, dst_port);
-        let connected_now = rc == 0;
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EINPROGRESS) {
-                self.push_rx_control(build_tcp_frame(
-                    self.guest_mac, dst_ip, dst_port, src_ip, src_port, 0, seq.wrapping_add(1), TCP_RST | TCP_ACK, 0, false, &[],
-                ));
-                return;
-            }
-        }
 
         let isn = self.next_isn();
-        // We do not advertise WScale in SYN+ACK, so the guest's raw window applies directly.
-        let _ = wscale;
         let mut flow = TcpFlow {
             id: next_tcp_flow_id(),
             fd: sock,
+            tcp_dns,
             state: if connected_now { TcpState::Established } else { TcpState::Connecting },
             host_seq: if connected_now { isn.wrapping_add(1) } else { isn },
             host_ack_from_guest: isn,
             guest_rcv_nxt: seq.wrapping_add(1),
+            // RFC 7323 §2.2: SYN window is always unscaled.
             guest_win: (win as usize).max(TCP_MSS),
-            guest_wscale: 0,
+            guest_wscale,
+            host_wscale,
             to_host: VecDeque::new(),
             unacked: VecDeque::new(),
             syn_ack_seq: connected_now.then_some(isn),
@@ -1374,10 +2051,13 @@ impl NetState {
             last_rx_win: TCP_RECV_WIN,
             last_tx: now,
             last_ack_progress: now,
+            zero_win_since: None,
+            last_persist_probe: now,
             last_active: now,
         };
         if connected_now {
-            let f = build_tcp_frame(
+            let ws_opt = tcp_syn_wscale_opt(&flow);
+            let f = build_tcp_frame_opts(
                 self.guest_mac,
                 dst_ip,
                 dst_port,
@@ -1388,6 +2068,7 @@ impl NetState {
                 TCP_SYN | TCP_ACK,
                 TCP_RECV_WIN,
                 true,
+                ws_opt,
                 &[],
             );
             flow.last_tx = now;
@@ -1398,7 +2079,17 @@ impl NetState {
 }
 
 fn drain_tcp_to_host(flow: &mut TcpFlow) -> bool {
-    let fd = flow.fd.as_raw_fd();
+    if let Some(dns) = flow.tcp_dns.as_mut() {
+        let room = MAX_TCP_DNS_RX.saturating_sub(dns.rx_buf.len());
+        let take = room.min(flow.to_host.len());
+        if take > 0 {
+            dns.rx_buf.extend(flow.to_host.drain(..take));
+        }
+        return false;
+    }
+    let Some(fd) = flow.fd.as_ref().map(AsRawFd::as_raw_fd) else {
+        return false;
+    };
     while !flow.to_host.is_empty() {
         let (front, _) = flow.to_host.as_slices();
         if front.is_empty() {
@@ -1435,10 +2126,16 @@ fn retransmit_tcp_frames(g: &mut NetState, now: Instant) {
     let mut retx_ctrl = Vec::new();
     let mut retx_data = Vec::new();
     for (&k, f) in &mut g.tcp {
-        if now.saturating_duration_since(f.last_tx) < TCP_RETX_INTERVAL {
-            continue;
-        }
-        if let Some(isn) = f.syn_ack_seq {
+        // RFC 1122 §4.2.2.17 zero-window persist probe: if the guest advertised
+        // a 0 receive window and its window-update ACK was dropped while
+        // `unacked` is empty, probe with `seq = host_seq - 1` so Linux replies
+        // immediately with its current `rcv_wnd`.
+        if f.state == TcpState::Established
+            && f.syn_ack_seq.is_none()
+            && f.unacked.is_empty()
+            && f.guest_win == 0
+            && now.saturating_duration_since(f.last_persist_probe) >= TCP_PERSIST_INTERVAL
+        {
             let rx_win = tcp_recv_win(f);
             f.last_rx_win = rx_win;
             retx_ctrl.push(build_tcp_frame(
@@ -1447,11 +2144,34 @@ fn retransmit_tcp_frames(g: &mut NetState, now: Instant) {
                 k.remote_port,
                 k.guest_ip,
                 k.guest_port,
+                f.host_seq.wrapping_sub(1),
+                f.guest_rcv_nxt,
+                TCP_ACK,
+                rx_win,
+                false,
+                &[],
+            ));
+            f.last_persist_probe = now;
+            continue;
+        }
+        if now.saturating_duration_since(f.last_tx) < TCP_RETX_INTERVAL {
+            continue;
+        }
+        if let Some(isn) = f.syn_ack_seq {
+            let ws_opt = tcp_syn_wscale_opt(f);
+            f.last_rx_win = TCP_RECV_WIN;
+            retx_ctrl.push(build_tcp_frame_opts(
+                guest_mac,
+                k.remote_ip,
+                k.remote_port,
+                k.guest_ip,
+                k.guest_port,
                 isn,
                 f.guest_rcv_nxt,
                 TCP_SYN | TCP_ACK,
-                rx_win,
+                TCP_RECV_WIN,
                 true,
+                ws_opt,
                 &[],
             ));
             f.last_tx = now;
@@ -1506,7 +2226,8 @@ fn retransmit_tcp_frames(g: &mut NetState, now: Instant) {
 }
 
 /// Computes the optimal `poll()` timeout so an idle VM burns zero CPU wakeups
-/// while active retransmissions and UDP/ICMP/handshake timers stay responsive.
+/// while active retransmissions, zero-window persist probes, and UDP/ICMP/frag
+/// timers stay responsive.
 fn next_poll_timeout_ms(g: &NetState) -> libc::c_int {
     if !g.rx_frames.is_empty() {
         return 50;
@@ -1515,14 +2236,16 @@ fn next_poll_timeout_ms(g: &NetState) -> libc::c_int {
         f.syn_ack_seq.is_some()
             || !f.unacked.is_empty()
             || (f.host_fin_seq.is_some() && !f.host_fin_acked)
+            || (f.state == TcpState::Established && f.syn_ack_seq.is_none() && f.guest_win == 0)
     });
     if needs_fast_retx {
         return 50;
     }
     let has_expiring_flows = !g.udp.is_empty()
         || !g.icmp.is_empty()
+        || !g.frags.entries.is_empty()
         || g.tcp.values().any(|f| {
-            matches!(f.state, TcpState::Connecting | TcpState::FinSent) || f.guest_fin
+            matches!(f.state, TcpState::Connecting | TcpState::FinSent) || f.guest_fin || f.tcp_dns.is_some()
         });
     if has_expiring_flows {
         return 1000;
@@ -1538,12 +2261,23 @@ pub struct NetHost {
 
 impl NetHost {
     pub fn new(guest_mac: [u8; 6], host_loopback: bool, router_port: Option<fn(u16) -> bool>) -> io::Result<(Arc<Self>, OwnedFd)> {
+        Self::new_with_dns(guest_mac, host_loopback, router_port, None)
+    }
+
+    pub fn new_with_dns(
+        guest_mac: [u8; 6],
+        host_loopback: bool,
+        router_port: Option<fn(u16) -> bool>,
+        dns_resolver: Option<DnsResolver>,
+    ) -> io::Result<(Arc<Self>, OwnedFd)> {
         let (wake_r, wake_w) = make_wake_pipe()?;
         let host = Arc::new(Self {
             state: Arc::new(Mutex::new(NetState {
                 guest_mac,
                 host_loopback,
                 router_port,
+                dns_pool: None,
+                frags: FragTable::default(),
                 rx_frames: VecDeque::new(),
                 tcp: HashMap::new(),
                 udp: HashMap::new(),
@@ -1553,6 +2287,10 @@ impl NetHost {
             wake_w,
             stop: Arc::new(AtomicBool::new(false)),
         });
+        if let Some(resolver) = dns_resolver {
+            let pool = Arc::new(DnsPool::spawn(resolver, Arc::downgrade(&host))?);
+            host.state().dns_pool = Some(pool);
+        }
         Ok((host, wake_r))
     }
 
@@ -1565,6 +2303,9 @@ impl NetHost {
 
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(pool) = self.state().dns_pool.take() {
+            pool.shutdown();
+        }
         self.wake();
     }
 
@@ -1590,6 +2331,12 @@ impl NetHost {
     /// An Ethernet frame the guest sent.
     pub fn from_guest(&self, frame: &[u8]) {
         self.state().handle_tx_frame(frame);
+    }
+}
+
+impl Drop for NetHost {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -1727,9 +2474,18 @@ impl SocketNat {
     /// (`aa:bb:cc:dd:ee:ff`). Returns it and the descriptor for the VM's
     /// `VZFileHandleNetworkDeviceAttachment`.
     pub fn start(mac: &str, host_loopback: bool, router_port: Option<fn(u16) -> bool>) -> io::Result<(SocketNat, OwnedFd)> {
+        Self::start_with_dns(mac, host_loopback, router_port, None)
+    }
+
+    pub fn start_with_dns(
+        mac: &str,
+        host_loopback: bool,
+        router_port: Option<fn(u16) -> bool>,
+        dns_resolver: Option<DnsResolver>,
+    ) -> io::Result<(SocketNat, OwnedFd)> {
         let mac = parse_mac(mac)?;
         let (link, vm_end) = SocketLink::pair()?;
-        let (host, wake_r) = NetHost::new(mac, host_loopback, router_port)?;
+        let (host, wake_r) = NetHost::new_with_dns(mac, host_loopback, router_port, dns_resolver)?;
         let worker = spawn_net_worker(Arc::clone(&host), wake_r, link)?;
         Ok((SocketNat { host, worker: Some(worker) }, vm_end))
     }
@@ -1766,7 +2522,9 @@ fn process_tcp_poll_event(
     pkt_buf: &mut [u8],
     out_frames: &mut Vec<(Vec<u8>, bool)>,
 ) -> (bool, bool) {
-    let fd = f.fd.as_raw_fd();
+    let Some(fd) = f.fd.as_ref().map(AsRawFd::as_raw_fd) else {
+        return (false, false);
+    };
     let mut produced = false;
 
     if f.state == TcpState::Connecting {
@@ -1793,8 +2551,9 @@ fn process_tcp_poll_event(
             f.state = TcpState::Established;
             f.last_tx = now;
             f.last_ack_progress = now;
+            let ws_opt = tcp_syn_wscale_opt(f);
             out_frames.push((
-                build_tcp_frame(
+                build_tcp_frame_opts(
                     guest_mac,
                     k.remote_ip,
                     k.remote_port,
@@ -1805,6 +2564,7 @@ fn process_tcp_poll_event(
                     TCP_SYN | TCP_ACK,
                     TCP_RECV_WIN,
                     true,
+                    ws_opt,
                     &[],
                 ),
                 true,
@@ -1978,7 +2738,19 @@ pub fn spawn_net_worker(host: Arc<NetHost>, wake_r: OwnedFd, mut link: impl Gues
                 let now = Instant::now();
                 let before = g.rx_frames.len();
                 retransmit_tcp_frames(&mut g, now);
+                if g.rx_frames.len() < RX_DATA_CAP {
+                    let dns_keys: Vec<FlowKey> = g
+                        .tcp
+                        .iter()
+                        .filter(|(_, f)| f.tcp_dns.as_ref().is_some_and(|d| !d.tx_buf.is_empty()))
+                        .map(|(&k, _)| k)
+                        .collect();
+                    for k in dns_keys {
+                        g.pump_tcp_dns(k);
+                    }
+                }
                 g.reap_udp_flows(now);
+                g.frags.reap(now);
                 g.icmp.retain(|f| now.saturating_duration_since(f.last_active) < Duration::from_secs(15));
                 g.reap_tcp_flows(now);
                 g.rx_frames.len() > before
@@ -1993,13 +2765,15 @@ pub fn spawn_net_worker(host: Arc<NetHost>, wake_r: OwnedFd, mut link: impl Gues
 
             let poll_timeout_ms = {
                 let g = host.state.lock().unwrap_or_else(|e| e.into_inner());
+                let rx_has_room = g.rx_frames.len() < RX_DATA_CAP;
                 for (&k, f) in &g.tcp {
+                    let Some(fd) = f.fd.as_ref() else { continue };
                     let mut ev = 0i16;
                     match f.state {
                         TcpState::Connecting => ev |= libc::POLLOUT,
                         TcpState::Established => {
                             let max_send = f.guest_win.min(TCP_MAX_INFLIGHT);
-                            if f.syn_ack_seq.is_none() && f.unacked.len() < max_send && g.rx_frames.len() < 512 {
+                            if f.syn_ack_seq.is_none() && f.unacked.len() < max_send && rx_has_room {
                                 ev |= libc::POLLIN;
                             }
                             if !f.to_host.is_empty() {
@@ -2014,17 +2788,21 @@ pub fn spawn_net_worker(host: Arc<NetHost>, wake_r: OwnedFd, mut link: impl Gues
                         TcpState::Closed => {}
                     }
                     if ev != 0 {
-                        pollfds.push(libc::pollfd { fd: f.fd.as_raw_fd(), events: ev, revents: 0 });
+                        pollfds.push(libc::pollfd { fd: fd.as_raw_fd(), events: ev, revents: 0 });
                         tags.push(PollTag::Tcp(k, f.id));
                     }
                 }
-                for (&k, f) in &g.udp {
-                    pollfds.push(libc::pollfd { fd: f.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
-                    tags.push(PollTag::Udp(k));
-                }
-                for (idx, f) in g.icmp.iter().enumerate() {
-                    pollfds.push(libc::pollfd { fd: f.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
-                    tags.push(PollTag::Icmp(idx));
+                // Suspend UDP/ICMP read interest while the guest RX queue is full
+                // so readable host datagrams cannot spin `poll()` in a tight loop.
+                if rx_has_room {
+                    for (&k, f) in &g.udp {
+                        pollfds.push(libc::pollfd { fd: f.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+                        tags.push(PollTag::Udp(k));
+                    }
+                    for (idx, f) in g.icmp.iter().enumerate() {
+                        pollfds.push(libc::pollfd { fd: f.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+                        tags.push(PollTag::Icmp(idx));
+                    }
                 }
                 next_poll_timeout_ms(&g)
             };
@@ -2080,9 +2858,14 @@ pub fn spawn_net_worker(host: Arc<NetHost>, wake_r: OwnedFd, mut link: impl Gues
                             }
                         }
                         PollTag::Udp(k) => {
+                            let rx_used = g.rx_frames.len();
                             let Some(f) = g.udp.get_mut(&k) else { continue };
-                            f.last_active = now;
-                            loop {
+                            // Bound per-tick datagrams per UDP flow so a noisy
+                            // UDP stream cannot starve TCP/ARP/DHCP or spin the worker.
+                            for _ in 0..MAX_UDP_RECV_PER_TICK {
+                                if rx_used + out_frames.len() >= RX_DATA_CAP {
+                                    break;
+                                }
                                 let mut from: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
                                 let mut from_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
                                 // Read up to MAX_UDP_PAYLOAD + 1 so datagrams larger than a single
@@ -2098,6 +2881,7 @@ pub fn spawn_net_worker(host: Arc<NetHost>, wake_r: OwnedFd, mut link: impl Gues
                                     )
                                 };
                                 if n > 0 {
+                                    f.last_active = now;
                                     let len = n as usize;
                                     if len <= MAX_UDP_PAYLOAD && udp_reply_matches_peer_storage(&from, from_len, f.expected_peer_ip, f.expected_peer_port) {
                                         out_frames.push((
@@ -2239,6 +3023,8 @@ mod tests {
             guest_mac: mac,
             host_loopback: true,
             router_port: None,
+            dns_pool: None,
+            frags: FragTable::default(),
             rx_frames: VecDeque::new(),
             tcp: HashMap::new(),
             udp: HashMap::new(),
@@ -2367,6 +3153,8 @@ mod tests {
             guest_mac: mac,
             host_loopback: true,
             router_port: None,
+            dns_pool: None,
+            frags: FragTable::default(),
             rx_frames: VecDeque::new(),
             tcp: HashMap::new(),
             udp: HashMap::new(),
@@ -2380,13 +3168,15 @@ mod tests {
             key,
             TcpFlow {
                 id: next_tcp_flow_id(),
-                fd: w_fd,
+                fd: Some(w_fd),
+                tcp_dns: None,
                 state: TcpState::Established,
                 host_seq: 100,
                 host_ack_from_guest: 100,
                 guest_rcv_nxt: 1,
                 guest_win: 65535,
                 guest_wscale: 0,
+                host_wscale: 0,
                 to_host: VecDeque::from(vec![b'a'; MAX_TCP_TO_HOST - 10]),
                 unacked: VecDeque::new(),
                 syn_ack_seq: None,
@@ -2397,6 +3187,8 @@ mod tests {
                 last_rx_win: TCP_RECV_WIN,
                 last_tx: now,
                 last_ack_progress: now,
+                zero_win_since: None,
+                last_persist_probe: now,
                 last_active: now,
             },
         );
@@ -2410,7 +3202,7 @@ mod tests {
         // Fill the pipe buffer first so the write stalls without closing the reader yet.
         let fill = [0u8; 4096];
         loop {
-            let n = unsafe { libc::write(st.tcp.get(&key).unwrap().fd.as_raw_fd(), fill.as_ptr().cast(), fill.len()) };
+            let n = unsafe { libc::write(st.tcp.get(&key).unwrap().fd.as_ref().unwrap().as_raw_fd(), fill.as_ptr().cast(), fill.len()) };
             if n <= 0 {
                 break;
             }
@@ -2455,6 +3247,8 @@ mod tests {
             guest_mac: mac,
             host_loopback: true,
             router_port: None,
+            dns_pool: None,
+            frags: FragTable::default(),
             rx_frames: VecDeque::new(),
             tcp: HashMap::new(),
             udp: HashMap::new(),
@@ -2469,13 +3263,15 @@ mod tests {
             key,
             TcpFlow {
                 id: next_tcp_flow_id(),
-                fd: w_fd,
+                fd: Some(w_fd),
+                tcp_dns: None,
                 state: TcpState::FinSent,
                 host_seq: 201,
                 host_ack_from_guest: 200,
                 guest_rcv_nxt: 50,
                 guest_win: 65535,
                 guest_wscale: 0,
+                host_wscale: 0,
                 to_host: VecDeque::new(),
                 unacked: VecDeque::new(),
                 syn_ack_seq: None,
@@ -2486,6 +3282,8 @@ mod tests {
                 last_rx_win: TCP_RECV_WIN,
                 last_tx: now,
                 last_ack_progress: now,
+                zero_win_since: None,
+                last_persist_probe: now,
                 last_active: now,
             },
         );
@@ -2513,6 +3311,8 @@ mod tests {
             guest_mac: mac,
             host_loopback: true,
             router_port: None,
+            dns_pool: None,
+            frags: FragTable::default(),
             rx_frames: VecDeque::new(),
             tcp: HashMap::new(),
             udp: HashMap::new(),
@@ -2526,13 +3326,15 @@ mod tests {
             key,
             TcpFlow {
                 id: next_tcp_flow_id(),
-                fd: w_fd,
+                fd: Some(w_fd),
+                tcp_dns: None,
                 state: TcpState::Established,
                 host_seq: 110,
                 host_ack_from_guest: 100,
                 guest_rcv_nxt: 1,
                 guest_win: 65535,
                 guest_wscale: 0,
+                host_wscale: 0,
                 to_host: VecDeque::from(vec![b'b'; MAX_TCP_TO_HOST]),
                 unacked: VecDeque::from(b"0123456789".to_vec()),
                 syn_ack_seq: None,
@@ -2543,6 +3345,8 @@ mod tests {
                 last_rx_win: TCP_RECV_WIN,
                 last_tx: old,
                 last_ack_progress: old,
+                zero_win_since: None,
+                last_persist_probe: old,
                 last_active: old,
             },
         );
@@ -2600,6 +3404,8 @@ mod tests {
             guest_mac: mac,
             host_loopback: false,
             router_port: None,
+            dns_pool: None,
+            frags: FragTable::default(),
             rx_frames: VecDeque::new(),
             tcp: HashMap::new(),
             udp: HashMap::new(),
@@ -2655,6 +3461,8 @@ mod tests {
             guest_mac: mac,
             host_loopback: true,
             router_port: None,
+            dns_pool: None,
+            frags: FragTable::default(),
             rx_frames: VecDeque::new(),
             tcp: HashMap::new(),
             udp: HashMap::new(),
@@ -2778,6 +3586,8 @@ mod tests {
             guest_mac: mac,
             host_loopback: true,
             router_port: None,
+            dns_pool: None,
+            frags: FragTable::default(),
             rx_frames: VecDeque::new(),
             tcp: HashMap::new(),
             udp: HashMap::new(),
@@ -2794,13 +3604,15 @@ mod tests {
             key,
             TcpFlow {
                 id: next_tcp_flow_id(),
-                fd: w1,
+                fd: Some(w1),
+                tcp_dns: None,
                 state: TcpState::Connecting,
                 host_seq: 0x1234_5678,
                 host_ack_from_guest: 0x1234_5678,
                 guest_rcv_nxt: 101,
                 guest_win: 65535,
                 guest_wscale: 0,
+                host_wscale: 0,
                 to_host: VecDeque::new(),
                 unacked: VecDeque::new(),
                 syn_ack_seq: None,
@@ -2811,6 +3623,8 @@ mod tests {
                 last_rx_win: TCP_RECV_WIN,
                 last_tx: now,
                 last_ack_progress: now,
+                zero_win_since: None,
+                last_persist_probe: now,
                 last_active: now,
             },
         );
@@ -2819,7 +3633,7 @@ mod tests {
         let before_active = st.tcp.get(&key).unwrap().last_active;
         st.handle_tx_frame(&dup_syn);
         let f = st.tcp.get(&key).expect("connecting flow must survive duplicate SYN");
-        assert_eq!(f.fd.as_raw_fd(), orig_fd, "duplicate SYN must not replace connecting socket");
+        assert_eq!(f.fd.as_ref().unwrap().as_raw_fd(), orig_fd, "duplicate SYN must not replace connecting socket");
         assert_eq!(f.host_seq, 0x1234_5678, "duplicate SYN must not change ISN");
         assert_eq!(f.last_active, before_active, "duplicate SYN must not reset connect timeout");
 
@@ -2849,13 +3663,15 @@ mod tests {
             epipe_key,
             TcpFlow {
                 id: next_tcp_flow_id(),
-                fd: w_broken,
+                fd: Some(w_broken),
+                tcp_dns: None,
                 state: TcpState::FinSent,
                 host_seq: 501,
                 host_ack_from_guest: 500,
                 guest_rcv_nxt: 1,
                 guest_win: 65535,
                 guest_wscale: 0,
+                host_wscale: 0,
                 to_host: VecDeque::new(),
                 unacked: VecDeque::new(),
                 syn_ack_seq: None,
@@ -2866,6 +3682,8 @@ mod tests {
                 last_rx_win: TCP_RECV_WIN,
                 last_tx: now,
                 last_ack_progress: now,
+                zero_win_since: None,
+                last_persist_probe: now,
                 last_active: now,
             },
         );
@@ -2888,13 +3706,15 @@ mod tests {
             syn_key,
             TcpFlow {
                 id: next_tcp_flow_id(),
-                fd: w2,
+                fd: Some(w2),
+                tcp_dns: None,
                 state: TcpState::Established,
                 host_seq: 901,
                 host_ack_from_guest: 900,
                 guest_rcv_nxt: 11,
                 guest_win: 65535,
                 guest_wscale: 0,
+                host_wscale: 0,
                 to_host: VecDeque::new(),
                 unacked: VecDeque::new(),
                 syn_ack_seq: Some(900),
@@ -2905,6 +3725,8 @@ mod tests {
                 last_rx_win: TCP_RECV_WIN,
                 last_tx: old,
                 last_ack_progress: old,
+                zero_win_since: None,
+                last_persist_probe: old,
                 last_active: old,
             },
         );
@@ -2928,13 +3750,15 @@ mod tests {
             unacked_key,
             TcpFlow {
                 id: next_tcp_flow_id(),
-                fd: w3,
+                fd: Some(w3),
+                tcp_dns: None,
                 state: TcpState::Established,
                 host_seq: 110,
                 host_ack_from_guest: 100,
                 guest_rcv_nxt: 1,
                 guest_win: 65535,
                 guest_wscale: 0,
+                host_wscale: 0,
                 to_host: VecDeque::new(),
                 unacked: VecDeque::from(b"0123456789".to_vec()),
                 syn_ack_seq: None,
@@ -2945,6 +3769,8 @@ mod tests {
                 last_rx_win: TCP_RECV_WIN,
                 last_tx: now,
                 last_ack_progress: now,
+                zero_win_since: None,
+                last_persist_probe: now,
                 last_active: now,
             },
         );
@@ -2962,13 +3788,15 @@ mod tests {
             idle_key,
             TcpFlow {
                 id: next_tcp_flow_id(),
-                fd: w4,
+                fd: Some(w4),
+                tcp_dns: None,
                 state: TcpState::Established,
                 host_seq: 100,
                 host_ack_from_guest: 100,
                 guest_rcv_nxt: 1,
                 guest_win: 65535,
                 guest_wscale: 0,
+                host_wscale: 0,
                 to_host: VecDeque::new(),
                 unacked: VecDeque::new(),
                 syn_ack_seq: None,
@@ -2979,6 +3807,8 @@ mod tests {
                 last_rx_win: TCP_RECV_WIN,
                 last_tx: now,
                 last_ack_progress: now,
+                zero_win_since: None,
+                last_persist_probe: now,
                 last_active: now,
             },
         );
@@ -2989,13 +3819,15 @@ mod tests {
             gfin_key,
             TcpFlow {
                 id: next_tcp_flow_id(),
-                fd: w5,
+                fd: Some(w5),
+                tcp_dns: None,
                 state: TcpState::Established,
                 host_seq: 100,
                 host_ack_from_guest: 100,
                 guest_rcv_nxt: 1,
                 guest_win: 65535,
                 guest_wscale: 0,
+                host_wscale: 0,
                 to_host: VecDeque::new(),
                 unacked: VecDeque::new(),
                 syn_ack_seq: None,
@@ -3006,6 +3838,8 @@ mod tests {
                 last_rx_win: TCP_RECV_WIN,
                 last_tx: now,
                 last_ack_progress: now,
+                zero_win_since: None,
+                last_persist_probe: now,
                 last_active: now,
             },
         );
@@ -3026,13 +3860,15 @@ mod tests {
             zwin_key,
             TcpFlow {
                 id: next_tcp_flow_id(),
-                fd: w6,
+                fd: Some(w6),
+                tcp_dns: None,
                 state: TcpState::Established,
                 host_seq: 110,
                 host_ack_from_guest: 100,
                 guest_rcv_nxt: 1,
                 guest_win: 65535,
                 guest_wscale: 0,
+                host_wscale: 0,
                 to_host: VecDeque::new(),
                 unacked: VecDeque::from(b"0123456789".to_vec()),
                 syn_ack_seq: None,
@@ -3043,6 +3879,8 @@ mod tests {
                 last_rx_win: TCP_RECV_WIN,
                 last_tx: stale_ack,
                 last_ack_progress: stale_ack,
+                zero_win_since: None,
+                last_persist_probe: stale_ack,
                 last_active: stale_ack,
             },
         );
@@ -3108,13 +3946,15 @@ mod tests {
 
         let mut flow = TcpFlow {
             id: next_tcp_flow_id(),
-            fd: local,
+            fd: Some(local),
+            tcp_dns: None,
             state: TcpState::Established,
             host_seq: 1000,
             host_ack_from_guest: 1000,
             guest_rcv_nxt: 50,
             guest_win: 65535,
             guest_wscale: 0,
+                host_wscale: 0,
             to_host: VecDeque::from(vec![b'x'; MAX_TCP_TO_HOST]),
             unacked: VecDeque::new(),
             syn_ack_seq: None,
@@ -3125,6 +3965,8 @@ mod tests {
             last_rx_win: 0,
             last_tx: Instant::now(),
             last_ack_progress: Instant::now(),
+            zero_win_since: None,
+            last_persist_probe: Instant::now(),
             last_active: Instant::now(),
         };
         let mut out_frames = Vec::new();
@@ -3154,13 +3996,15 @@ mod tests {
         drop(peer2);
         let mut flow2 = TcpFlow {
             id: next_tcp_flow_id(),
-            fd: local2,
+            fd: Some(local2),
+            tcp_dns: None,
             state: TcpState::FinSent,
             host_seq: 2000,
             host_ack_from_guest: 1999,
             guest_rcv_nxt: 60,
             guest_win: 65535,
             guest_wscale: 0,
+                host_wscale: 0,
             to_host: VecDeque::from(b"late-upload".to_vec()),
             unacked: VecDeque::new(),
             syn_ack_seq: None,
@@ -3171,6 +4015,8 @@ mod tests {
             last_rx_win: TCP_RECV_WIN,
             last_tx: Instant::now(),
             last_ack_progress: Instant::now(),
+            zero_win_since: None,
+            last_persist_probe: Instant::now(),
             last_active: Instant::now(),
         };
         out_frames.clear();
@@ -3199,13 +4045,15 @@ mod tests {
         drop(peer3);
         let mut flow3 = TcpFlow {
             id: next_tcp_flow_id(),
-            fd: local3,
+            fd: Some(local3),
+            tcp_dns: None,
             state: TcpState::Established,
             host_seq: 3000,
             host_ack_from_guest: 3000,
             guest_rcv_nxt: 70,
             guest_win: 0, // zero window at the moment of EPIPE
             guest_wscale: 0,
+                host_wscale: 0,
             to_host: VecDeque::from(b"blocked-upload".to_vec()),
             unacked: VecDeque::new(),
             syn_ack_seq: None,
@@ -3216,6 +4064,8 @@ mod tests {
             last_rx_win: TCP_RECV_WIN,
             last_tx: Instant::now(),
             last_ack_progress: Instant::now(),
+            zero_win_since: None,
+            last_persist_probe: Instant::now(),
             last_active: Instant::now(),
         };
         out_frames.clear();
@@ -3249,6 +4099,8 @@ mod tests {
             guest_mac: mac,
             host_loopback: true,
             router_port: None,
+            dns_pool: None,
+            frags: FragTable::default(),
             rx_frames: VecDeque::new(),
             tcp: HashMap::new(),
             udp: HashMap::new(),
@@ -3260,13 +4112,15 @@ mod tests {
             key4,
             TcpFlow {
                 id: next_tcp_flow_id(),
-                fd: local4,
+                fd: Some(local4),
+                tcp_dns: None,
                 state: TcpState::Established,
                 host_seq: 4000,
                 host_ack_from_guest: 4000,
                 guest_rcv_nxt: 1,
                 guest_win: 65535,
                 guest_wscale: 0,
+                host_wscale: 0,
                 to_host: VecDeque::new(),
                 unacked: VecDeque::new(),
                 syn_ack_seq: None,
@@ -3277,6 +4131,8 @@ mod tests {
                 last_rx_win: TCP_RECV_WIN,
                 last_tx: Instant::now(),
                 last_ack_progress: Instant::now(),
+                zero_win_since: None,
+                last_persist_probe: Instant::now(),
                 last_active: Instant::now(),
             },
         );
@@ -3332,6 +4188,8 @@ mod tests {
             guest_mac: mac,
             host_loopback: true,
             router_port: None,
+            dns_pool: None,
+            frags: FragTable::default(),
             rx_frames: VecDeque::new(),
             tcp: HashMap::new(),
             udp: HashMap::new(),
@@ -3432,6 +4290,8 @@ mod tests {
             guest_mac: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x10],
             host_loopback: true,
             router_port: Some(is_router),
+            dns_pool: None,
+            frags: FragTable::default(),
             rx_frames: VecDeque::new(),
             tcp: HashMap::new(),
             udp: HashMap::new(),
@@ -3443,5 +4303,374 @@ mod tests {
         assert!(st.tcp.is_empty(), "router port TCP SYN must not open a NAT flow");
         let rst = st.rx_frames.pop_front().expect("RST reply expected for refused router port");
         assert_ne!(rst[ETH_HLEN + 20 + 13] & TCP_RST, 0, "expected TCP RST flag");
+    }
+
+    #[test]
+    fn split_horizon_dns_resolver_serves_udp_tcp_and_truncates_oversized_udp() {
+        // Minimal valid DNS A query for `corp.internal` with RD=1, CD=1.
+        let mut q = vec![
+            0xab, 0xcd, // ID
+            0x01, 0x10, // RD=1, CD=1
+            0x00, 0x01, // QDCOUNT=1
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        q.push(4);
+        q.extend_from_slice(b"corp");
+        q.push(8);
+        q.extend_from_slice(b"internal");
+        q.push(0);
+        q.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // QTYPE=A, QCLASS=IN
+
+        // Unit-test EDNS0 vs classic 512-byte truncation & CD flag preservation directly.
+        let mut mid_reply = q.clone();
+        mid_reply[2] = 0x81;
+        mid_reply[3] = 0x90; // RA=1, CD=1
+        mid_reply.resize(600, 0x55);
+        // Classic query (no OPT): 600 bytes > 512 -> truncated with TC=1 and CD=1 preserved.
+        let trunc_classic = truncate_udp_dns_if_needed(&q, mid_reply.clone());
+        assert_ne!(trunc_classic[2] & 0x02, 0, "classic UDP DNS >512B must set TC=1");
+        assert_ne!(trunc_classic[3] & 0x10, 0, "truncated DNS reply must preserve CD=1");
+        assert!(trunc_classic.len() <= 512);
+        // EDNS0 query advertising 1232 bytes: 600 bytes passes unmodified, 1300 bytes truncates.
+        let mut q_edns = q.clone();
+        q_edns[11] = 1; // ARCOUNT=1
+        q_edns.extend_from_slice(&[0x00, 0x00, 0x29, 0x04, 0xd0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]); // OPT 1232B
+        assert_eq!(query_udp_payload_limit(&q_edns), 1232);
+        assert_eq!(truncate_udp_dns_if_needed(&q_edns, mid_reply.clone()).len(), 600);
+        let mut over_edns = mid_reply.clone();
+        over_edns.resize(1300, 0x66);
+        let trunc_edns = truncate_udp_dns_if_needed(&q_edns, over_edns);
+        assert_ne!(trunc_edns[2] & 0x02, 0, "EDNS0 reply > advertised size must set TC=1");
+
+        // Resolver returns a normal answer for ID 0xabcd, and a >1472-byte answer for ID 0x1234.
+        let saw_allow_loopback = Arc::new(AtomicBool::new(true));
+        let saw_skip_53 = Arc::new(AtomicBool::new(true));
+        let saw_clone = Arc::clone(&saw_allow_loopback);
+        let skip_clone = Arc::clone(&saw_skip_53);
+        let resolver = DnsResolver(Arc::new(move |query: &[u8], allow_lb: bool, skip_53: bool| {
+            saw_clone.store(allow_lb, Ordering::Relaxed);
+            skip_clone.store(skip_53, Ordering::Relaxed);
+            let mut r = query.to_vec();
+            r[2] = 0x81;
+            r[3] = 0x80 | (query[3] & 0x10);
+            if query[0..2] == [0x12, 0x34] {
+                r.resize(MAX_UDP_PAYLOAD + 200, 0x42);
+            } else {
+                r.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 99, 0, 1]);
+            }
+            Some(r)
+        }));
+
+        // Start with host_loopback = false to verify allow_loopback_dns() policy
+        // is propagated to the resolver callback.
+        let (nat, vm) = SocketNat::start_with_dns("aa:bb:cc:dd:ee:21", false, None, Some(resolver)).unwrap();
+        let timeout = libc::timeval { tv_sec: 5, tv_usec: 0 };
+        unsafe {
+            libc::setsockopt(
+                vm.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                (&timeout as *const libc::timeval).cast(),
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            );
+        }
+        let mut buf = [0u8; 2048];
+
+        // 0. Open 8 fully Established idle TCP DNS connections (> DNS_WORKERS=4),
+        //    plus send a partial 1-byte TCP DNS frame on one of them: none may
+        //    tie up a DNS worker or block UDP DNS.
+        for port in 53100..53108u16 {
+            let syn = build_tcp_frame(GW_MAC, GUEST_IP, port, GW_IP, 53, 10, 0, TCP_SYN, TCP_RECV_WIN, false, &[]);
+            assert_eq!(unsafe { libc::send(vm.as_raw_fd(), syn.as_ptr().cast(), syn.len(), 0) }, syn.len() as isize);
+            let n = unsafe { libc::recv(vm.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+            let sa = &buf[ETH_HLEN + 20..n as usize];
+            assert_eq!(sa[13] & (TCP_SYN | TCP_ACK), TCP_SYN | TCP_ACK);
+            let isn = u32::from_be_bytes(sa[4..8].try_into().unwrap());
+            if port == 53100 {
+                let partial = build_tcp_frame(GW_MAC, GUEST_IP, port, GW_IP, 53, 11, isn.wrapping_add(1), TCP_ACK | TCP_PSH, TCP_RECV_WIN, false, &[0x00]);
+                assert_eq!(unsafe { libc::send(vm.as_raw_fd(), partial.as_ptr().cast(), partial.len(), 0) }, partial.len() as isize);
+                let _ = unsafe { libc::recv(vm.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) }; // pure ACK
+            } else {
+                let ack = build_tcp_frame(GW_MAC, GUEST_IP, port, GW_IP, 53, 11, isn.wrapping_add(1), TCP_ACK, TCP_RECV_WIN, false, &[]);
+                assert_eq!(unsafe { libc::send(vm.as_raw_fd(), ack.as_ptr().cast(), ack.len(), 0) }, ack.len() as isize);
+            }
+        }
+
+        // 1. UDP split-horizon DNS query to GW_IP:53 still resolves immediately,
+        //    and receives allow_loopback == false (matching host_loopback=false).
+        let udp_req = build_udp_frame(GW_MAC, GUEST_IP, 53001, GW_IP, 53, &q);
+        assert_eq!(unsafe { libc::send(vm.as_raw_fd(), udp_req.as_ptr().cast(), udp_req.len(), 0) }, udp_req.len() as isize);
+        let n = unsafe { libc::recv(vm.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+        assert!(n > (ETH_HLEN + 20 + 8 + 12) as isize);
+        assert!(!saw_allow_loopback.load(Ordering::Relaxed), "host_loopback=false must pass allow_host_loopback=false");
+        assert!(!saw_skip_53.load(Ordering::Relaxed), "skip_loopback_53 must remain separate from host_loopback");
+        let dns_reply = &buf[ETH_HLEN + 20 + 8..n as usize];
+        assert_eq!(&dns_reply[0..2], &[0xab, 0xcd]);
+        assert_eq!(&dns_reply[dns_reply.len() - 4..], &[10, 99, 0, 1]);
+
+        // Verify idle/partial Established TCP DNS connections expire after TCP_DNS_IDLE_TIMEOUT.
+        {
+            let mut g = nat.host.state();
+            assert_eq!(g.tcp.len(), 8, "all 8 idle TCP DNS flows should be established");
+            assert_eq!(next_poll_timeout_ms(&g), 1000);
+            g.reap_tcp_flows(Instant::now() + TCP_DNS_IDLE_TIMEOUT + Duration::from_secs(1));
+            assert!(g.tcp.is_empty(), "idle TCP DNS flows must expire after TCP_DNS_IDLE_TIMEOUT");
+            g.rx_frames.clear();
+        }
+
+        // 2. Oversized UDP DNS reply (> MAX_UDP_PAYLOAD) is truncated with TC=1 & CD=1.
+        let mut big_q = q.clone();
+        big_q[0..2].copy_from_slice(&[0x12, 0x34]);
+        let udp_big = build_udp_frame(GW_MAC, GUEST_IP, 53002, GW_IP, 53, &big_q);
+        assert_eq!(unsafe { libc::send(vm.as_raw_fd(), udp_big.as_ptr().cast(), udp_big.len(), 0) }, udp_big.len() as isize);
+        let n = unsafe { libc::recv(vm.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+        let trunc = &buf[ETH_HLEN + 20 + 8..n as usize];
+        assert_eq!(&trunc[0..2], &[0x12, 0x34]);
+        assert_ne!(trunc[2] & 0x02, 0, "oversized UDP DNS reply must set TC=1");
+        assert_ne!(trunc[3] & 0x10, 0, "oversized UDP DNS reply must preserve CD=1");
+        assert!(trunc.len() <= 512);
+
+        // 3. TCP DNS to GW_IP:53 carries the full >1472-byte reply non-blockingly.
+        let syn = build_tcp_frame(GW_MAC, GUEST_IP, 53003, GW_IP, 53, 100, 0, TCP_SYN, TCP_RECV_WIN, false, &[]);
+        assert_eq!(unsafe { libc::send(vm.as_raw_fd(), syn.as_ptr().cast(), syn.len(), 0) }, syn.len() as isize);
+        let n = unsafe { libc::recv(vm.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+        let syn_ack = &buf[ETH_HLEN + 20..n as usize];
+        assert_eq!(syn_ack[13] & (TCP_SYN | TCP_ACK), TCP_SYN | TCP_ACK);
+        let host_isn = u32::from_be_bytes(syn_ack[4..8].try_into().unwrap());
+        let mut tcp_dns_req = Vec::with_capacity(2 + big_q.len());
+        tcp_dns_req.extend_from_slice(&(big_q.len() as u16).to_be_bytes());
+        tcp_dns_req.extend_from_slice(&big_q);
+        let psh = build_tcp_frame(
+            GW_MAC,
+            GUEST_IP,
+            53003,
+            GW_IP,
+            53,
+            101,
+            host_isn.wrapping_add(1),
+            TCP_ACK | TCP_PSH,
+            TCP_RECV_WIN,
+            false,
+            &tcp_dns_req,
+        );
+        assert_eq!(unsafe { libc::send(vm.as_raw_fd(), psh.as_ptr().cast(), psh.len(), 0) }, psh.len() as isize);
+        let mut tcp_reply = Vec::new();
+        let expected_total = 2 + MAX_UDP_PAYLOAD + 200;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tcp_reply.len() < expected_total {
+            assert!(Instant::now() < deadline, "timed out reading TCP DNS reply (got {})", tcp_reply.len());
+            let n = unsafe { libc::recv(vm.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+            assert!(n > 0);
+            let t = &buf[ETH_HLEN + 20..n as usize];
+            let doff = ((t[12] >> 4) as usize) * 4;
+            let data = &t[doff..];
+            if !data.is_empty() {
+                tcp_reply.extend_from_slice(data);
+                let host_next = u32::from_be_bytes(t[4..8].try_into().unwrap()).wrapping_add(data.len() as u32);
+                let ack = build_tcp_frame(
+                    GW_MAC,
+                    GUEST_IP,
+                    53003,
+                    GW_IP,
+                    53,
+                    101 + tcp_dns_req.len() as u32,
+                    host_next,
+                    TCP_ACK,
+                    TCP_RECV_WIN,
+                    false,
+                    &[],
+                );
+                let _ = unsafe { libc::send(vm.as_raw_fd(), ack.as_ptr().cast(), ack.len(), 0) };
+            }
+        }
+        assert_eq!(u16::from_be_bytes([tcp_reply[0], tcp_reply[1]]) as usize, MAX_UDP_PAYLOAD + 200);
+        assert_eq!(&tcp_reply[2..4], &[0x12, 0x34]);
+        drop(nat);
+    }
+
+    #[test]
+    fn tcp_negotiates_rfc7323_window_scaling_and_sends_zero_window_persist_probes() {
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = srv.local_addr().unwrap().port();
+        let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x22];
+        let mut st = NetState {
+            guest_mac: mac,
+            host_loopback: true,
+            router_port: None,
+            dns_pool: None,
+            frags: FragTable::default(),
+            rx_frames: VecDeque::new(),
+            tcp: HashMap::new(),
+            udp: HashMap::new(),
+            icmp: Vec::new(),
+            isn_counter: 1000,
+        };
+
+        // 1. Guest SYN with WScale=7 -> SYN+ACK advertises WScale=TCP_OUR_WSCALE (2)
+        //    with unscaled window, and post-SYN ACK scales guest_win > 64 KiB.
+        let syn_ws = build_tcp_frame_opts(
+            GW_MAC,
+            GUEST_IP,
+            54001,
+            GW_IP,
+            port,
+            50,
+            0,
+            TCP_SYN,
+            TCP_RECV_WIN,
+            true,
+            Some(7),
+            &[],
+        );
+        st.handle_tx_frame(&syn_ws);
+        let key = FlowKey { guest_ip: GUEST_IP, guest_port: 54001, remote_ip: GW_IP, remote_port: port };
+        {
+            let flow = st.tcp.get(&key).expect("TCP flow created");
+            assert_eq!(flow.guest_wscale, 7);
+            assert_eq!(flow.host_wscale, TCP_OUR_WSCALE);
+        }
+        // Drive non-blocking connect completion explicitly if connect returned EINPROGRESS.
+        let sa = match st.rx_frames.pop_front() {
+            Some(frame) => frame,
+            None => {
+                let fd = st.tcp.get(&key).unwrap().fd.as_ref().unwrap().as_raw_fd();
+                let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+                let rc = unsafe { libc::poll(&mut pfd, 1, 2000) };
+                assert!(rc > 0 && (pfd.revents & libc::POLLOUT) != 0, "loopback connect must complete");
+                let mut out = Vec::new();
+                let mut buf = vec![0u8; 2048];
+                let (produced, drop_it) = process_tcp_poll_event(
+                    mac,
+                    key,
+                    st.tcp.get_mut(&key).unwrap(),
+                    pfd.revents,
+                    Instant::now(),
+                    &mut buf,
+                    &mut out,
+                );
+                assert!(produced && !drop_it, "async connect must emit SYN+ACK");
+                out.into_iter().next().expect("SYN+ACK frame").0
+            }
+        };
+        let t = &sa[ETH_HLEN + 20..];
+        let doff = ((t[12] >> 4) as usize) * 4;
+        assert_eq!(doff, 28, "SYN+ACK must include MSS + NOP + WScale options");
+        assert_eq!(&t[24..28], &[1, 3, 3, TCP_OUR_WSCALE]);
+        let isn = u32::from_be_bytes(t[4..8].try_into().unwrap());
+        // Guest ACKs SYN+ACK with raw window 2000 -> scaled 2000 << 7 = 256,000 (> 64 KiB).
+        let ack = build_tcp_frame(
+            GW_MAC,
+            GUEST_IP,
+            54001,
+            GW_IP,
+            port,
+            51,
+            isn.wrapping_add(1),
+            TCP_ACK,
+            2000,
+            false,
+            &[],
+        );
+        st.handle_tx_frame(&ack);
+        assert_eq!(st.tcp.get(&key).unwrap().guest_win, 2000 << 7);
+
+        // 2. Guest advertises zero window -> persist probe emitted after TCP_PERSIST_INTERVAL.
+        let zw_ack = build_tcp_frame(
+            GW_MAC,
+            GUEST_IP,
+            54001,
+            GW_IP,
+            port,
+            51,
+            isn.wrapping_add(1),
+            TCP_ACK,
+            0,
+            false,
+            &[],
+        );
+        st.handle_tx_frame(&zw_ack);
+        let f = st.tcp.get(&key).unwrap();
+        assert_eq!(f.guest_win, 0);
+        assert!(f.zero_win_since.is_some());
+        assert_eq!(next_poll_timeout_ms(&st), 50);
+
+        let future = Instant::now() + TCP_PERSIST_INTERVAL + Duration::from_millis(10);
+        retransmit_tcp_frames(&mut st, future);
+        let probe = st.rx_frames.pop_front().expect("zero-window persist probe");
+        let pt = &probe[ETH_HLEN + 20..];
+        assert_eq!(u32::from_be_bytes(pt[4..8].try_into().unwrap()), isn, "probe seq must be host_seq - 1");
+        assert_eq!(pt[13], TCP_ACK);
+
+        // Reaping after TCP_ZERO_WIN_TIMEOUT resets the permanently stalled flow.
+        let stale = Instant::now() + TCP_ZERO_WIN_TIMEOUT + Duration::from_secs(1);
+        st.reap_tcp_flows(stale);
+        assert!(!st.tcp.contains_key(&key), "stalled zero-window flow must be reaped");
+
+        // 3. Guest SYN WITHOUT WScale option -> host_wscale=0, guest_wscale=0, 24-byte SYN+ACK.
+        let syn_no_ws = build_tcp_frame(GW_MAC, GUEST_IP, 54002, GW_IP, port, 60, 0, TCP_SYN, 4096, true, &[]);
+        st.handle_tx_frame(&syn_no_ws);
+        let key2 = FlowKey { guest_ip: GUEST_IP, guest_port: 54002, remote_ip: GW_IP, remote_port: port };
+        let f2 = st.tcp.get(&key2).expect("unscaled flow created");
+        assert_eq!(f2.guest_wscale, 0);
+        assert_eq!(f2.host_wscale, 0);
+        drop(srv);
+    }
+
+    #[test]
+    fn ipv4_fragment_table_reassembles_out_of_order_udp_and_rejects_overlaps() {
+        let mut frags = FragTable::default();
+        let now = Instant::now();
+        let key = FragKey { src_ip: GUEST_IP, dst_ip: [1, 1, 1, 1], ip_id: 0x1234, proto: IPPROTO_UDP };
+
+        // Out-of-order 2-fragment UDP packet (16 bytes total: 8-byte frag 0 + 8-byte frag 1).
+        assert!(frags.insert(key, 20, 8, false, b"SECOND8!", now).is_none());
+        let full = frags.insert(key, 20, 0, true, b"FIRST_8_", now).expect("reassembled 16 bytes");
+        assert_eq!(&full, b"FIRST_8_SECOND8!");
+        assert!(frags.entries.is_empty());
+        assert_eq!(frags.total_bytes, 0);
+
+        // RFC 791 maximum payload boundary: 65535 - 20 = 65515 is valid; 65516 is rejected,
+        // and with a 24-byte first header (IP options), 65512 is rejected (> 65535 - 24).
+        let key_max = FragKey { ip_id: 0x2222, ..key };
+        assert!(frags.insert(key_max, 20, 65_512, false, b"123", now).is_none()); // ends at 65515 (ok)
+        assert_eq!(frags.entries.len(), 1);
+        assert!(frags.insert(key_max, 24, 0, true, b"12345678", now).is_none()); // first_ihl=24 makes 65515 > 65511 -> dropped
+        assert!(frags.entries.is_empty());
+        assert!(frags.insert(key_max, 20, 65_512, false, b"1234", now).is_none()); // 65516 > 65515 -> rejected
+        assert!(frags.entries.is_empty());
+
+        // Overlapping fragment is dropped cleanly and frees its entry.
+        let key2 = FragKey { ip_id: 0x5678, ..key };
+        assert!(frags.insert(key2, 20, 0, true, b"AAAAAAAA", now).is_none());
+        assert!(frags.insert(key2, 20, 4, false, b"BBBBBBBB", now).is_none());
+        assert!(frags.entries.is_empty());
+        assert_eq!(frags.total_bytes, 0);
+
+        // Expired incomplete fragment is reaped after FRAG_TIMEOUT.
+        let key3 = FragKey { ip_id: 0x9999, ..key };
+        assert!(frags.insert(key3, 20, 0, true, b"PARTIAL!", now).is_none());
+        assert_eq!(frags.entries.len(), 1);
+        frags.reap(now + FRAG_TIMEOUT + Duration::from_secs(1));
+        assert!(frags.entries.is_empty());
+        assert_eq!(frags.total_bytes, 0);
+
+        // Corrupted IPv4 header checksum is rejected before touching FragTable.
+        let mut st = NetState {
+            guest_mac: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x23],
+            host_loopback: true,
+            router_port: None,
+            dns_pool: None,
+            frags: FragTable::default(),
+            rx_frames: VecDeque::new(),
+            tcp: HashMap::new(),
+            udp: HashMap::new(),
+            icmp: Vec::new(),
+            isn_counter: 1000,
+        };
+        let mut bad_frag = build_eth_ipv4(GW_MAC, GUEST_IP, [1, 1, 1, 1], IPPROTO_UDP, b"12345678");
+        // Set MF=1 without recomputing checksum -> invalid IPv4 header checksum.
+        bad_frag[ETH_HLEN + 6] |= 0x20;
+        st.handle_tx_frame(&bad_frag);
+        assert!(st.frags.entries.is_empty(), "fragment with bad IPv4 header checksum must be dropped");
     }
 }

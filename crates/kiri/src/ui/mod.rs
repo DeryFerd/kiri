@@ -2024,10 +2024,21 @@ fn vm_net(save: Option<serde_json::Value>) {
         crate::daemon::engine::vmm_env()
     };
     let hvf_env = effective_vmm_env == Some("hvf");
-    let configured_hvf = effective_vmm_env
-        .or_else(crate::daemon::engine::vm_vmm_config)
-        == Some("hvf")
-        && kiri_vmm::hvf_supported();
+    let configured_vmm = effective_vmm_env.or_else(crate::daemon::engine::vm_vmm_config);
+    let nested_supported = info
+        .as_ref()
+        .and_then(|i| i["KiriNestedVirtualizationSupported"].as_bool())
+        .unwrap_or_else(|| kiri_vmm::nested_virtualization_supported_for(configured_vmm));
+    let nested_configured = info
+        .as_ref()
+        .and_then(|i| i["KiriNestedVirtualizationConfigured"].as_bool())
+        .unwrap_or_else(crate::daemon::engine::nested_virtualization);
+    let active_nested = nested_configured && nested_supported;
+    let configured_hvf = kiri_vmm::resolve_vmm_backend(
+        configured_vmm,
+        kiri_vmm::hvf_supported(),
+        active_nested,
+    ) == "hvf";
     let userspace_nat = crate::daemon::engine::userspace_nat() || configured_hvf;
     let userspace_env = crate::daemon::engine::userspace_nat_env().is_some();
     let saved = if userspace_nat {

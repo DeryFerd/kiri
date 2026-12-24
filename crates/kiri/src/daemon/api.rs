@@ -416,7 +416,7 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         }
         ("POST", "/kiri/resources") => {
             engine.sync_vmm_if_asleep();
-            return reply(w, set_resources(req).map(|()| resources(engine)), 200);
+            return reply(w, set_resources(req, engine).map(|()| resources(engine)), 200);
         }
         ("POST", p) if p.strip_prefix("/kiri/containers/").and_then(|r| r.strip_suffix("/ports")).is_some_and(|id| !id.is_empty()) => {
             let id = p.strip_prefix("/kiri/containers/").and_then(|r| r.strip_suffix("/ports")).unwrap_or_default();
@@ -1951,8 +1951,9 @@ fn set_update_auto(req: &Request) -> Result<Value, Error> {
     Ok(json!({"enabled": enabled}))
 }
 
-fn set_resources(req: &Request) -> Result<(), Error> {
+fn set_resources(req: &Request, engine: &Engine) -> Result<(), Error> {
     use super::engine as e;
+    engine.sync_vmm_if_asleep();
     let path = e::resources_path().ok_or_else(|| Error::Io(io::Error::other("HOME is not set")))?;
     let current_disk = cfg!(target_os = "macos").then(crate::guest::disk::current_gb);
     let nested_virt_supported = cfg!(target_os = "macos").then(e::nested_virtualization_supported);
