@@ -912,7 +912,7 @@ pub(crate) fn help_for(args: &[String]) -> Option<&'static str> {
             "usage: kiri scan [--json] [--history] <image>\n       --json     the full report, as JSON\n       --history  the image's kept scans, newest first, without scanning again",
         ),
         "storage" => Some(
-            "usage: kiri storage [status]   show storage location, disk usage, and reclaimable space\n       kiri storage reclaim    reclaim unused VM disk space back to the host",
+            "usage: kiri storage [status] [--json]   show storage location, disk usage, and reclaimable space\n       kiri storage reclaim [--json]    reclaim unused VM disk space back to the host\n       --json, with either, prints the engine's answer as one line of JSON",
         ),
         "builder" => Some(crate::builderswitch::HELP),
         "forge" => Some(crate::builderswitch::FORGE_HELP),
