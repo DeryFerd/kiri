@@ -15,9 +15,18 @@
 //!   0700 directory already);
 //! - Linux: root, the daemon's own uid, or a member of the socket's group
 //!   (`KIRI_SOCKET_GROUP`, `kiri` as packaged), the docker.sock rule. That
-//!   access is root-equivalent on a Linux host, as docker's is.
+//!   access is root-equivalent on a Linux host, as docker's is, so the same
+//!   `Gate` decides (access.rs): it asks for the membership as it is now, and
+//!   closes the open connections of anyone removed from the group. A
+//!   Kubernetes node has no group: root only.
 
 use std::io;
+use std::os::unix::net::UnixStream;
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
+
+#[cfg(target_os = "linux")]
+use super::access::{Gate, PinnedPeer, Seat};
 
 /// Where a client lives, which decides how its paths are read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,100 +103,73 @@ fn creds(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<(u32, u32, Option<i32>)>
     Ok((uid, gid, (r == 0 && pid > 0).then_some(pid)))
 }
 
-/// Who may use the socket: the daemon's own uid, and on Linux root and the
-/// socket group's members.
-#[derive(Debug, Clone)]
+/// Who may use the socket: the daemon's own uid, on Linux root too, and the
+/// socket group's members, as docker.sock's gate knows them.
+#[derive(Clone)]
 pub struct Rule {
     me: u32,
-    /// Linux: the socket group's id and its members' names.
-    group: Option<(u32, Vec<String>)>,
+    /// Linux: docker.sock's gate, when the socket is a group's.
+    #[cfg(target_os = "linux")]
+    gate: Option<Arc<Gate>>,
+}
+
+/// A client let in. While a group's member is connected this is their place
+/// at the gate, which closes the connection when they leave the group;
+/// dropping it stops the watch.
+#[derive(Debug, Default)]
+pub struct Admitted {
+    #[cfg(target_os = "linux")]
+    _seat: Option<Seat>,
 }
 
 impl Rule {
-    /// The rule for this daemon: its effective uid and, on Linux, the group
-    /// `KIRI_SOCKET_GROUP` names.
-    pub fn for_daemon() -> Rule {
-        // SAFETY: geteuid has no preconditions.
-        let me = unsafe { libc::geteuid() };
-        Rule { me, group: socket_group() }
-    }
-
-    /// Whether `peer` may use the socket; why not, if not.
-    pub fn admit(&self, peer: &Peer) -> Result<(), String> {
-        if peer.uid == self.me {
-            return Ok(());
+    /// The rule for this daemon: its effective uid and, on Linux, the gate of
+    /// the group `KIRI_SOCKET_GROUP` names. A Kubernetes node's socket is
+    /// root's alone, so the gate is left out there.
+    pub fn for_daemon(#[cfg(target_os = "linux")] gate: Option<Arc<Gate>>) -> Rule {
+        Rule {
+            // SAFETY: geteuid has no preconditions.
+            me: unsafe { libc::geteuid() },
+            #[cfg(target_os = "linux")]
+            gate: gate.filter(|_| !crate::node::node_mode()),
         }
-        if cfg!(target_os = "linux") {
-            if peer.uid == 0 {
-                return Ok(());
-            }
-            if let Some((gid, members)) = &self.group
-                && (peer.gid == *gid || user_name(peer.uid).is_some_and(|n| members.contains(&n)) || in_group(peer.uid, peer.gid, *gid))
-            {
-                return Ok(());
-            }
+    }
+
+    /// Whether `peer` gets in whatever the group says, so no lookup is needed:
+    /// the daemon's own account and, on Linux, root.
+    pub fn is_owner(&self, peer: &Peer) -> bool {
+        peer.uid == self.me || (cfg!(target_os = "linux") && peer.uid == 0)
+    }
+
+    /// Lets `peer`, at the other end of `conn`, in or not (the reason is
+    /// logged). It may ask the system's user database, which can take
+    /// seconds: not for an async thread, unless `is_owner`.
+    ///
+    /// A container's client is judged as on the containers' docker.sock
+    /// (`Gate::admit_container`): `pinned` is what it was when it connected,
+    /// and `in_container` says whether a cgroup is that container's.
+    pub fn admit(
+        &self,
+        conn: &UnixStream,
+        peer: &Peer,
+        #[cfg(target_os = "linux")] pinned: Option<PinnedPeer>,
+        in_container: impl FnOnce(&str) -> bool,
+    ) -> Option<Admitted> {
+        if self.is_owner(peer) {
+            return Some(Admitted::default());
         }
-        Err(format!("uid {} may not use this socket", peer.uid))
-    }
-
-    #[cfg(test)]
-    fn new(me: u32, group: Option<(u32, Vec<String>)>) -> Rule {
-        Rule { me, group }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn socket_group() -> Option<(u32, Vec<String>)> {
-    if crate::node::node_mode() {
-        return None;
-    }
-    let name = std::env::var("KIRI_SOCKET_GROUP").ok().filter(|g| !g.is_empty())?;
-    let c = std::ffi::CString::new(name.clone()).ok()?;
-    // SAFETY: getgrnam with a valid C string; the gid is read at once.
-    let gid = unsafe {
-        let g = libc::getgrnam(c.as_ptr());
-        if g.is_null() {
-            return None;
+        #[cfg(target_os = "linux")]
+        if let Some(gate) = &self.gate {
+            let seat = match peer.kind {
+                Kind::Engine { .. } => gate.admit_container(conn, pinned, in_container),
+                Kind::HostOtherKernel | Kind::HostSameKernel => gate.admit(conn),
+            };
+            return seat.map(|s| Admitted { _seat: Some(s) });
         }
-        (*g).gr_gid
-    };
-    Some((gid, super::access::members(&name).unwrap_or_default()))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn socket_group() -> Option<(u32, Vec<String>)> {
-    None
-}
-
-/// A user's name, if the account exists.
-fn user_name(uid: u32) -> Option<String> {
-    let mut buf = vec![0 as libc::c_char; 4096];
-    // SAFETY: a zeroed passwd for getpwuid_r to fill, its strings in `buf`.
-    unsafe {
-        let mut pw: libc::passwd = std::mem::zeroed();
-        let mut out: *mut libc::passwd = std::ptr::null_mut();
-        if libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr(), buf.len(), &mut out) != 0 || out.is_null() || pw.pw_name.is_null() {
-            return None;
-        }
-        Some(std::ffi::CStr::from_ptr(pw.pw_name).to_string_lossy().into_owned())
+        let _ = (conn, in_container);
+        crate::diag::warn!("containerd socket: client refused", why = "only the engine's own account may use this socket", uid = peer.uid, pid = peer.pid.unwrap_or(0));
+        None
     }
-}
-
-/// Whether the account `uid` (primary group `gid`) has `group` among its
-/// groups, as the system's group database says.
-#[cfg(target_os = "linux")]
-fn in_group(uid: u32, gid: u32, group: u32) -> bool {
-    let Some(name) = user_name(uid).and_then(|n| std::ffi::CString::new(n).ok()) else { return false };
-    let mut groups = vec![0 as libc::gid_t; 256];
-    let mut n = groups.len() as libc::c_int;
-    // SAFETY: getgrouplist writes at most `n` ids and sets `n` to the count.
-    let r = unsafe { libc::getgrouplist(name.as_ptr(), gid, groups.as_mut_ptr(), &mut n) };
-    r >= 0 && groups[..n.max(0) as usize].contains(&group)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn in_group(_uid: u32, _gid: u32, _group: u32) -> bool {
-    false
 }
 
 #[cfg(test)]
@@ -198,35 +180,115 @@ mod tests {
         Peer { uid, gid, pid: Some(1), kind: host_kind() }
     }
 
-    #[test]
-    fn the_daemons_own_user_gets_in() {
-        let r = Rule::new(501, None);
-        assert!(r.admit(&peer(501, 20)).is_ok());
-        assert!(r.admit(&peer(502, 20)).is_err());
+    /// The rule of a daemon that runs as `me`, with no group.
+    fn alone(me: u32) -> Rule {
+        Rule {
+            me,
+            #[cfg(target_os = "linux")]
+            gate: None,
+        }
+    }
+
+    fn gets_in(rule: &Rule, peer: &Peer) -> bool {
+        let (a, _b) = UnixStream::pair().unwrap();
+        rule.admit(
+            &a,
+            peer,
+            #[cfg(target_os = "linux")]
+            None,
+            |_| false,
+        )
+        .is_some()
     }
 
     #[test]
-    fn root_and_the_group_only_on_linux() {
-        let r = Rule::new(0, Some((990, vec!["alice".into()])));
-        assert!(r.admit(&peer(0, 0)).is_ok());
-        let member_by_gid = r.admit(&peer(1000, 990)).is_ok();
-        let stranger = r.admit(&peer(1001, 1001)).is_ok();
-        assert_eq!(member_by_gid, cfg!(target_os = "linux"));
-        assert!(!stranger);
+    fn the_daemons_own_user_gets_in_and_root_only_on_linux() {
+        let r = alone(501);
+        assert!(gets_in(&r, &peer(501, 20)));
+        assert!(!gets_in(&r, &peer(502, 20)));
+        // A primary group of the same number says nothing by itself.
+        assert!(!gets_in(&r, &peer(502, 501)));
         // macOS: root is not the user who runs Kiri.
-        let mac = Rule::new(501, None);
-        assert_eq!(mac.admit(&peer(0, 0)).is_ok(), cfg!(target_os = "linux"));
+        assert_eq!(gets_in(&r, &peer(0, 0)), cfg!(target_os = "linux"));
+    }
+
+    /// A connected pair whose client is not root, whoever runs the test, and
+    /// the uid the kernel gives for it.
+    #[cfg(target_os = "linux")]
+    pub(in crate::daemon) fn pair_of_a_user() -> (UnixStream, UnixStream, u32) {
+        std::thread::spawn(|| {
+            // SAFETY: the raw call changes this thread's ids only (libc's own
+            // would change every thread's), and the thread ends here. It fails
+            // for a test that is not root, which needs no other id.
+            unsafe { libc::syscall(libc::SYS_setresuid, -1i64, 54_321i64, -1i64) };
+            let (a, b) = UnixStream::pair().unwrap();
+            let uid = of(std::os::fd::AsFd::as_fd(&a)).unwrap().uid;
+            assert_ne!(uid, 0);
+            (a, b, uid)
+        })
+        .join()
+        .unwrap()
+    }
+
+    /// Someone in the group when the daemon started and taken out of it since
+    /// kept cri.sock, which is root on the host, until the daemon restarted:
+    /// the members were read once, and nothing watched open connections.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_member_removed_after_start_is_refused_and_let_go() {
+        use std::io::Read;
+        let gate = Gate::for_test("kiri");
+        // Not the daemon's own account, so the group decides.
+        let rule = Rule { me: u32::MAX, gate: Some(gate.clone()) };
+        let (conn, mut client, uid) = pair_of_a_user();
+        let who = of(std::os::fd::AsFd::as_fd(&conn)).unwrap();
+
+        gate.recheck_for_test(uid, true);
+        let admitted = rule.admit(&conn, &who, None, |_| false).expect("a member gets in");
+        assert_eq!(gate.seats_for_test(), 1, "their connection is watched");
+        gate.recheck_for_test(uid, true);
+        client.set_nonblocking(true).unwrap();
+        assert_eq!(client.read(&mut [0; 1]).unwrap_err().kind(), io::ErrorKind::WouldBlock, "still a member: still open");
+
+        gate.recheck_for_test(uid, false);
+        client.set_nonblocking(false).unwrap();
+        assert_eq!(client.read(&mut [0; 1]).unwrap(), 0, "removed: the open connection ends");
+        assert_eq!(gate.seats_for_test(), 0);
+        drop(admitted);
+
+        // And no new one, though the client's own ids still say the group.
+        let (again, _client, _) = pair_of_a_user();
+        let in_group = Peer { gid: super::super::access::group_gid("root".as_ref()).unwrap(), ..who };
+        assert!(rule.admit(&again, &in_group, None, |_| false).is_none());
+    }
+
+    /// A container's client with no account on this host gets in by the
+    /// group's id only from a live container, never as a host peer.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_containers_client_goes_through_the_container_check() {
+        let gate = Gate::for_test("kiri");
+        let rule = Rule { me: u32::MAX, gate: Some(gate.clone()) };
+        let (conn, _client, uid) = pair_of_a_user();
+        gate.recheck_for_test(uid, false);
+        let who = Peer { kind: Kind::Engine { container: "c".repeat(64), pid: 1 }, ..of(std::os::fd::AsFd::as_fd(&conn)).unwrap() };
+        assert!(rule.admit(&conn, &who, None, |_| true).is_none(), "nothing pinned: nothing to go by");
+        assert_eq!(gate.seats_for_test(), 0);
     }
 
     #[test]
     fn credentials_of_a_socket_pair_are_ours() {
         use std::os::fd::AsFd;
-        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (a, _b) = UnixStream::pair().unwrap();
         let p = of(a.as_fd()).unwrap();
         // SAFETY: plain id getters.
         let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         assert_eq!((p.uid, p.gid), (uid, gid));
         assert_eq!(p.pid, Some(std::process::id() as i32));
-        assert!(Rule::for_daemon().admit(&p).is_ok());
+        let rule = Rule::for_daemon(
+            #[cfg(target_os = "linux")]
+            None,
+        );
+        assert!(gets_in(&rule, &p));
     }
 }

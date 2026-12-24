@@ -24,6 +24,11 @@ param(
   [string]$ErrorFile,
   [switch]$NoOptimizeVhd
 )
+$env:PSModulePath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules"
+# Above, before any cmdlet runs: Windows' own modules only. The path an
+# elevated PowerShell starts with has the user's Documents folder first, where
+# any of the user's programs can put a module with a Get-FileHash or a
+# Get-DnsClientNrptRule of its own, to be loaded here as administrator.
 $ErrorActionPreference = "Stop"
 # One mode per run: two switches given at once is a caller's mistake, not a
 # choice between them.

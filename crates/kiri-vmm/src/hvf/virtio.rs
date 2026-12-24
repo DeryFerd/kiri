@@ -1917,6 +1917,32 @@ mod tests {
         let chain = q_small.collect_chain(&mem, 0);
         assert_eq!(chain.len(), 1, "out-of-range next descriptor index must not be followed");
         assert!(q_small.collect_chain(&mem, 2).is_empty());
+
+        // 5. A descriptor whose next is itself (and a cycle of two, and one in an
+        //    indirect table) ends at the chain limit, and what it adds up to is
+        //    refused before a buffer is made for it.
+        let desc = |at: u64, len: u32, flags: u16, next: u16| {
+            mem.write_bytes(at, &RAM_BASE.to_le_bytes()).unwrap();
+            mem.write_u32(at + 8, len).unwrap();
+            mem.write_u16(at + 12, flags).unwrap();
+            mem.write_u16(at + 14, next).unwrap();
+        };
+        let table = RAM_BASE + 0x1000;
+        desc(table, 4096, VRING_DESC_F_NEXT, 0);
+        let looped = q_small.collect_chain(&mem, 0);
+        assert_eq!(looped.len(), 512, "a self-referencing descriptor must stop at the chain limit");
+        assert!(read_chain_bounded(&looped, &mem, 64 * 1024, false).is_none());
+        desc(table, 4096, VRING_DESC_F_NEXT, 1);
+        desc(table + 16, 4096, VRING_DESC_F_NEXT, 0);
+        assert_eq!(q_small.collect_chain(&mem, 0).len(), 512);
+        let indirect = RAM_BASE + 0x4000;
+        mem.write_bytes(table, &indirect.to_le_bytes()).unwrap();
+        mem.write_u32(table + 8, 16).unwrap();
+        mem.write_u16(table + 12, VRING_DESC_F_INDIRECT).unwrap();
+        desc(indirect, 4096, VRING_DESC_F_NEXT, 0);
+        let looped = q_small.collect_chain(&mem, 0);
+        assert_eq!(looped.len(), 512);
+        assert!(read_chain_bounded(&looped, &mem, 64 * 1024, false).is_none());
     }
 
     #[test]

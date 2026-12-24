@@ -909,6 +909,82 @@ PY
 echo "$out"
 SH
 t access-directory-accounts "local=200 merged=200 init=200 out=000 unk=000 boot=200 outage=open hang-close=closed hang-new=000-fast rev-open=closed rev=000 ha=0 ha-name=canon canon=200 nss-local=200 nss-dir=200 nss-out=000" "apk add -q util-linux util-linux-misc iproute2 shadow >/dev/null 2>&1; sh /access-test.sh"
+# cri.sock is root on the host, as docker.sock is, and goes by the same group:
+# someone taken out of it while the daemon runs loses the connection they have
+# and their entry in the socket's access list, and a session that still
+# carries the group's id gets no new one. The members were read once, when the
+# daemon started.
+$D exec -i "$N" sh -c 'cat > /cri-access-test.sh' <<'SH'
+#!/bin/sh
+exec unshare --mount --propagation private --net --fork sh -c '
+  set -u
+  mount -t tmpfs t /var/lib/kiri && mount -t tmpfs t /root && mount -t tmpfs t /dev/shm && ip link set lo up
+  mkdir -p /dev/shm/cri/run && chmod 755 /dev/shm/cri /dev/shm/cri/run
+  mount --bind /dev/shm/cri/run /run
+  mkdir -p /run/kiri && chmod 755 /run/kiri
+  cp /etc/passwd /dev/shm/cri/passwd && cp /etc/group /dev/shm/cri/group
+  echo "kcri1:x:21401:21401::/:/sbin/nologin" >> /dev/shm/cri/passwd
+  echo "kcri2:x:21402:21402::/:/sbin/nologin" >> /dev/shm/cri/passwd
+  echo "kcrigrp:x:21400:kcri1,kcri2" >> /dev/shm/cri/group
+  mount --bind /dev/shm/cri/passwd /etc/passwd
+  mount --bind /dev/shm/cri/group /etc/group
+  cat > /dev/shm/cri/h2.py <<"PY"
+# Opens an HTTP/2 connection to cri.sock: "in" once the server answers, then
+# "closed" when it ends; "out" if it never answers.
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(8)
+def say(what): open(sys.argv[1], "w").write(what)
+try:
+    s.connect("/run/kiri/cri.sock")
+    s.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + b"\0\0\0\4\0\0\0\0\0")
+    if not s.recv(512): raise OSError
+except OSError:
+    say("out"); sys.exit()
+say("in")
+if len(sys.argv) > 2: sys.exit()
+s.settimeout(60)
+try:
+    while s.recv(512): pass
+    say("closed")
+except socket.timeout: say("open")
+except OSError: say("closed")
+PY
+  cat > /dev/shm/cri/listed.py <<"PY"
+import os, struct
+acl = os.getxattr("/run/kiri/cri.sock", "system.posix_acl_access")[4:]
+print(",".join(str(i) for t, _, i in struct.iter_unpack("<HHI", acl) if t == 2) or "none")
+PY
+  # The client of $1, whose session has the group ids $2, into the file $3.
+  client() { who=$1; groups=$2; shift 2; : > "$1"; chmod 666 "$1"; setpriv --reuid="$who" --regid="$who" $groups python3 /dev/shm/cri/h2.py "$@"; }
+  now() { cat "$1"; }
+  until_is() { for _ in $(seq 80); do [ "$(now "$1")" = "$2" ] && break; sleep 0.25; done; now "$1"; }
+  HOME=/root KIRI_SOCKET=/run/kiri/docker.sock KIRI_SOCKET_GROUP=kcrigrp "${KIRI_BIN:-/opt/kiri/kiri}" daemon >/dev/shm/cri/d.log 2>&1 &
+  P=$!
+  for _ in $(seq 80); do [ -S /run/kiri/cri.sock ] && break; sleep 0.25; done
+  sleep 0.5
+  listed0=$(python3 /dev/shm/cri/listed.py)
+  # By the list alone, with none of the group in the session.
+  client 21401 --clear-groups /dev/shm/cri/one & ONE=$!
+  client 21402 --clear-groups /dev/shm/cri/two & TWO=$!
+  one0=$(until_is /dev/shm/cri/one in); two0=$(until_is /dev/shm/cri/two in)
+  sed -i "s/^kcrigrp:.*/kcrigrp:x:21400:kcri2/" /dev/shm/cri/group
+  cat /dev/shm/cri/group > /etc/group
+  one1=$(until_is /dev/shm/cri/one closed); two1=$(now /dev/shm/cri/two)
+  listed1=$(python3 /dev/shm/cri/listed.py)
+  client 21401 "--groups 21400" /dev/shm/cri/again once
+  client 21402 "--groups 21400" /dev/shm/cri/still once
+  echo "listed=$listed0 one=$one0 two=$two0 removed: one=$one1 two=$two1 listed=$listed1 again=$(now /dev/shm/cri/again) still=$(now /dev/shm/cri/still)"
+  kill "$P" "$ONE" "$TWO" 2>/dev/null; wait "$P" 2>/dev/null
+'
+SH
+t cri-sock-member-removed "listed=21401,21402 one=in two=in removed: one=closed two=in listed=21402 again=out still=in" "apk add -q util-linux util-linux-misc iproute2 >/dev/null 2>&1; sh /cri-access-test.sh"
+# A container that mounts the run folder instead of the socket finds the
+# daemon's own socket there: it is a container on that one too, so Kiri's own
+# endpoints that change something refuse it (a build reads host files), from
+# its first process, an exec, and under a cgroup parent of its own. The host
+# is still the host there.
+t run-dir-mount-is-a-container "run=403 exec=403 parent=403 docker=200 host=ok" "ask='curl -s -o /dev/null -w %{http_code} --unix-socket'; build='-X POST -d {} http://d/kiri/build'; docker rm -f lh-rundir >/dev/null 2>&1; docker run -d --name lh-rundir -v /run/kiri:/k nginx:alpine sleep 300 >/dev/null; r=\$(docker run --rm -v /run/kiri:/k nginx:alpine \$ask /k/docker.sock \$build); e=\$(docker exec lh-rundir \$ask /k/docker.sock \$build); p=\$(docker run --rm --cgroup-parent /lh-parent -v /run/kiri:/k nginx:alpine \$ask /k/docker.sock \$build); d=\$(docker exec lh-rundir \$ask /k/docker.sock http://d/version); h=\$(\$ask /run/kiri/docker.sock \$build); docker rm -f lh-rundir >/dev/null; case \$h in 403|000) ;; *) h=ok ;; esac; echo \"run=\$r exec=\$e parent=\$p docker=\$d host=\$h\""
 # --security-opt systempaths=unconfined (#378), MaskedPaths and ReadonlyPaths,
 # and symlinks in an image at MaskedPaths/ReadonlyPaths (to a host path or
 # ../..) never touch the host or cover the container's own /.

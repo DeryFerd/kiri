@@ -1130,6 +1130,13 @@ struct AclState {
     etc_group_stamp: Option<FileStamp>,
     /// Avoid repeating the oversized/permanent-error warning on every tick.
     warned_skip: bool,
+    /// The last write failed in a way that may pass, perhaps on some sockets
+    /// only: what each has now is not known, so the next recheck writes again
+    /// whatever else is the same.
+    write_failed: bool,
+    /// `Gate::sockets_gen` as of the last list written: another value there
+    /// means a socket was added that may not have this list.
+    sockets_gen: u64,
 }
 
 impl AclState {
@@ -1138,7 +1145,8 @@ impl AclState {
     }
 
     fn fast_retry(&self) -> bool {
-        (self.has_unresolved && self.unresolved_streak < DIRECTORY_MISS_GRACE)
+        self.write_failed
+            || (self.has_unresolved && self.unresolved_streak < DIRECTORY_MISS_GRACE)
             || (self.shrink_streak > 0 && self.shrink_streak < DIRECTORY_MISS_GRACE)
     }
 }
@@ -1159,8 +1167,13 @@ enum PeerSubject {
 /// stay connected.
 pub struct Gate {
     group: CString,
-    /// The daemon's socket, and the one containers are given (caller.rs).
-    sockets: Vec<PathBuf>,
+    /// The daemon's socket, the one containers are given (caller.rs) and,
+    /// once it is bound, containerd's (`add_socket`). Held while a list is
+    /// written, so a socket added meanwhile never keeps an older one.
+    sockets: Mutex<Vec<PathBuf>>,
+    /// Counts sockets added, so that the next recheck writes the list again
+    /// even when the members are the ones it wrote last.
+    sockets_gen: AtomicU64,
     owner: u32,
     open: Mutex<HashMap<u64, (PeerSubject, UnixStream)>>,
     next: AtomicU64,
@@ -1190,6 +1203,12 @@ pub struct Seat {
     id: u64,
 }
 
+impl std::fmt::Debug for Seat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Seat").field("id", &self.id).finish_non_exhaustive()
+    }
+}
+
 impl Drop for Seat {
     fn drop(&mut self) {
         self.gate.open.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
@@ -1203,7 +1222,8 @@ impl Gate {
         let owner = unsafe { libc::geteuid() };
         Ok(Arc::new(Gate {
             group,
-            sockets: sockets.iter().map(|s| s.to_path_buf()).collect(),
+            sockets: Mutex::new(sockets.iter().map(|s| s.to_path_buf()).collect()),
+            sockets_gen: AtomicU64::new(0),
             owner,
             open: Mutex::default(),
             next: AtomicU64::new(0),
@@ -1341,10 +1361,15 @@ impl Gate {
     ) {
         let connected = !self.open.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
         let stamp_changed = state.etc_group_stamp != stamp;
+        // Read before anything is written: a socket added from here on is
+        // the next recheck's. Until a write succeeds, or never can, each
+        // recheck tries again.
+        let sockets_gen = self.sockets_gen.load(Ordering::Acquire);
+        let socket_added = state.sockets_gen != sockets_gen;
 
         // Avoid idle `getent` forks when nobody is connected, `/etc/group` is
         // unchanged, and no unresolved directory members need fast retry.
-        if !connected && !stamp_changed && state.initialized() && !state.fast_retry() {
+        if !connected && !stamp_changed && !socket_added && state.initialized() && !state.fast_retry() {
             let interval = if state.has_directory || state.has_unresolved { IDLE_DIRECTORY_REFRESH } else { IDLE_LOCAL_NSS_REFRESH };
             if let Some(last) = state.last_group_fetch
                 && now.saturating_duration_since(last) < interval
@@ -1399,7 +1424,7 @@ impl Gate {
                 state.has_unresolved = false;
                 state.skipped_for_names = None;
                 state.warned_skip = false;
-                if state.uids.as_deref() == Some(&[]) {
+                if state.uids.as_deref() == Some(&[]) && !socket_added && !state.write_failed {
                     state.names = Some(Vec::new());
                     return;
                 }
@@ -1408,12 +1433,19 @@ impl Gate {
                         crate::diag::info!("socket access list written", members = 0);
                         state.names = Some(Vec::new());
                         state.uids = Some(Vec::new());
+                        state.sockets_gen = sockets_gen;
+                        state.write_failed = false;
                     }
-                    Err(e) if acl_permanent_err(&e) => {
+                    Err(e) if unsupported(&e) => {
                         state.names = Some(Vec::new());
                         state.skipped_for_names = Some(Vec::new());
+                        state.sockets_gen = sockets_gen;
+                        state.write_failed = false;
                     }
-                    Err(e) => crate::diag::warn!("socket access list not written", error = e),
+                    Err(e) => {
+                        crate::diag::warn!("socket access list not written", error = e);
+                        state.write_failed = true;
+                    }
                 }
             }
             LookupResult::UnavailableOrNotFound => {
@@ -1430,7 +1462,7 @@ impl Gate {
                 if shrinking && state.shrink_streak < DIRECTORY_MISS_GRACE {
                     return;
                 }
-                if state.uids.as_deref() == Some(&[]) {
+                if state.uids.as_deref() == Some(&[]) && !socket_added && !state.write_failed {
                     state.names = Some(Vec::new());
                     return;
                 }
@@ -1439,27 +1471,35 @@ impl Gate {
                         crate::diag::info!("socket access list written", members = 0);
                         state.names = Some(Vec::new());
                         state.uids = Some(Vec::new());
+                        state.sockets_gen = sockets_gen;
+                        state.write_failed = false;
                         state.shrink_streak = 0;
                     }
-                    Err(e) if acl_permanent_err(&e) => {
+                    Err(e) if unsupported(&e) => {
                         state.names = Some(Vec::new());
                         state.skipped_for_names = Some(Vec::new());
+                        state.sockets_gen = sockets_gen;
+                        state.write_failed = false;
                         state.shrink_streak = 0;
                     }
-                    Err(e) => crate::diag::warn!("socket access list not written", error = e),
+                    Err(e) => {
+                        crate::diag::warn!("socket access list not written", error = e);
+                        state.write_failed = true;
+                    }
                 }
             }
             LookupResult::Found(group) => {
                 let now_names = group.members.clone();
                 let names_changed = state.names.as_ref() != Some(&now_names);
 
-                if !names_changed && state.skipped_for_names.as_ref() == Some(&now_names) {
+                if !names_changed && !socket_added && !state.write_failed && state.skipped_for_names.as_ref() == Some(&now_names) {
                     state.last_resolve = Some(now);
                     return;
                 }
 
                 let refresh_due = !state.initialized()
                     || names_changed
+                    || socket_added
                     || !closed_uids.is_empty()
                     || state.fast_retry()
                     || ((state.has_directory || state.has_unresolved) && state.last_resolve.is_none_or(|t| now.saturating_duration_since(t) >= IDLE_DIRECTORY_REFRESH));
@@ -1481,8 +1521,9 @@ impl Gate {
                 state.has_unresolved = resolved.unresolved > 0;
 
                 if resolved.oversized {
-                    if state.uids.as_ref().is_none_or(|u| !u.is_empty()) {
-                        let _ = write_acl(&[]);
+                    let stale = socket_added || state.write_failed || state.uids.as_ref().is_none_or(|u| !u.is_empty());
+                    if stale && !clear_acl(state, &write_acl) {
+                        return;
                     }
                     if !state.warned_skip {
                         crate::diag::warn!("socket access list skipped: group exceeds access list limit; using group permissions", group = self.name(), members = now_names.len());
@@ -1491,6 +1532,7 @@ impl Gate {
                     state.names = Some(now_names.clone());
                     state.uids = Some(Vec::new());
                     state.skipped_for_names = Some(now_names);
+                    state.sockets_gen = sockets_gen;
                     state.unresolved_streak = 0;
                     state.shrink_streak = 0;
                     return;
@@ -1524,7 +1566,7 @@ impl Gate {
                     resolved.uids
                 };
 
-                if state.uids.as_ref() == Some(&effective_uids) {
+                if state.uids.as_ref() == Some(&effective_uids) && !socket_added && !state.write_failed {
                     state.names = Some(now_names);
                     state.skipped_for_names = None;
                     state.warned_skip = false;
@@ -1536,6 +1578,8 @@ impl Gate {
                         crate::diag::info!("socket access list written", members = effective_uids.len());
                         state.names = Some(now_names);
                         state.uids = Some(effective_uids);
+                        state.sockets_gen = sockets_gen;
+                        state.write_failed = false;
                         state.skipped_for_names = None;
                         state.warned_skip = false;
                         if state.shrink_streak >= DIRECTORY_MISS_GRACE {
@@ -1543,7 +1587,9 @@ impl Gate {
                         }
                     }
                     Err(e) if acl_too_large(&e) => {
-                        let _ = write_acl(&[]);
+                        if !clear_acl(state, &write_acl) {
+                            return;
+                        }
                         if !state.warned_skip {
                             crate::diag::warn!("socket access list skipped: filesystem access list limit reached; using group permissions", group = self.name(), error = e);
                             state.warned_skip = true;
@@ -1551,14 +1597,20 @@ impl Gate {
                         state.names = Some(now_names.clone());
                         state.uids = Some(Vec::new());
                         state.skipped_for_names = Some(now_names);
+                        state.sockets_gen = sockets_gen;
                         state.shrink_streak = 0;
                     }
                     Err(e) if unsupported(&e) => {
                         state.names = Some(now_names.clone());
                         state.skipped_for_names = Some(now_names);
+                        state.sockets_gen = sockets_gen;
+                        state.write_failed = false;
                         state.shrink_streak = 0;
                     }
-                    Err(e) => crate::diag::warn!("socket access list not written", error = e),
+                    Err(e) => {
+                        crate::diag::warn!("socket access list not written", error = e);
+                        state.write_failed = true;
+                    }
                 }
             }
         }
@@ -1584,7 +1636,64 @@ impl Gate {
 
     /// Writes each socket's access list.
     fn set_all(&self, uids: &[u32]) -> io::Result<()> {
-        set_each(&self.sockets, uids, set)
+        set_each(&self.sockets.lock().unwrap_or_else(|e| e.into_inner()), uids, set)
+    }
+
+    /// Adds a socket bound after the gate was made (cri.sock): the group's
+    /// current members get their entries now, and every later change of the
+    /// group is written to it too. The next recheck writes its list again
+    /// whether or not the group changed: this write may fail, or find other
+    /// members than the ones the other sockets have.
+    pub fn add_socket(&self, socket: &Path) -> io::Result<usize> {
+        self.add_socket_with(socket, || resolve_members(&group_by_name(&self.group)?), set)
+    }
+
+    fn add_socket_with(
+        &self,
+        socket: &Path,
+        resolve: impl FnOnce() -> io::Result<ResolvedMembers>,
+        write: impl Fn(&Path, &[u32]) -> io::Result<()>,
+    ) -> io::Result<usize> {
+        let mut sockets = self.sockets.lock().unwrap_or_else(|e| e.into_inner());
+        if !sockets.iter().any(|s| s == socket) {
+            sockets.push(socket.to_path_buf());
+        }
+        self.sockets_gen.fetch_add(1, Ordering::AcqRel);
+        // Resolved with the list of sockets held: a recheck that runs now
+        // writes after this, never before it with a newer membership.
+        let resolved = resolve()?;
+        if resolved.oversized {
+            let _ = write(socket, &[]);
+            return Err(io::Error::from_raw_os_error(libc::E2BIG));
+        }
+        if let Err(e) = write(socket, &resolved.uids) {
+            if acl_too_large(&e) {
+                let _ = write(socket, &[]);
+            }
+            return Err(e);
+        }
+        Ok(resolved.uids.len())
+    }
+
+    /// A gate that takes no account but root for the daemon's own, so a test's
+    /// own connections are judged by the group.
+    #[cfg(test)]
+    pub(crate) fn for_test(group: &str) -> Arc<Gate> {
+        let mut g = Gate::new(&[], OsStr::new(group)).unwrap();
+        Arc::get_mut(&mut g).unwrap().owner = u32::MAX;
+        g
+    }
+
+    /// What a recheck that finds `uid` a member, or no longer one, does.
+    #[cfg(test)]
+    pub(crate) fn recheck_for_test(&self, uid: u32, member: bool) {
+        self.remember_decision(uid, if member { CachedDecision::Allowed } else { CachedDecision::Denied });
+        self.sweep_with(|u| Ok(u != uid || member));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seats_for_test(&self) -> usize {
+        self.open.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Checks a new host connection. `None`: refused, and the reason logged.
@@ -1872,32 +1981,48 @@ pub fn grant_uid(sockets: &[&Path], uid: u32) {
     }
 }
 
-/// Writes the access list of every one of `sockets` with `set`, each tried
-/// whatever became of the one before; the first error, if any.
+/// Writes `uids` to every socket's list, whichever of them fail. The error is
+/// the one that asks most of the caller: one that may pass, so that the list
+/// is written again; then a list too large, so that it is emptied; and only
+/// when no socket needs either, that lists cannot be kept.
 fn set_each(sockets: &[PathBuf], uids: &[u32], set: impl Fn(&Path, &[u32]) -> io::Result<()>) -> io::Result<()> {
-    let mut first = Ok(());
+    let rank = |e: &io::Error| if unsupported(e) { 0 } else if acl_too_large(e) { 1 } else { 2 };
+    let mut worst: Option<io::Error> = None;
     for s in sockets {
-        if let Err(e) = set(s, uids) {
-            first = first.and(Err(e));
+        if let Err(e) = set(s, uids)
+            && worst.as_ref().is_none_or(|w| rank(&e) > rank(w))
+        {
+            worst = Some(e);
         }
     }
-    first
+    worst.map_or(Ok(()), Err)
+}
+
+/// Empties every socket's list, for a group too large for one. False when a
+/// socket may still have its old entries, and the next recheck has to do it
+/// again.
+fn clear_acl(state: &mut AclState, write_acl: impl Fn(&[u32]) -> io::Result<()>) -> bool {
+    state.write_failed = match write_acl(&[]) {
+        Err(e) if !unsupported(&e) => {
+            crate::diag::warn!("old socket access list not cleared", error = e);
+            true
+        }
+        _ => false,
+    };
+    !state.write_failed
 }
 
 /// Whether a failure to write the list means this system can't keep one
 /// (a filesystem without ACLs): then only signing in again lets a new member in.
 pub fn unsupported(e: &io::Error) -> bool {
-    e.raw_os_error() == Some(libc::EOPNOTSUPP)
+    // ENOTSUP is the same number on Linux.
+    matches!(e.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS))
 }
 
 /// Whether a failure to write the list means the member list exceeds the
 /// filesystem's POSIX ACL size limit: fall back to the socket's 0660 group.
 pub fn acl_too_large(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::E2BIG))
-}
-
-fn acl_permanent_err(e: &io::Error) -> bool {
-    unsupported(e) || acl_too_large(e)
 }
 
 /// The kernel's form of an access list (`system.posix_acl_access`): a version,
@@ -1946,6 +2071,88 @@ mod tests {
         });
         assert!(r.is_err());
         assert_eq!(*written.lock().unwrap(), sockets);
+    }
+
+    /// cri.sock is bound after the gate is made: it gets the members' entries
+    /// when it is added, and each later change with the sockets before it.
+    #[test]
+    fn a_socket_added_later_is_refreshed_with_the_others() {
+        let g = Gate::new(&[Path::new("/nonexistent/docker.sock")], OsStr::new("kiri")).unwrap();
+        let cri = Path::new("/nonexistent/cri.sock");
+        let written = Mutex::new(Vec::new());
+        let members = |uids: &[u32]| ResolvedMembers { uids: uids.to_vec(), ..ResolvedMembers::default() };
+        let write = |s: &Path, uids: &[u32]| {
+            written.lock().unwrap().push((s.to_path_buf(), uids.to_vec()));
+            Ok(())
+        };
+        assert_eq!(g.add_socket_with(cri, || Ok(members(&[1000, 1001])), write).unwrap(), 2);
+        assert_eq!(*written.lock().unwrap(), [(cri.to_path_buf(), vec![1000, 1001])]);
+        // Added once, and kept when its list could not be written.
+        assert!(g.add_socket_with(cri, || Err(io::Error::other("nss down")), write).is_err());
+        assert_eq!(*g.sockets.lock().unwrap(), [PathBuf::from("/nonexistent/docker.sock"), cri.to_path_buf()]);
+        // A group too large for a list falls back to the socket's own group.
+        let big = || Ok(ResolvedMembers { oversized: true, ..ResolvedMembers::default() });
+        assert!(acl_too_large(&g.add_socket_with(cri, big, write).unwrap_err()));
+        assert_eq!(written.lock().unwrap().last().unwrap().1, Vec::<u32>::new());
+    }
+
+    /// The list was written again only when the members changed, so a socket
+    /// whose first list could not be written was left without one.
+    #[test]
+    fn a_socket_added_later_gets_its_list_when_the_group_stays_the_same() {
+        let g = gate();
+        let (stamp, t0) = (Some(FileStamp { dev: 1, ino: 1, len: 9, mtime_sec: 1, mtime_nsec: 0 }), Instant::now());
+        let grp = Group { name: c"kiri".to_owned(), gid: 998, members: vec![c"alice".to_owned()] };
+        let members = || ResolvedMembers { uids: vec![1000], ..ResolvedMembers::default() };
+        let cri = Path::new("/nonexistent/cri.sock");
+        let mut state = AclState { uids: Some(vec![1000]), ..AclState::default() };
+        let mut now = t0;
+        // One recheck, whose write ends as `result`; the lists it wrote.
+        let mut tick = |group: LookupResult<Group>, members: ResolvedMembers, result: Result<(), i32>| {
+            now += RECHECK;
+            let written = Mutex::new(Vec::new());
+            let members = Mutex::new(Some(members));
+            g.tick_with(
+                &mut state,
+                now,
+                stamp,
+                || Ok(group.clone()),
+                |_, _| Ok(Membership::Allowed),
+                |_| Ok(members.lock().unwrap().take().expect("resolved once")),
+                |uids| {
+                    written.lock().unwrap().push(uids.to_vec());
+                    result.map_err(io::Error::from_raw_os_error)
+                },
+            );
+            written.into_inner().unwrap()
+        };
+        let none: Vec<Vec<u32>> = Vec::new();
+        let found = || LookupResult::Found(grp.clone());
+        assert_eq!(tick(found(), members(), Ok(())), none, "the list from the start stands");
+
+        // Its own first write fails; so does the next recheck's.
+        let fail = |_: &Path, _: &[u32]| Err(io::Error::from_raw_os_error(libc::EIO));
+        assert!(g.add_socket_with(cri, || Ok(members()), fail).is_err());
+        assert_eq!(tick(found(), members(), Err(libc::EIO)), [[1000]]);
+        assert_eq!(tick(found(), members(), Ok(())), [[1000]], "tried again until it is written");
+        assert_eq!(tick(found(), members(), Ok(())), none, "and then no more");
+
+        // One whose own write went well is made the same as the others too.
+        g.add_socket_with(cri, || Ok(members()), |_, _| Ok(())).unwrap();
+        assert_eq!(tick(found(), members(), Ok(())), [[1000]]);
+        // Where lists cannot be kept, it is tried once.
+        g.add_socket_with(cri, || Ok(members()), |_, _| Ok(())).unwrap();
+        assert_eq!(tick(found(), members(), Err(libc::EOPNOTSUPP)), [[1000]]);
+        assert_eq!(tick(found(), members(), Ok(())), none);
+        // A group too large for a list, and one that is gone.
+        let big = || ResolvedMembers { oversized: true, ..ResolvedMembers::default() };
+        for group in [found(), LookupResult::NotFound] {
+            g.add_socket_with(cri, || Ok(members()), |_, _| Ok(())).unwrap();
+            assert_eq!(tick(group.clone(), big(), Ok(())), [Vec::<u32>::new()]);
+            g.add_socket_with(cri, || Ok(members()), |_, _| Ok(())).unwrap();
+            assert_eq!(tick(group.clone(), big(), Ok(())), [Vec::<u32>::new()], "though the others have it empty already");
+            assert_eq!(tick(group, big(), Ok(())), none);
+        }
     }
 
     #[test]
@@ -2700,6 +2907,87 @@ mod tests {
         );
         assert_eq!(resolve_calls.load(Ordering::Relaxed), 2);
         assert_eq!(writes.lock().unwrap().last().unwrap(), &vec![5001]);
+    }
+
+    /// A group too large for a list, or gone, whose old entries could not be
+    /// cleared was taken for done: they stayed for as long as the group did.
+    #[test]
+    fn a_failed_clear_of_the_list_is_tried_again_until_it_is_done() {
+        let stamp = Some(FileStamp { dev: 1, ino: 1, len: 10, mtime_sec: 1, mtime_nsec: 0 });
+        let grp = Group { name: c"kiri".to_owned(), gid: 998, members: vec![c"alice".to_owned()] };
+        let found = || LookupResult::Found(grp.clone());
+        let oversized = || ResolvedMembers { oversized: true, ..ResolvedMembers::default() };
+        let too_many = || ResolvedMembers { uids: vec![1000, 1001], ..ResolvedMembers::default() };
+        // Seen as too large before the write, by the filesystem, and gone.
+        let cases: [(LookupResult<Group>, &dyn Fn() -> ResolvedMembers); 3] = [(found(), &oversized), (found(), &too_many), (LookupResult::NotFound, &oversized)];
+        for (case, (group, members)) in cases.into_iter().enumerate() {
+            let g = gate();
+            let gen_now = g.sockets_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            let mut state = AclState { uids: Some(vec![1000]), ..AclState::default() };
+            let mut now = Instant::now();
+            // One recheck, with how each clear ends; how many there were.
+            let mut tick = |state: &mut AclState, clear: Result<(), i32>| {
+                now += RECHECK;
+                let clears = AtomicU64::new(0);
+                g.tick_with(
+                    state,
+                    now,
+                    stamp,
+                    || Ok(group.clone()),
+                    |_, _| Ok(Membership::Allowed),
+                    |_| Ok(members()),
+                    |uids| {
+                        if !uids.is_empty() {
+                            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+                        }
+                        clears.fetch_add(1, Ordering::Relaxed);
+                        clear.map_err(io::Error::from_raw_os_error)
+                    },
+                );
+                clears.into_inner()
+            };
+            for err in [libc::EIO, libc::ENOSPC, libc::ENOMEM] {
+                assert_eq!(tick(&mut state, Err(err)), 1, "case {case}");
+                assert_eq!(state.sockets_gen, 0, "case {case}: not taken for done");
+                assert_eq!(state.uids, Some(vec![1000]), "case {case}");
+            }
+            // The socket is not new any more, but its list is still the old one.
+            state.sockets_gen = gen_now;
+            assert_eq!(tick(&mut state, Err(libc::EIO)), 1, "case {case}");
+            assert_eq!(tick(&mut state, Ok(())), 1, "case {case}");
+            assert_eq!((state.uids.as_deref(), state.write_failed), (Some(&[][..]), false), "case {case}");
+            assert_eq!(tick(&mut state, Ok(())), 0, "case {case}: and then no more");
+
+            // Where lists cannot be kept there is nothing to clear.
+            for err in [libc::EOPNOTSUPP, libc::ENOTSUP, libc::ENOSYS] {
+                let mut state = AclState { uids: Some(vec![1000]), ..AclState::default() };
+                assert_eq!(tick(&mut state, Err(err)), 1, "case {case}");
+                assert_eq!((state.sockets_gen, state.write_failed), (gen_now, false), "case {case}");
+            }
+        }
+    }
+
+    /// One socket's lasting failure hid another's that would have passed.
+    #[test]
+    fn a_failure_that_may_pass_is_told_before_one_that_will_not() {
+        let sockets = [PathBuf::from("a"), PathBuf::from("b"), PathBuf::from("c")];
+        let told = |errs: [i32; 3]| {
+            let wrote = AtomicU64::new(0);
+            let r = set_each(&sockets, &[], |s, _| {
+                wrote.fetch_add(1, Ordering::Relaxed);
+                match errs[sockets.iter().position(|x| x == s).unwrap()] {
+                    0 => Ok(()),
+                    e => Err(io::Error::from_raw_os_error(e)),
+                }
+            });
+            assert_eq!(wrote.into_inner(), 3, "each is tried");
+            r.err().and_then(|e| e.raw_os_error())
+        };
+        assert_eq!(told([0, 0, 0]), None);
+        assert_eq!(told([libc::EOPNOTSUPP, libc::EIO, 0]), Some(libc::EIO));
+        assert_eq!(told([libc::ENOSPC, libc::EOPNOTSUPP, libc::EIO]), Some(libc::EIO));
+        assert_eq!(told([libc::EOPNOTSUPP, libc::ENOSPC, 0]), Some(libc::ENOSPC));
+        assert_eq!(told([0, libc::EOPNOTSUPP, 0]), Some(libc::EOPNOTSUPP));
     }
 
     #[test]

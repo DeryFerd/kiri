@@ -1560,6 +1560,16 @@ mod tests {
         assert!(admin_block("Components").contains("if ($features -eq 0 -or $features -eq 3010) { exit $features }"));
     }
 
+    /// An elevated PowerShell looks for modules in the user's own Documents
+    /// first, so one put there could stand in for Get-FileHash, which checks
+    /// the WSL installer.
+    #[test]
+    fn the_admin_script_loads_windows_own_modules_only() {
+        let after_param = ADMIN_SCRIPT.lines().skip_while(|l| *l != "param(").skip_while(|l| *l != ")").nth(1);
+        assert_eq!(after_param, Some(r#"$env:PSModulePath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules""#));
+        assert_eq!(admin_code().filter(|l| l.contains("PSModulePath")).count(), 1, "nothing puts it back");
+    }
+
     #[test]
     fn the_admin_script_takes_one_mode_per_run() {
         let check = admin_code().position(|l| l.contains("@($Wsl.IsPresent, $Components.IsPresent, $Dns.IsPresent, $CompactVhdx.IsPresent) -eq $true).Count -ne 1) { throw"));

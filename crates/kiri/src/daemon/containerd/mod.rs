@@ -6,8 +6,9 @@
 //! - macOS: `~/.kiri/run/cri.sock` (`~/.kiri-dev/…` for Kiri Dev),
 //!   0600 in a 0700 directory;
 //! - Linux: beside docker.sock, `/run/kiri/cri.sock` as packaged,
-//!   0660 to the socket group (`KIRI_SOCKET_GROUP`) with the same access
-//!   list as docker.sock;
+//!   0660 to the socket group (`KIRI_SOCKET_GROUP`), with the same access
+//!   list as docker.sock and behind the same `Gate` (access.rs), so someone
+//!   taken out of the group loses both sockets within seconds;
 //! - Windows: kiri-win serves `\\.\pipe\kiri-cri` and relays it, by
 //!   a `kiri bridge` of its own, to this socket in WSL.
 //!
@@ -162,17 +163,25 @@ fn socket_path_for(override_path: Option<&std::ffi::OsStr>, docker: impl FnOnce(
     }
 }
 
-/// Binds the socket and serves it on a thread of its own.
-pub fn start(engine: Arc<Engine>) -> io::Result<PathBuf> {
+/// Binds the socket and serves it on a thread of its own. On Linux `gate` is
+/// docker.sock's, when a group may use the sockets (access.rs).
+pub fn start(engine: Arc<Engine>, #[cfg(target_os = "linux")] gate: Option<Arc<super::access::Gate>>) -> io::Result<PathBuf> {
     let path = socket_path()?;
-    let listener = bind(&path)?;
+    let listener = bind(
+        &path,
+        #[cfg(target_os = "linux")]
+        gate.as_deref(),
+    )?;
     let _ = LISTENING.set(());
     #[cfg(target_os = "linux")]
     let eager = crate::node::node_mode() || has_persisted_state(engine.store.root(), &engine.meta);
     #[cfg(not(target_os = "linux"))]
     let eager = has_persisted_state(engine.store.root(), &engine.meta);
     let eager_ctx = if eager { Some(init_ctx(engine.clone())?) } else { None };
-    let rule = peer::Rule::for_daemon();
+    let rule = peer::Rule::for_daemon(
+        #[cfg(target_os = "linux")]
+        gate,
+    );
     // Defer building the tokio runtime, tonic router, and (when no prior
     // containerd/CRI state exists outside node mode) CRI/task state until the
     // first client connects on cri.sock or an engine client arrives via vsock,
@@ -310,7 +319,7 @@ fn ensure_grpc_started() {
     }
 }
 
-fn bind(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
+fn bind(path: &Path, #[cfg(target_os = "linux")] gate: Option<&super::access::Gate>) -> io::Result<std::os::unix::net::UnixListener> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
         // macOS: the run dir is the user's alone (docker.sock is in it too).
@@ -335,8 +344,12 @@ fn bind(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
         && let Some(group) = std::env::var_os("KIRI_SOCKET_GROUP")
     {
         super::socket_group(path, &group)?;
+        // The gate writes this socket's list too from here on, whenever the
+        // group changes.
         #[cfg(target_os = "linux")]
-        if let Err(e) = super::access::grant(path, &group.to_string_lossy()) {
+        if let Some(gate) = gate
+            && let Err(e) = gate.add_socket(path)
+        {
             diag::warn!("containerd socket access list not written: new members sign in again first", error = e);
         }
     }
@@ -412,8 +425,13 @@ async fn serve(listener: std::os::unix::net::UnixListener, rule: peer::Rule, ctx
         .await
 }
 
+/// Membership checks at once. Each may wait on the system's user database, so
+/// they get a few of the blocking threads, never all of them.
+const ADMIT_CHECKS: usize = 8;
+
 /// Accepts clients, checks who they are and hands them to the server.
 async fn accept(listener: tokio::net::UnixListener, rule: peer::Rule, slots: Arc<Slots>, tx: tokio::sync::mpsc::Sender<io::Result<Conn>>) {
+    let checks = Arc::new(tokio::sync::Semaphore::new(ADMIT_CHECKS));
     loop {
         let stream = match listener.accept().await {
             Ok((s, _)) => s,
@@ -439,17 +457,41 @@ async fn accept(listener: tokio::net::UnixListener, rule: peer::Rule, slots: Arc
                 continue;
             }
         };
-        if let Err(why) = rule.admit(&peer) {
-            diag::warn!("containerd socket: client refused", why = why, pid = peer.pid.unwrap_or(0));
-            continue;
-        }
         let Some(slot) = slots.take(peer.uid) else {
             diag::warn!("containerd socket: too many connections; client refused", uid = peer.uid);
             continue;
         };
-        if tx.send(Ok(Conn { stream: h2auth::H2AuthStream::new(stream), peer, _slot: slot })).await.is_err() {
-            return;
+        if rule.is_owner(&peer) {
+            if tx.send(Ok(Conn { stream: h2auth::H2AuthStream::new(stream), peer, _admitted: peer::Admitted::default(), greeting: None, _slot: slot, _open: None })).await.is_err() {
+                return;
+            }
+            continue;
         }
+        // Anyone else is asked about on a thread that may wait: a slow lookup
+        // holds up this client only, not the accept loop or the server.
+        let Ok(stream) = stream.into_std() else { continue };
+        // What a container's client is, read now: it may be gone by then.
+        #[cfg(target_os = "linux")]
+        let pinned = matches!(peer.kind, peer::Kind::Engine { .. }).then(|| super::access::PinnedPeer::capture(&stream)).flatten();
+        let (rule, checks, tx) = (rule.clone(), checks.clone(), tx.clone());
+        tokio::spawn(async move {
+            let Ok(turn) = checks.acquire_owned().await else { return };
+            let asked = tokio::task::spawn_blocking(move || {
+                let admitted = rule.admit(
+                    &stream,
+                    &peer,
+                    #[cfg(target_os = "linux")]
+                    pinned,
+                    |cg| matches!(&peer.kind, peer::Kind::Engine { container, .. } if live_container(cg).as_ref() == Some(container)),
+                )?;
+                Some((stream, peer, admitted))
+            })
+            .await;
+            drop(turn);
+            let Ok(Some((stream, peer, admitted))) = asked else { return };
+            let Ok(stream) = tokio::net::UnixStream::from_std(stream) else { return };
+            let _ = tx.send(Ok(Conn { stream: h2auth::H2AuthStream::new(stream), peer, _admitted: admitted, greeting: None, _slot: slot, _open: None })).await;
+        });
     }
 }
 
@@ -479,18 +521,46 @@ fn engine_peer(p: Peer) -> Result<Peer, &'static str> {
     #[cfg(target_os = "linux")]
     if let Some(pid) = p.pid.filter(|p| *p > 0) {
         let cg = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok();
-        let live = match (cg.as_deref(), CTX.get()) {
-            (Some(text), Some(ctx)) => live_cgroups_for(
-                &ctx.cgroups,
-                text,
-                &containers_cgroup(),
-                |id| ctx.engine.with_id(id, |c| c.status == super::engine::Status::Running).unwrap_or(false),
-            ),
-            _ => Vec::new(),
-        };
+        let live = cg.as_deref().map(live_cgroups).unwrap_or_default();
         return classify(p, pid, cg.as_deref(), live.iter().map(|(id, c)| (id.as_str(), c.as_str())));
     }
     Ok(p)
+}
+
+/// The live containers' cgroups that matter to a client in `cgroup` (a
+/// `/proc/<pid>/cgroup`); none before the service has its state.
+#[cfg(target_os = "linux")]
+fn live_cgroups(cgroup: &str) -> Vec<(String, String)> {
+    CTX.get().map_or_else(Vec::new, |ctx| {
+        live_cgroups_for(&ctx.cgroups, cgroup, &containers_cgroup(), |id| {
+            ctx.engine.with_id(id, |c| c.status == super::engine::Status::Running).unwrap_or(false)
+        })
+    })
+}
+
+/// The live container a client in `cgroup` is in, if any.
+fn live_container(cgroup: &str) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let live = live_cgroups(cgroup);
+        container_of_registered(cgroup, live.iter().map(|(id, c)| (id.as_str(), c.as_str())))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cgroup;
+        None
+    }
+}
+
+/// Whether `cgroup` (a `/proc/<pid>/cgroup`) is in a cgroup the CRI or the
+/// containerd API put a container or a pod in, wherever that is and whether
+/// or not it still runs. For docker.sock (caller.rs), where being taken for a
+/// container only takes rights away.
+#[cfg(target_os = "linux")]
+pub fn in_registered_cgroup(cgroup: &str) -> bool {
+    let Some(ctx) = CTX.get() else { return false };
+    let all = ctx.cgroups.snapshot();
+    container_of_registered(cgroup, all.iter().map(|(id, c)| (id.as_str(), c.as_str()))).is_some()
 }
 
 /// Normalizes a cgroup v2 path relative to `/sys/fs/cgroup` (leading `/`, no
@@ -602,67 +672,136 @@ fn container_of_registered<'a>(
         .map(|(_, id)| id.to_owned())
 }
 
+/// Connections from inside the engine that have not said who they are yet.
+/// Each holds a thread and descriptors the Docker API needs too, and anything
+/// in the VM that can open a vsock socket can make one.
+const MAX_HANDSHAKES: usize = 64;
+/// How long such a connection has for its first line, in all: the agent
+/// writes it at once.
+const HANDSHAKE_TIME: Duration = Duration::from_secs(5);
+/// The longest first line: a container's id and three numbers.
+const MAX_HANDSHAKE_LINE: usize = 256;
+
+/// How long an identified connection then has for what every HTTP/2 client
+/// sends first: the preface and its SETTINGS. The server waits for those
+/// without a limit. Past them the connection may be idle for as long as it
+/// likes, as a watch is.
+const GREETING_TIME: Duration = Duration::from_secs(5);
+
+fn handshakes() -> &'static Arc<super::ConnCap> {
+    static HANDSHAKES: OnceLock<Arc<super::ConnCap>> = OnceLock::new();
+    HANDSHAKES.get_or_init(|| Arc::new(super::ConnCap::new("containerd handshake", MAX_HANDSHAKES)))
+}
+
 /// A client inside the engine, relayed by the guest agent (the VM's
 /// containerd socket, crates/kiri-init/src/linux/peerio.rs): its first
 /// line, written by the agent, names its container, pid, uid and gid.
 /// The rest of the stream is gRPC, served like any other connection.
 pub fn adopt_engine_client(stream: kiri_vmm::VsockStream) {
-    let _ = std::thread::Builder::new().name("kiri-ctrd-engine".into()).spawn(move || {
-        let Ok(mut from_guest) = stream.fd.try_clone().map(std::fs::File::from) else { return };
-        let mut line = Vec::new();
-        let mut b = [0u8; 1];
-        while line.len() < 256 {
-            match io::Read::read(&mut from_guest, &mut b) {
-                Ok(1) if b[0] == b'\n' => break,
-                Ok(1) => line.push(b[0]),
-                _ => return,
-            }
-        }
-        let text = String::from_utf8_lossy(&line).into_owned();
-        let f: Vec<&str> = text.split(' ').collect();
-        let (Some(id), Some(pid), Some(uid), Some(gid)) = (f.first(), f.get(1).and_then(|v| v.parse::<u32>().ok()), f.get(2).and_then(|v| v.parse().ok()), f.get(3).and_then(|v| v.parse().ok()))
-        else {
-            return;
-        };
-        if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return;
-        }
-        let peer = Peer { uid, gid, pid: Some(pid as i32), kind: peer::Kind::Engine { container: (*id).to_owned(), pid } };
-        ensure_grpc_started();
-        let (Some(tx), Some(slots), Some(rt)) = (INCOMING.get(), SLOTS.get(), RUNTIME.get()) else { return };
+    let slots = SLOTS.get_or_init(|| Arc::new(Slots::default())).clone();
+    let Ok(from_guest) = stream.fd.try_clone().map(std::fs::File::from) else { return };
+    identify(from_guest, handshakes(), HANDSHAKE_TIME, move |from_guest, peer| {
         let Some(slot) = slots.take(ENGINE_PEERS_UID) else {
             diag::warn!("containerd socket: too many connections from inside the engine; client refused");
-            return;
+            return None;
         };
-        let Ok((ours, theirs)) = std::os::unix::net::UnixStream::pair() else { return };
-        // The server's end, then this thread relays the guest's bytes.
+        // The relay reads the stream itself; one descriptor less each.
+        drop(from_guest);
+        Some(move || {
+            ensure_grpc_started();
+            let (Some(tx), Some(rt)) = (INCOMING.get(), RUNTIME.get()) else { return };
+            relay_engine_client(&stream.fd, peer, slot, GREETING_TIME, tx, rt);
+            drop(stream);
+        })
+    });
+}
+
+/// Reads who a new connection is on a thread of its own, within `time` and
+/// with one of `cap`'s places, both taken before the thread is made: when
+/// there is none left, the connection is closed here. `known` then takes the
+/// connection's lasting place, and what it returns runs with the handshake's
+/// place given back.
+fn identify<Serve: FnOnce()>(
+    mut from_guest: std::fs::File,
+    cap: &Arc<super::ConnCap>,
+    time: Duration,
+    known: impl FnOnce(std::fs::File, Peer) -> Option<Serve> + Send + 'static,
+) {
+    let Some(place) = super::try_acquire_from(cap) else { return };
+    let deadline = std::time::Instant::now() + time;
+    let _ = std::thread::Builder::new().name("kiri-ctrd-engine".into()).spawn(move || {
+        let Some(peer) = read_line_by(&mut from_guest, deadline).and_then(|l| engine_client(&l)) else { return };
+        let serve = known(from_guest, peer);
+        drop(place);
+        if let Some(serve) = serve {
+            serve();
+        }
+    });
+}
+
+/// The first line of `from`, without its end, if all of it is there by
+/// `deadline`: a limit on the whole line, so one byte now and then does not
+/// keep the connection open. Read byte by byte: what follows is the client's.
+fn read_line_by(from: &mut std::fs::File, deadline: std::time::Instant) -> Option<Vec<u8>> {
+    let mut line = Vec::new();
+    let mut b = [0u8; 1];
+    while line.len() < MAX_HANDSHAKE_LINE {
+        let left = deadline.checked_duration_since(std::time::Instant::now())?;
+        let mut p = libc::pollfd { fd: from.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // Rounded up, so less than a millisecond left is not a busy loop.
+        let ms = left.as_millis().saturating_add(1).min(i32::MAX as u128) as i32;
+        // SAFETY: one pollfd, of a descriptor open for the whole call.
+        match unsafe { libc::poll(&mut p, 1, ms) } {
+            0 => return None,
+            n if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => continue,
+            n if n < 0 => return None,
+            _ => {}
+        }
+        match io::Read::read(from, &mut b) {
+            Ok(1) if b[0] == b'\n' => return Some(line),
+            Ok(1) => line.push(b[0]),
+            Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The client an agent's first line names: `<container id> <pid> <uid> <gid>`.
+fn engine_client(line: &[u8]) -> Option<Peer> {
+    let text = std::str::from_utf8(line).ok()?;
+    let mut f = text.split(' ');
+    let id = f.next().filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    let pid: u32 = f.next()?.parse().ok()?;
+    let uid = f.next()?.parse().ok()?;
+    let gid = f.next()?.parse().ok()?;
+    Some(Peer { uid, gid, pid: Some(pid as i32), kind: peer::Kind::Engine { container: id.to_owned(), pid } })
+}
+
+/// Hands an identified client to the server and relays its bytes until
+/// either end closes, by the Docker API's relay (ports.rs). Once the server is
+/// done with the connection both directions of `guest` are shut down, so a
+/// guest that neither reads, writes nor closes does not keep the threads, the
+/// descriptors and the connection's places. One that does not greet the server
+/// within `greeting` is closed.
+fn relay_engine_client(guest: &OwnedFd, peer: Peer, slot: Slot, greeting: Duration, tx: &tokio::sync::mpsc::Sender<io::Result<Conn>>, rt: &tokio::runtime::Handle) {
+    let (tx, rt) = (tx.clone(), rt.clone());
+    let _ = super::ports::relay_engine_api(guest, move |ours| {
+        let (open, closed) = std::sync::mpsc::channel();
         let conn = {
             let _enter = rt.enter();
             if ours.set_nonblocking(true).is_err() {
                 return;
             }
             match tokio::net::UnixStream::from_std(ours) {
-                Ok(s) => Conn { stream: h2auth::H2AuthStream::new(s), peer, _slot: slot },
+                Ok(s) => Conn { stream: h2auth::H2AuthStream::new(s), peer, _admitted: peer::Admitted::default(), greeting: Some(Greeting::within(greeting)), _slot: slot, _open: Some(open) },
                 Err(_) => return,
             }
         };
-        if tx.blocking_send(Ok(conn)).is_err() {
-            return;
+        if tx.blocking_send(Ok(conn)).is_ok() {
+            // Returns when the server drops the connection: nothing is sent.
+            let _ = closed.recv();
         }
-        let (Ok(mut up), Ok(to_guest)) = (theirs.try_clone(), stream.fd.try_clone()) else { return };
-        let mut to_guest = std::fs::File::from(to_guest);
-        let mut down = theirs;
-        // Not `thread::spawn`, which panics (and so ends the daemon) when out of threads.
-        let back = std::thread::Builder::new().name("kiri-ctrd-engine".into()).spawn(move || {
-            let _ = io::copy(&mut down, &mut to_guest);
-            // SAFETY: half-closing a socket we hold.
-            unsafe { libc::shutdown(std::os::fd::AsRawFd::as_raw_fd(&to_guest), libc::SHUT_WR) };
-        });
-        let Ok(back) = back else { return };
-        let _ = io::copy(&mut from_guest, &mut up);
-        let _ = up.shutdown(std::net::Shutdown::Write);
-        let _ = back.join();
-        drop(stream);
     });
 }
 
@@ -796,12 +935,72 @@ impl Drop for Slot {
     }
 }
 
-/// An admitted connection: the stream, who is at the other end, and its slot.
+/// An admitted connection: the stream, who is at the other end, what let them
+/// in (for a group's member, their place at the gate, which closes the
+/// connection when they leave the group), and its slot.
 #[derive(Debug)]
 struct Conn {
     stream: h2auth::H2AuthStream<tokio::net::UnixStream>,
     peer: Peer,
+    _admitted: peer::Admitted,
+    /// What the client has yet to send before it may be idle, if that is
+    /// limited in time.
+    greeting: Option<Greeting>,
     _slot: Slot,
+    /// Held while the connection is open, for its relay to see it close.
+    /// After `stream`, so dropped once that is closed.
+    _open: Option<std::sync::mpsc::Sender<std::convert::Infallible>>,
+}
+
+/// An HTTP/2 client's first bytes, which it sends whatever the server does:
+/// 24 of preface and one non-ACK SETTINGS frame (RFC 9113, 3.4 and 6.5).
+/// The frame type and flags are checked so an ignored extension frame cannot
+/// clear the deadline before SETTINGS arrives.
+#[derive(Debug)]
+struct Greeting {
+    seen: usize,
+    /// The frame's payload length, its first three bytes.
+    payload: usize,
+    /// The first frame's type (byte 3 of its 9-byte header).
+    frame_type: u8,
+    /// The first frame's flags (byte 4 of its 9-byte header).
+    frame_flags: u8,
+    late: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl Greeting {
+    const PREFACE: usize = 24;
+    const PREFACE_LEN_END: usize = Self::PREFACE + 3;
+    const PREFACE_TYPE: usize = Self::PREFACE + 3;
+    const PREFACE_FLAGS: usize = Self::PREFACE + 4;
+    const FRAME_HEADER: usize = 9;
+    /// HTTP/2 SETTINGS frame type (RFC 9113, 6.5).
+    const SETTINGS: u8 = 0x04;
+    /// HTTP/2 SETTINGS ACK flag (RFC 9113, 6.5).
+    const ACK: u8 = 0x01;
+
+    /// One that must be over `time` from now. In the runtime's context only.
+    fn within(time: Duration) -> Greeting {
+        Greeting { seen: 0, payload: 0, frame_type: 0, frame_flags: 0, late: Box::pin(tokio::time::sleep(time)) }
+    }
+
+    /// Takes the next bytes the client sent; whether the preface and initial
+    /// non-ACK SETTINGS frame are complete.
+    fn over(&mut self, bytes: &[u8]) -> bool {
+        for b in bytes {
+            match self.seen {
+                Self::PREFACE..Self::PREFACE_LEN_END => self.payload = self.payload << 8 | usize::from(*b),
+                Self::PREFACE_TYPE => self.frame_type = *b,
+                Self::PREFACE_FLAGS => self.frame_flags = *b,
+                _ => {}
+            }
+            self.seen = self.seen.saturating_add(1);
+            if self.seen >= Self::PREFACE + Self::FRAME_HEADER + self.payload {
+                return self.frame_type == Self::SETTINGS && (self.frame_flags & Self::ACK) == 0;
+            }
+        }
+        false
+    }
 }
 
 impl tonic::transport::server::Connected for Conn {
@@ -813,7 +1012,21 @@ impl tonic::transport::server::Connected for Conn {
 
 impl AsyncRead for Conn {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(cx, buf)
+        let this = &mut *self;
+        let before = buf.filled().len();
+        let read = Pin::new(&mut this.stream).poll_read(cx, buf);
+        if let Some(g) = &mut this.greeting {
+            // Asked only when there is nothing to read, so what came in time
+            // counts even if the server gets to it late.
+            if read.is_pending() && g.late.as_mut().poll(cx).is_ready() {
+                diag::debug!("containerd socket: a client from inside the engine did not start HTTP/2; closed");
+                return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+            }
+            if g.over(&buf.filled()[before..]) {
+                this.greeting = None;
+            }
+        }
+        read
     }
 }
 
@@ -1091,6 +1304,254 @@ mod tests {
         assert_eq!(required(&r).unwrap_err().code(), tonic::Code::FailedPrecondition);
         for bad in ["../../etc", "a/b", "..", "-x", "a b", &"n".repeat(77)] {
             assert_eq!(check_namespace(with_header(bad)).unwrap_err().code(), tonic::Code::InvalidArgument, "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_engine_client_is_who_the_agents_line_says() {
+        let id = "a1".repeat(32);
+        let p = engine_client(format!("{id} 42 1000 990").as_bytes()).unwrap();
+        assert_eq!((p.uid, p.gid, p.pid), (1000, 990, Some(42)));
+        assert_eq!(p.kind, peer::Kind::Engine { container: id.clone(), pid: 42 });
+        for bad in [String::new(), id.clone(), format!("{id} 42 1000"), format!("{id} x 1000 990"), "abc 42 1000 990".into(), format!("{} 42 1000 990", "g".repeat(64))] {
+            assert!(engine_client(bad.as_bytes()).is_none(), "{bad:?}");
+        }
+    }
+
+    /// Guest root could open connections that say nothing: each kept a
+    /// thread and descriptors for good, until the daemon could accept no
+    /// others, Docker's API included.
+    #[test]
+    fn silent_engine_clients_are_capped_and_timed_out() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::sync::mpsc::{Receiver, channel};
+        use std::time::Instant;
+        let cap = super::super::ConnCap::for_test(4);
+        let time = Duration::from_millis(600);
+        // A connection to `identify`: the guest's end, and who it was found
+        // to be, with the handshake places in use while it is then served.
+        let dial = |time: Duration| -> (UnixStream, Receiver<(Peer, usize)>) {
+            let (guest, host) = UnixStream::pair().unwrap();
+            guest.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let (tx, rx) = channel();
+            let served = cap.clone();
+            identify(std::fs::File::from(OwnedFd::from(host)), &cap, time, move |_conn, peer| Some(move || tx.send((peer, served.open())).unwrap()));
+            (guest, rx)
+        };
+        let closed = |mut c: &UnixStream| matches!(c.read(&mut [0; 1]), Ok(0) | Err(_));
+
+        let began = Instant::now();
+        let mut held: Vec<_> = (0..4).map(|_| dial(time)).collect();
+        assert_eq!(cap.open(), 4);
+        // Past the cap: closed at once, with no thread and no place taken.
+        for _ in 0..50 {
+            assert!(closed(&dial(time).0));
+        }
+        assert_eq!(cap.open(), 4);
+        assert!(began.elapsed() < time, "the extra ones were refused at once");
+        // A byte now and then buys no more time than silence does.
+        let mut drip = held.pop().unwrap().0;
+        let dripping = std::thread::spawn(move || while drip.write_all(b"a").is_ok() {
+            std::thread::sleep(Duration::from_millis(50));
+        });
+        for (c, who) in &held {
+            assert!(closed(c));
+            assert!(who.recv().is_err(), "never served");
+        }
+        dripping.join().unwrap();
+        assert!(began.elapsed() >= time && began.elapsed() < time * 5, "{:?}", began.elapsed());
+        while cap.open() > 0 {
+            assert!(began.elapsed() < Duration::from_secs(10), "places given back");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // One that says who it is is served, its handshake place given back.
+        let (mut c, who) = dial(Duration::from_secs(10));
+        c.write_all(format!("{} 7 0 0\nPRI", "b".repeat(64)).as_bytes()).unwrap();
+        let (peer, open) = who.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!((peer.pid, open), (Some(7), 0));
+        // A line that never ends is not read for ever.
+        let (mut c, who) = dial(Duration::from_secs(10));
+        let _ = c.write_all(&[b'a'; 1024]);
+        assert!(closed(&c));
+        assert!(who.recv().is_err());
+    }
+
+    /// The server closing a connection shut down only the way to the guest:
+    /// a guest that then said nothing kept both of the relay's threads, its
+    /// descriptors and its places for good.
+    #[test]
+    fn a_silent_engine_client_does_not_outlive_the_servers_end() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const SOON: Duration = Duration::from_secs(10);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let slots = Arc::new(Slots::default());
+        // A relayed connection: the guest's end, the server's, and what is
+        // told once the relay is over.
+        let relay = || {
+            let (guest, host) = UnixStream::pair().unwrap();
+            guest.set_read_timeout(Some(SOON)).unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let (peer, slot) = (engine_client(format!("{} 7 0 0", "b".repeat(64)).as_bytes()).unwrap(), slots.take(ENGINE_PEERS_UID).unwrap());
+            let (over, done) = std::sync::mpsc::channel();
+            let handle = rt.handle().clone();
+            std::thread::spawn(move || {
+                relay_engine_client(&OwnedFd::from(host), peer, slot, SOON * 6, &tx, &handle);
+                over.send(()).unwrap();
+            });
+            let conn = rt.block_on(rx.recv()).unwrap().unwrap();
+            (guest, conn, done)
+        };
+
+        // The server says its last and closes; the guest, still open, gets
+        // that and then the end, and the relay is over without a word of it.
+        let (mut guest, mut conn, done) = relay();
+        rt.block_on(conn.stream.write_all(b"GOAWAY")).unwrap();
+        assert!(done.recv_timeout(Duration::from_millis(200)).is_err(), "relayed while both are open");
+        drop(conn);
+        done.recv_timeout(SOON).expect("the relay ends with the server's end");
+        let mut last = Vec::new();
+        guest.read_to_end(&mut last).unwrap();
+        assert_eq!(last, b"GOAWAY");
+        assert!(guest.write_all(b"x").is_err(), "both directions are closed");
+
+        // The guest closes: the server reads the end, and then it is over.
+        let (guest, mut conn, done) = relay();
+        drop(guest);
+        assert_eq!(rt.block_on(conn.stream.read(&mut [0; 8])).unwrap_or(0), 0);
+        drop(conn);
+        done.recv_timeout(SOON).expect("the relay ends with the guest's end");
+        assert_eq!(slots.used.lock().unwrap().0, 0, "places given back");
+    }
+
+    /// The server waits for a client's HTTP/2 preface for ever: a guest that
+    /// said who it is and then nothing kept its place, until none was left.
+    #[test]
+    fn an_engine_client_that_does_not_start_http2_is_closed() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::time::Instant;
+        const SOON: Duration = Duration::from_secs(10);
+        const TIME: Duration = Duration::from_millis(700);
+        // The server as it runs, with one service of it.
+        let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Conn>>(16);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let handle = rt.handle().clone();
+        std::thread::spawn(move || {
+            rt.block_on(
+                tonic::transport::Server::builder()
+                    .http2_keepalive_interval(Some(Duration::from_secs(2 * 3600)))
+                    .http2_keepalive_timeout(Some(Duration::from_secs(20)))
+                    .add_service(kiri_api_proto::containerd::services::version::v1::version_server::VersionServer::new(version::Service))
+                    .serve_with_incoming(tokio_stream::wrappers::ReceiverStream::new(rx)),
+            )
+        });
+        let slots = Arc::new(Slots::default());
+        let cap = super::super::ConnCap::for_test(8);
+        // A guest's connection, as `adopt_engine_client` takes it, that has
+        // sent the agent's line and then `first`.
+        let dial = |first: &[u8]| {
+            let (mut guest, host) = UnixStream::pair().unwrap();
+            guest.set_read_timeout(Some(SOON)).unwrap();
+            let (slots, tx, handle) = (slots.clone(), tx.clone(), handle.clone());
+            let from_guest = std::fs::File::from(OwnedFd::from(host.try_clone().unwrap()));
+            identify(from_guest, &cap, SOON, move |from_guest, peer| {
+                let slot = slots.take(ENGINE_PEERS_UID)?;
+                drop(from_guest);
+                Some(move || relay_engine_client(&OwnedFd::from(host), peer, slot, TIME, &tx, &handle))
+            });
+            guest.write_all(format!("{} 7 0 0\n", "b".repeat(64)).as_bytes()).unwrap();
+            guest.write_all(first).unwrap();
+            guest
+        };
+        let used = || slots.used.lock().unwrap().0;
+        let preface: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        let settings: &[u8] = &[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 100];
+        let greeting = [preface, settings].concat();
+
+        // Nothing, part of the preface, no SETTINGS, part of them, or an unknown
+        // extension frame that h2 silently ignores instead of SETTINGS.
+        let began = Instant::now();
+        let unknown_frame = [preface, &[0, 0, 0, 0xff, 0, 0, 0, 0, 0]].concat();
+        let mut silent: Vec<UnixStream> = [0, 10, preface.len(), preface.len() + 9].iter().map(|n| dial(&greeting[..*n])).collect();
+        silent.push(dial(&unknown_frame));
+        // One that goes on a byte at a time has no longer.
+        let drip = dial(b"");
+        let mut dripping = drip.try_clone().unwrap();
+        let bytes = greeting.clone();
+        let dripper = std::thread::spawn(move || {
+            for b in bytes {
+                if dripping.write_all(&[b]).is_err() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            false
+        });
+        silent.push(drip);
+        // One that greets the server, and is then idle.
+        let mut idle = dial(&greeting);
+        while used() < 7 {
+            assert!(began.elapsed() < TIME, "all are let in first");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for c in &mut silent {
+            let mut all = Vec::new();
+            // The server may have sent its own SETTINGS by then.
+            let _ = c.read_to_end(&mut all);
+        }
+        assert!(began.elapsed() < SOON, "{:?}", began.elapsed());
+        assert!(dripper.join().unwrap(), "closed before it was done");
+        while used() > 1 {
+            assert!(began.elapsed() < SOON, "places given back");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // The idle one is served long after: a PING gets its answer.
+        std::thread::sleep(TIME * 2);
+        assert_eq!(used(), 1, "an idle client keeps its place");
+        idle.write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0]).unwrap();
+        idle.write_all(&[&[0, 0, 8, 6, 0, 0, 0, 0, 0][..], b"kiriping"].concat()).unwrap();
+        let mut got = Vec::new();
+        while !got.ends_with(b"kiriping") {
+            let mut b = [0; 256];
+            let n = idle.read(&mut b).unwrap();
+            assert!(n > 0, "still open: {got:?}");
+            got.extend_from_slice(&b[..n]);
+        }
+        drop(idle);
+        while used() > 0 {
+            assert!(began.elapsed() < SOON * 2, "places given back");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_greeting_is_the_preface_and_one_whole_frame() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        for payload in [0usize, 6, 300] {
+            let mut bytes = vec![b'P'; 24];
+            bytes.extend_from_slice(&(payload as u32).to_be_bytes()[1..]);
+            bytes.push(Greeting::SETTINGS);
+            bytes.push(0); // flags (non-ACK)
+            bytes.extend_from_slice(&[0; 4]); // stream id 0
+            bytes.extend(std::iter::repeat_n(0u8, payload));
+            for step in [1, 7, 24, 33, bytes.len()] {
+                let mut g = Greeting::within(Duration::from_secs(60));
+                let ends: Vec<bool> = bytes.chunks(step).map(|c| g.over(c)).collect();
+                assert_eq!(ends.iter().position(|e| *e), Some(ends.len() - 1), "{payload} by {step}");
+            }
+        }
+        // An unknown frame (type 0xff) or a SETTINGS ACK (flags 0x01) must not clear the deadline.
+        for (frame_type, flags) in [(0xffu8, 0u8), (Greeting::SETTINGS, Greeting::ACK)] {
+            let mut bytes = vec![b'P'; 24];
+            bytes.extend_from_slice(&[0, 0, 0, frame_type, flags, 0, 0, 0, 0]);
+            let mut g = Greeting::within(Duration::from_secs(60));
+            assert!(!g.over(&bytes), "type={frame_type:#x} flags={flags:#x} must not finish greeting");
         }
     }
 

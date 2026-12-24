@@ -90,6 +90,14 @@ pub fn signing_payload(id: &str, version: &str, digest: &str) -> String {
     format!("kiri-plugin-v1\n{id}\n{version}\n{digest}\n")
 }
 
+/// 16 random hex digits. An error, never a guessable value, when the system
+/// has no random bytes to give.
+pub(super) fn random_id() -> Result<String, String> {
+    let mut b = [0u8; 8];
+    ring::rand::SecureRandom::fill(&SystemRandom::new(), &mut b).map_err(|_| "the system gave no random bytes".to_owned())?;
+    Ok(hex_encode(&b))
+}
+
 /// Generate a new Ed25519 publisher keypair, write PKCS#8 bytes (hex) to `out_path` with `0600`
 /// permissions, and return the public key formatted as `ed25519:<64 lowercase hex>`.
 pub fn keygen(out_path: &Path) -> Result<String, String> {

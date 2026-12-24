@@ -11,7 +11,7 @@ use std::io;
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, RwLock, TryLockError, Weak, atomic::{AtomicBool, AtomicU8, Ordering}};
+use std::sync::{Arc, RwLock, TryLockError, Weak, atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering}};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
@@ -122,6 +122,8 @@ struct VzVm {
     closing: Arc<AtomicBool>,
     connection: Option<Arc<ConnectionOwner>>,
     stop_reason: Arc<std::sync::Mutex<Option<String>>>,
+    /// The connections the guest has open to every port of `listen`.
+    guest_conns: ConnCount,
     /// The userspace NAT behind the VM's network card, if it has one. A
     /// field drops after `Drop for VzVm` has stopped the VM.
     _nat: Option<crate::usernet::SocketNat>,
@@ -295,7 +297,7 @@ impl Vm {
                 h.listen(
                     port,
                     Arc::new(move |fd| {
-                        let stream = VsockStream { fd, vz: None };
+                        let stream = VsockStream { fd, vz: None, place: None };
                         let h = Arc::clone(&handler);
                         // Not `thread::spawn`: out of threads it panics, and a release
                         // aborts, so a container's connections could end the daemon.
@@ -403,7 +405,7 @@ impl VzVm {
         });
         let inner = built.expect("build ran synchronously")?;
         let connection = Arc::new(ConnectionOwner { queue: queue.clone(), vm: RwLock::new(Some(OnQueue(inner.0.vm.clone()))) });
-        let vm = VzVm { queue, inner: Some(inner), events, closing: Arc::new(AtomicBool::new(false)), connection: Some(connection), stop_reason, _nat: nat };
+        let vm = VzVm { queue, inner: Some(inner), events, closing: Arc::new(AtomicBool::new(false)), connection: Some(connection), stop_reason, guest_conns: ConnCount::new(MAX_GUEST_CONNS), _nat: nat };
         match started_rx.recv_timeout(Duration::from_secs(30)) {
             Ok(Ok(())) => Ok(vm),
             Ok(Err(e)) => Err(io::Error::other(format!("VM failed to start: {e}"))),
@@ -497,6 +499,54 @@ impl VzVm {
 pub struct VsockStream {
     pub fd: OwnedFd,
     vz: Option<(OnQueue<Retained<VZVirtioSocketConnection>>, DispatchRetained<DispatchQueue>)>,
+    /// Its place among the guest's connections, when the guest opened it.
+    place: Option<GuestConn>,
+}
+
+/// Connections the guest may have open at once to all the ports of
+/// `Vm::listen`, and to any one of them. Each holds descriptors of this
+/// process, which serves the Docker API with the same limited number of them,
+/// and anything in the guest that can open a vsock socket can make one. The
+/// hvf backend's own limit for these ports is the same (`hvf/vsock.rs`); the
+/// agent's control connection has a listener of its own and is not counted.
+const MAX_GUEST_CONNS: usize = 2048 - 64;
+/// So that no port's clients can use up what the others need. The busiest
+/// port, outbound container TCP, never serves more than 896.
+const MAX_GUEST_CONNS_PER_PORT: usize = 1024;
+
+/// Counts open connections up to a limit.
+#[derive(Clone, Debug)]
+struct ConnCount {
+    open: Arc<AtomicUsize>,
+    max: usize,
+}
+
+/// One counted connection, given back when dropped.
+struct ConnPlace(Arc<AtomicUsize>);
+
+/// A guest connection's places: its port's, and the VM's.
+type GuestConn = (ConnPlace, ConnPlace);
+
+impl ConnCount {
+    fn new(max: usize) -> ConnCount {
+        ConnCount { open: Arc::new(AtomicUsize::new(0)), max }
+    }
+
+    fn take(&self) -> Option<ConnPlace> {
+        self.open.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < self.max).then_some(n + 1)).ok()?;
+        Some(ConnPlace(self.open.clone()))
+    }
+
+    /// A place at this port and one in `all`, or neither.
+    fn take_with(&self, all: &ConnCount) -> Option<GuestConn> {
+        Some((self.take()?, all.take()?))
+    }
+}
+
+impl Drop for ConnPlace {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl std::fmt::Debug for VsockStream {
@@ -507,6 +557,8 @@ impl std::fmt::Debug for VsockStream {
 
 impl Drop for VsockStream {
     fn drop(&mut self) {
+        // Given back once the framework's descriptor is closed too.
+        let place = self.place.take();
         if let Some((conn, queue)) = self.vz.take() {
             queue.exec_async(move || {
                 // SAFETY: on the VM's queue, as the framework requires; closes
@@ -514,6 +566,7 @@ impl Drop for VsockStream {
                 // still retains an accepted guest connection (#1077).
                 unsafe { conn.0.close() };
                 drop(conn);
+                drop(place);
             });
         }
     }
@@ -549,6 +602,7 @@ impl VzVm {
         let inner = OnQueue(&inner.0);
         let handler = OnQueue(handler);
         let queue = self.queue.clone();
+        let all_conns = self.guest_conns.clone();
         let mut result = Err(io::Error::other("vsock device missing"));
         let out = OnQueue(&mut result);
         self.queue.exec_sync(move || {
@@ -558,7 +612,7 @@ impl VzVm {
                 let device = inner.0.vm.socketDevices().firstObject();
                 let Some(device) = device.and_then(|d| Retained::downcast::<VZVirtioSocketDevice>(d).ok()) else { return };
                 let listener = VZVirtioSocketListener::new();
-                let delegate = PortDelegate::new(handler.0, queue);
+                let delegate = PortDelegate::new(handler.0, queue, all_conns);
                 listener.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
                 device.setSocketListener_forPort(&listener, port);
                 inner.0.extra.borrow_mut().push((listener, delegate));
@@ -599,7 +653,7 @@ impl Connector {
             #[cfg(target_arch = "aarch64")]
             ConnectorInner::Hvf(h) => {
                 let fd = h.connect(port)?;
-                return Ok(VsockStream { fd, vz: None });
+                return Ok(VsockStream { fd, vz: None, place: None });
             }
         };
         if closing.load(Ordering::Acquire) {
@@ -646,7 +700,7 @@ impl Connector {
         }
         // SAFETY: `fd` is a fresh descriptor that nothing else owns.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        Ok(VsockStream { fd, vz: Some((conn, owner.queue.clone())) })
+        Ok(VsockStream { fd, vz: Some((conn, owner.queue.clone())), place: None })
     }
 }
 
@@ -1108,6 +1162,9 @@ impl VmDelegate {
 struct PortIvars {
     handler: Handler,
     queue: DispatchRetained<DispatchQueue>,
+    /// The connections open to this port, and to all of the VM's.
+    port_conns: ConnCount,
+    all_conns: ConnCount,
 }
 
 define_class!(
@@ -1127,6 +1184,11 @@ define_class!(
             conn: &VZVirtioSocketConnection,
             _device: &VZVirtioSocketDevice,
         ) -> Bool {
+            // Before a descriptor is made: one past the limit is refused, and
+            // the framework closes it.
+            let Some(place) = self.ivars().port_conns.take_with(&self.ivars().all_conns) else {
+                return Bool::NO;
+            };
             // SAFETY: the connection owns a valid descriptor while it is alive.
             let fd = unsafe { libc::fcntl(conn.fileDescriptor(), libc::F_DUPFD_CLOEXEC, 0) };
             if fd < 0 {
@@ -1134,7 +1196,7 @@ define_class!(
             }
             // SAFETY: `fd` is a fresh descriptor that nothing else owns.
             let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-            let stream = VsockStream { fd, vz: Some((OnQueue(conn.retain()), self.ivars().queue.clone())) };
+            let stream = VsockStream { fd, vz: Some((OnQueue(conn.retain()), self.ivars().queue.clone())), place: Some(place) };
             (self.ivars().handler)(stream);
             Bool::YES
         }
@@ -1142,8 +1204,8 @@ define_class!(
 );
 
 impl PortDelegate {
-    fn new(handler: Handler, queue: DispatchRetained<DispatchQueue>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(PortIvars { handler, queue });
+    fn new(handler: Handler, queue: DispatchRetained<DispatchQueue>, all_conns: ConnCount) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(PortIvars { handler, queue, port_conns: ConnCount::new(MAX_GUEST_CONNS_PER_PORT), all_conns });
         // SAFETY: NSObject's init on a freshly allocated object.
         unsafe { msg_send![super(this), init] }
     }
@@ -1212,6 +1274,34 @@ impl ListenerDelegate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Virtualization.framework hands over every connection the guest makes,
+    /// so guest root could use up this process's descriptors with silent ones.
+    #[test]
+    fn guest_connections_are_capped_per_port_and_in_all() {
+        let all = ConnCount::new(5);
+        let (a, b) = (ConnCount::new(3), ConnCount::new(3));
+        let open = |c: &ConnCount| c.open.load(Ordering::Acquire);
+        let on_a: Vec<_> = (0..3).map(|_| a.take_with(&all).unwrap()).collect();
+        assert!(a.take_with(&all).is_none(), "one port's limit");
+        assert_eq!((open(&a), open(&all)), (3, 3), "a refused connection takes no place");
+        let on_b: Vec<_> = (0..2).map(|_| b.take_with(&all).unwrap()).collect();
+        assert!(b.take_with(&all).is_none(), "the VM's limit, with room left at the port");
+        assert_eq!((open(&b), open(&all)), (2, 5), "and none at the port either");
+
+        // A stream holds its place until it is dropped.
+        drop(on_a);
+        let fd = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        let stream = VsockStream { fd, vz: None, place: a.take_with(&all) };
+        assert_eq!((open(&a), open(&all)), (1, 3));
+        drop(stream);
+        drop(on_b);
+        assert_eq!((open(&a), open(&b), open(&all)), (0, 0, 0));
+
+        // Room for what the daemon serves on its busiest port, and no port
+        // alone can fill the VM's.
+        const { assert!(MAX_GUEST_CONNS_PER_PORT > 896 && MAX_GUEST_CONNS_PER_PORT < MAX_GUEST_CONNS) }
+    }
 
     #[test]
     fn classifies_transient_storage_attachment_errors() {

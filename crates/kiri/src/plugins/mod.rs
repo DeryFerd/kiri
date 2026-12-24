@@ -94,6 +94,9 @@ struct PersistedPlugin {
     digest: String,
     #[serde(default)]
     pubkey: String,
+    /// See [`Installed::secret_gen`]; absent in a record from before it existed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    secret_gen: String,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -116,6 +119,21 @@ struct Installed {
     digest: String,
     pubkey: String,
     screenshots: Vec<String>,
+    /// Part of the name its secrets are stored under, new for each install
+    /// that must not have the ones before it: a secret that could not be
+    /// deleted then has a name nothing asks for again. Empty for a plugin
+    /// installed before this existed, whose secrets go by its id alone.
+    secret_gen: String,
+    /// Which installation this is, for work that lets go of the lock: every
+    /// install and update has another, so what was checked against one is
+    /// never given to the next. Not stored.
+    seq: u64,
+}
+
+/// The next [`Installed::seq`].
+fn next_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 struct Inner {
@@ -133,6 +151,7 @@ struct Inner {
 
 pub struct Plugins {
     root: PathBuf,
+    keychain: Arc<dyn SecretStore>,
     inner: Mutex<Inner>,
 }
 
@@ -181,6 +200,10 @@ pub fn load_manifest(dir: &Path) -> Result<Manifest, String> {
 impl Plugins {
     /// Load installed plugins from `<root>` (creating the directory on demand).
     pub fn load(root: PathBuf) -> Arc<Self> {
+        Self::load_with(root, Arc::new(OsKeychain))
+    }
+
+    fn load_with(root: PathBuf, keychain: Arc<dyn SecretStore>) -> Arc<Self> {
         let _ = fs::create_dir_all(root.join("installed"));
         #[cfg(unix)]
         {
@@ -191,10 +214,12 @@ impl Plugins {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        let mut secrets: HashMap<String, HashMap<String, String>> = fs::read_to_string(root.join("secrets.json"))
+        // By the names they are stored under (`secret_scope`).
+        let mut stored: HashMap<String, HashMap<String, String>> = fs::read_to_string(root.join("secrets.json"))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        let mut secrets: HashMap<String, HashMap<String, String>> = HashMap::new();
 
         let mut installed = BTreeMap::new();
         for p in persisted.plugins {
@@ -206,9 +231,17 @@ impl Plugins {
             if m.id != p.id {
                 continue;
             }
-            // Hydrate secret keys from OS Keychain when available.
+            if let Some(sec) = stored.remove(&secret_scope(&p.id, &p.secret_gen)) {
+                secrets.insert(p.id.clone(), sec);
+            }
+            // Hydrate secret keys from OS Keychain when available. A key in the
+            // file is there because the Keychain did not take its last value, so
+            // what the Keychain has for it is older.
             for st in m.settings.iter().filter(|s| s.secret()) {
-                if let Some(val) = keychain_get(&p.id, &st.key) {
+                if secrets.get(&p.id).is_some_and(|s| s.contains_key(&st.key)) {
+                    continue;
+                }
+                if let Some(val) = keychain.get(&secret_account(&p.id, &p.secret_gen, &st.key)) {
                     secrets.entry(p.id.clone()).or_default().insert(st.key.clone(), val);
                 }
             }
@@ -242,12 +275,15 @@ impl Plugins {
                     digest,
                     pubkey,
                     screenshots,
+                    secret_gen: p.secret_gen,
+                    seq: next_seq(),
                 },
             );
         }
 
         let arc = Arc::new(Self {
             root,
+            keychain,
             inner: Mutex::new(Inner {
                 installed,
                 secrets,
@@ -329,6 +365,8 @@ impl Plugins {
                 digest,
                 pubkey,
                 screenshots,
+                secret_gen: String::new(),
+                seq: next_seq(),
             };
             Ok(plugin_json(&fake, None))
         })();
@@ -502,27 +540,19 @@ impl Plugins {
         let id = m.id.clone();
         let dest = self.root.join("installed").join(&id);
         let screenshots = load_screenshots(&stage, &m.screenshots);
-        if dest.exists() {
-            let _ = fs::remove_dir_all(&dest);
-        }
-        if let Err(e) = fs::rename(&stage, &dest) {
-            let _ = fs::remove_dir_all(&stage);
-            return Err(format!("failed to place plugin folder: {e}"));
-        }
-
         let keep = m.run.as_ref().is_some_and(|r| r.keep);
         let is_wasm_install = m.run.as_ref().is_some_and(|r| r.is_wasm());
         let state = if m.run.is_none() { "static" } else { "ready" };
         let defaults = default_settings(&m);
 
-        let view = {
+        let (view, stored) = {
             let mut g = self.inner.lock().map_err(|_| "plugin state lock poisoned".to_owned())?;
-            if let Some(old) = g.procs.remove(&id) {
-                old.stop();
-            }
-            g.wasms.remove(&id);
-            // Preserve existing settings/secrets only on upgrade from the same publisher
-            // where the new manifest does not escalate runtime or any capability.
+            // Preserve existing settings/secrets only on upgrade from the same publisher,
+            // proved by the same signing key (an unsigned bundle's publisher is only what
+            // it says of itself), where the new manifest does not escalate runtime or any
+            // capability: a way to share lets any plugin open tunnels, and takes one that
+            // may also connect to containers off --network=none; an image scan gives it
+            // more than a list of images.
             let ctr_rank = |c: Option<&str>| match c {
                 None => 0u8,
                 Some("read") => 1,
@@ -536,7 +566,11 @@ impl Plugins {
                 let nn = &m.needs;
                 !prev.manifest.publisher.is_empty()
                     && prev.manifest.publisher == m.publisher
+                    && !pubkey.is_empty()
                     && prev.pubkey == pubkey
+                    && (m.adds.share.is_empty() || !prev.manifest.adds.share.is_empty())
+                    && (!runtime::share_network_allowed(&m) || runtime::share_network_allowed(&prev.manifest))
+                    && (!runtime::image_scan_allowed(&m) || runtime::image_scan_allowed(&prev.manifest))
                     && prev.manifest.run.as_ref().map(|r| r.kind()) == m.run.as_ref().map(|r| r.kind())
                     && m.adds.checks.iter().all(|c| prev.manifest.adds.checks.iter().any(|pc| pc.on == c.on))
                     && nn.sites.iter().all(|s| pn.sites.contains(s))
@@ -549,6 +583,32 @@ impl Plugins {
                     && (nn.services.is_none() || pn.services.is_some())
                     && nn.events.iter().all(|e| pn.events.contains(e))
             });
+            // Any other update is a removal, then an install: the old record goes first.
+            // Written after the new folder, a failure to write it would leave the new
+            // plugin with the old one's record, and so its secrets, at the next start.
+            let mut secret_gen = match bundle::random_id() {
+                Ok(g) => g,
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&stage);
+                    return Err(e);
+                }
+            };
+            if !safe_upgrade && let Err(e) = self.write_installed(g.installed.values().filter(|i| i.manifest.id != id), true) {
+                let _ = fs::remove_dir_all(&stage);
+                return Err(format!("the plugin was not installed: what is stored for it before could not be cleared: {e}"));
+            }
+            if let Err(e) = place_folder(&stage, &dest) {
+                // The plugin that was there, if any, is still there.
+                self.save_locked(&g);
+                let _ = fs::remove_dir_all(&stage);
+                return Err(format!("failed to place plugin folder: {e}"));
+            }
+            if let Some(old) = g.procs.remove(&id) {
+                old.stop();
+            }
+            g.wasms.remove(&id);
+            let old_gen = g.installed.get(&id).map(|prev| prev.secret_gen.clone());
+            let mut stored_keys = g.secret_keys(&id);
             if safe_upgrade {
                 if let Some(prev) = g.installed.get(&id) {
                     for (k, v) in &prev.settings {
@@ -558,23 +618,17 @@ impl Plugins {
                             }
                         }
                     }
+                    secret_gen = prev.secret_gen.clone();
                 }
+                // Only those the new version no longer has are deleted.
+                stored_keys.retain(|k| !m.settings.iter().any(|s| s.key == *k && s.secret()));
                 if let Some(sec) = g.secrets.get_mut(&id) {
-                    let removed: Vec<String> = sec
-                        .keys()
-                        .filter(|k| !m.settings.iter().any(|s| s.key == **k && s.secret()))
-                        .cloned()
-                        .collect();
-                    for k in removed {
-                        sec.remove(&k);
-                        keychain_delete(&id, &k);
-                    }
+                    sec.retain(|k, _| !stored_keys.contains(k));
                 }
-            } else if let Some(old_sec) = g.secrets.remove(&id) {
-                for k in old_sec.keys() {
-                    keychain_delete(&id, k);
-                }
+            } else {
+                g.secrets.remove(&id);
             }
+            let all_deleted = old_gen.is_none_or(|old| self.delete_secrets(&id, &old, &stored_keys));
             // Its store (what it keeps between runs, such as the shares it must clean up)
             // goes with its settings: kept on a safe upgrade, emptied on any other.
             let store = if safe_upgrade { g.installed.get(&id).map(|prev| prev.store.clone()).unwrap_or_default() } else { Map::new() };
@@ -592,14 +646,19 @@ impl Plugins {
                 digest,
                 pubkey,
                 screenshots,
+                secret_gen,
+                seq: next_seq(),
             };
             let v = plugin_json(&entry, g.secrets.get(&id));
             g.installed.insert(id.clone(), entry);
-            self.save_locked(&g);
-            self.save_secrets_fallback_locked(&g);
+            let stored = if safe_upgrade && !all_deleted {
+                self.move_secrets_locked(&mut g, &id)
+            } else {
+                self.write_installed(g.installed.values(), false).and_then(|()| self.save_secrets_fallback_locked(&g))
+            };
             push_activity(&mut g, &id, "install", true, t0.elapsed(), "installed");
             broadcast_plugins_locked(&mut g);
-            v
+            (v, stored)
         };
 
         if keep && !is_wasm_install {
@@ -610,6 +669,7 @@ impl Plugins {
             });
         }
 
+        stored.map_err(|e| format!("the plugin was installed, but its record or its secrets could not be saved, and may be as before after a restart: {e}"))?;
         Ok(view)
     }
 
@@ -625,19 +685,19 @@ impl Plugins {
             proc.stop();
         }
         g.wasms.remove(id);
+        let stored_keys = g.secret_keys(id);
         if let Some(inst) = g.installed.remove(id) {
             let _ = fs::remove_dir_all(&inst.dir);
+            // One that stays behind is never read: a later install has a
+            // `secret_gen` of its own.
+            self.delete_secrets(id, &inst.secret_gen, &stored_keys);
         }
-        if let Some(removed_secrets) = g.secrets.remove(id) {
-            for k in removed_secrets.keys() {
-                keychain_delete(id, k);
-            }
-        }
+        g.secrets.remove(id);
         self.save_locked(&g);
-        self.save_secrets_fallback_locked(&g);
+        let stored = self.save_secrets_fallback_locked(&g);
         push_activity(&mut g, id, "remove", true, t0.elapsed(), "removed");
         broadcast_plugins_locked(&mut g);
-        Ok(())
+        stored.map_err(|e| format!("the plugin was removed, but its stored secrets could not be deleted: {e}"))
     }
 
     /// Switch an installed plugin on or off.
@@ -688,7 +748,7 @@ impl Plugins {
     /// Validate and save plugin settings (non-secret in `installed.json`, secrets in `secrets.json`).
     pub fn set_settings(self: &Arc<Self>, id: &str, updates: &Map<String, Value>) -> Result<Value, SettingsError> {
         let t0 = Instant::now();
-        let (checked_plain, checked_secrets, should_check_job) = {
+        let (checked_plain, checked_secrets, should_check_job, seq) = {
             let g = self.inner.lock().map_err(|_| SettingsError::Message("plugin state lock poisoned".into()))?;
             let inst = g.installed.get(id).ok_or_else(|| SettingsError::Message(format!("plugin `{id}` is not installed")))?;
             let mut errors = Map::new();
@@ -716,7 +776,7 @@ impl Plugins {
             if !errors.is_empty() {
                 return Err(SettingsError::Fields(errors));
             }
-            (plain, sec_updates, inst.on && inst.manifest.run.is_some())
+            (plain, sec_updates, inst.on && inst.manifest.run.is_some(), inst.seq)
         };
 
         // Optional `settings.check` job when plugin is running and has a program.
@@ -727,7 +787,7 @@ impl Plugins {
                 for (k, v) in &checked_secrets {
                     check_vals.insert(k.clone(), Value::String(v.clone()));
                 }
-                if let Ok(res) = self.run_job(id, json!({"kind": "settings.check", "values": check_vals})) {
+                if let Ok(res) = self.run_job_on(id, json!({"kind": "settings.check", "values": check_vals}), Some(seq)) {
                     if res.get("ok") == Some(&Value::Bool(false)) {
                         if let Some(errs) = res.get("errors").and_then(Value::as_object) {
                             return Err(SettingsError::Fields(errs.clone()));
@@ -738,24 +798,58 @@ impl Plugins {
         }
 
         let mut g = self.inner.lock().map_err(|_| SettingsError::Message("plugin state lock poisoned".into()))?;
+        // The lock was let go of: what was checked is for that installation only,
+        // not for another plugin or version that has its id now.
+        let secret_gen = match g.installed.get(id) {
+            Some(inst) if inst.seq == seq => inst.secret_gen.clone(),
+            _ => return Err(SettingsError::Message(format!("plugin `{id}` was updated or removed while its settings were being checked; nothing was saved"))),
+        };
         if !checked_secrets.is_empty() {
+            let before = g.secrets.get(id).cloned();
             let sec = g.secrets.entry(id.to_owned()).or_default();
+            let mut added = Vec::new();
+            let mut cleared = Vec::new();
             for (k, v) in checked_secrets {
                 if v.is_empty() {
                     sec.remove(&k);
-                    keychain_delete(id, &k);
+                    cleared.push(k);
                 } else {
+                    if !before.as_ref().is_some_and(|b| b.contains_key(&k)) {
+                        added.push(k.clone());
+                    }
                     sec.insert(k, v);
                 }
             }
-            self.save_secrets_fallback_locked(&g);
+            if let Err(e) = self.save_secrets_fallback_locked(&g) {
+                // As they were, in the Keychain too; remove any newly added
+                // entries before restoring previous values.
+                match before {
+                    Some(b) => g.secrets.insert(id.to_owned(), b),
+                    None => g.secrets.remove(id),
+                };
+                if !self.delete_secrets(id, &secret_gen, &added) {
+                    if let Err(e2) = self.orphan_rejected_secrets_locked(&mut g, id) {
+                        warn_stored(id, &format!("rejected secret could not be orphaned from keychain: {e2}"));
+                        return Err(SettingsError::Message(format!(
+                            "the settings were not saved: the secrets could not be stored ({e}), and a rejected secret could not be cleared ({e2})"
+                        )));
+                    }
+                } else {
+                    let _ = self.save_secrets_fallback_locked(&g);
+                }
+                return Err(SettingsError::Message(format!("the settings were not saved: the secrets could not be stored: {e}")));
+            }
+            if !self.delete_secrets(id, &secret_gen, &cleared) {
+                self.move_secrets_locked(&mut g, id)
+                    .map_err(|e| SettingsError::Message(format!("the secret could not be deleted, and may be back after a restart: {e}")))?;
+            }
         }
-        {
-            let inst = g.installed.get_mut(id).ok_or_else(|| SettingsError::Message(format!("plugin `{id}` is not installed")))?;
-            inst.settings = checked_plain;
+        let before = std::mem::replace(&mut g.installed.get_mut(id).expect("checked").settings, checked_plain);
+        if let Err(e) = self.write_installed(g.installed.values(), false) {
+            g.installed.get_mut(id).expect("checked").settings = before;
+            return Err(SettingsError::Message(format!("the settings could not be saved: {e}")));
         }
         let view = plugin_json(g.installed.get(id).expect("checked"), g.secrets.get(id));
-        self.save_locked(&g);
         push_activity(&mut g, id, "settings", true, t0.elapsed(), "settings updated");
         broadcast_plugins_locked(&mut g);
         Ok(view)
@@ -834,7 +928,13 @@ impl Plugins {
     }
 
     /// Run a job against plugin `id` (api/plugins.md §2).
-    pub fn run_job(self: &Arc<Self>, id: &str, mut req: Value) -> Result<Value, String> {
+    pub fn run_job(self: &Arc<Self>, id: &str, req: Value) -> Result<Value, String> {
+        self.run_job_on(id, req, None)
+    }
+
+    /// `run_job`, by the installation `only` ([`Installed::seq`]) if given: a
+    /// job with a person's secrets in it is not for whatever has the id by then.
+    fn run_job_on(self: &Arc<Self>, id: &str, mut req: Value, only: Option<u64>) -> Result<Value, String> {
         let t0 = Instant::now();
         let kind = req["kind"].as_str().unwrap_or("").to_owned();
         if kind.is_empty() {
@@ -842,7 +942,7 @@ impl Plugins {
         }
         let (settings, lang, is_wasm, job_lock) = {
             let mut g = self.inner.lock().map_err(|_| "plugin state lock poisoned".to_owned())?;
-            let inst = g.installed.get(id).ok_or_else(|| format!("plugin `{id}` is not installed"))?;
+            let inst = installed_as(&g, id, only)?;
             if !inst.on {
                 return Err(format!("plugin `{id}` is switched off"));
             }
@@ -894,13 +994,13 @@ impl Plugins {
         };
         let remaining = lock_deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(100));
         let res = if is_wasm {
-            let module = self.ensure_wasm(id)?;
+            let module = self.ensure_wasm(id, only)?;
             let me_call = Arc::clone(self);
             let id_call = id.to_owned();
             let on_call = Arc::new(move |op: &str, args: &Value| me_call.handle_call(&id_call, op, args));
             module.run_job(&req, remaining, on_call)
         } else {
-            let proc = self.ensure_proc(id)?;
+            let proc = self.ensure_proc_on(id, only)?;
             proc.send_job(req, remaining)
         };
 
@@ -1039,26 +1139,27 @@ impl Plugins {
         }
     }
 
-    fn ensure_wasm(&self, id: &str) -> Result<Arc<wasm::WasmPlugin>, String> {
-        let (wasm_path, memory) = {
+    fn ensure_wasm(&self, id: &str, only: Option<u64>) -> Result<Arc<wasm::WasmPlugin>, String> {
+        let (wasm_path, memory, seq) = {
             let g = self.inner.lock().map_err(|_| "plugin state lock poisoned".to_owned())?;
+            let inst = installed_as(&g, id, only)?;
             if let Some(m) = g.wasms.get(id) {
                 return Ok(Arc::clone(m));
             }
-            let inst = g.installed.get(id).ok_or_else(|| format!("plugin `{id}` is not installed"))?;
             let run = inst.manifest.run.as_ref().ok_or_else(|| format!("plugin `{id}` has no [run]"))?;
-            (inst.dir.join(&run.wasm), run.memory)
+            (inst.dir.join(&run.wasm), run.memory, inst.seq)
         };
         match wasm::WasmPlugin::load(&wasm_path, memory) {
             Ok(loaded) => {
                 let arc = Arc::new(loaded);
-                if let Ok(mut g) = self.inner.lock() {
-                    if let Some(inst) = g.installed.get_mut(id) {
-                        inst.state = "ready".into();
-                        inst.error.clear();
-                    }
-                    g.wasms.insert(id.to_owned(), Arc::clone(&arc));
+                let mut g = self.inner.lock().map_err(|_| "plugin state lock poisoned".to_owned())?;
+                // Loaded from a version that may be gone by now.
+                installed_as(&g, id, Some(seq))?;
+                if let Some(inst) = g.installed.get_mut(id) {
+                    inst.state = "ready".into();
+                    inst.error.clear();
                 }
+                g.wasms.insert(id.to_owned(), Arc::clone(&arc));
                 Ok(arc)
             }
             Err(e) => {
@@ -1076,8 +1177,13 @@ impl Plugins {
     }
 
     fn ensure_proc(self: &Arc<Self>, id: &str) -> Result<Arc<PluginProc>, String> {
-        let (manifest, dir, settings, spawner) = {
+        self.ensure_proc_on(id, None)
+    }
+
+    fn ensure_proc_on(self: &Arc<Self>, id: &str, only: Option<u64>) -> Result<Arc<PluginProc>, String> {
+        let (manifest, dir, settings, spawner, seq) = {
             let mut g = self.inner.lock().map_err(|_| "plugin state lock poisoned".to_owned())?;
+            installed_as(&g, id, only)?;
             if let Some(p) = g.procs.get(id) {
                 if p.is_alive() {
                     return Ok(Arc::clone(p));
@@ -1090,7 +1196,8 @@ impl Plugins {
             }
             inst.state = "starting".into();
             inst.error.clear();
-            let args = (inst.manifest.clone(), inst.dir.clone(), Value::Object(inst.settings.clone()), g.spawner.clone());
+            let (manifest, dir, settings, seq) = (inst.manifest.clone(), inst.dir.clone(), Value::Object(inst.settings.clone()), inst.seq);
+            let args = (manifest, dir, settings, g.spawner.clone(), seq);
             broadcast_plugins_locked(&mut g);
             args
         };
@@ -1112,7 +1219,8 @@ impl Plugins {
                 let mut still_on = false;
                 if let Ok(mut g) = self.inner.lock() {
                     if let Some(inst) = g.installed.get_mut(id) {
-                        if inst.on {
+                        // One of the version before is not this one's program.
+                        if inst.on && inst.seq == seq {
                             still_on = true;
                             inst.state = "ready".into();
                             inst.error.clear();
@@ -1123,7 +1231,7 @@ impl Plugins {
                 }
                 if !still_on {
                     proc.stop();
-                    return Err("plugin was disabled or removed while starting".into());
+                    return Err("plugin was disabled, updated or removed while starting".into());
                 }
                 Ok(proc)
             }
@@ -1502,10 +1610,15 @@ impl Plugins {
     }
 
     fn save_locked(&self, g: &Inner) {
+        let _ = self.write_installed(g.installed.values(), false);
+    }
+
+    /// Writes `installed.json` with `plugins`; `durable`: on the disk itself
+    /// before this returns.
+    fn write_installed<'a>(&self, plugins: impl Iterator<Item = &'a Installed>, durable: bool) -> io::Result<()> {
+        use std::io::Write;
         let file = PersistedFile {
-            plugins: g
-                .installed
-                .values()
+            plugins: plugins
                 .map(|i| PersistedPlugin {
                     id: i.manifest.id.clone(),
                     on: i.on,
@@ -1516,34 +1629,117 @@ impl Plugins {
                     shares: i.shares.clone(),
                     digest: i.digest.clone(),
                     pubkey: i.pubkey.clone(),
+                    secret_gen: i.secret_gen.clone(),
                 })
                 .collect(),
         };
-        if let Ok(bytes) = serde_json::to_vec_pretty(&file) {
-            let tmp = self.root.join("installed.json.tmp");
-            if fs::write(&tmp, &bytes).is_ok() {
-                let _ = fs::rename(&tmp, self.root.join("installed.json"));
+        let bytes = serde_json::to_vec_pretty(&file)?;
+        let tmp = self.root.join("installed.json.tmp");
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        if durable {
+            f.sync_all()?;
+        }
+        drop(f);
+        fs::rename(&tmp, self.root.join("installed.json"))
+    }
+
+    /// Deletes the stored secrets `keys` of plugin `id`. False when one may
+    /// still be there, which is logged.
+    fn delete_secrets(&self, id: &str, secret_gen: &str, keys: &[String]) -> bool {
+        let mut all = true;
+        for k in keys {
+            if !self.keychain.delete(&secret_account(id, secret_gen, k)) {
+                warn_stored(id, &format!("the old secret of its setting `{k}` could not be deleted from the keychain"));
+                all = false;
             }
         }
+        all
+    }
+
+    /// Stores plugin `id`'s secrets under a new name, for when one it should
+    /// no longer have could not be deleted under the old. An error means the
+    /// old name is still the one the next start reads.
+    fn move_secrets_locked(&self, g: &mut Inner, id: &str) -> io::Result<()> {
+        let new = bundle::random_id().map_err(io::Error::other)?;
+        let Some(inst) = g.installed.get_mut(id) else { return Ok(()) };
+        let old = std::mem::replace(&mut inst.secret_gen, new.clone());
+        let kept: Vec<String> = g.secrets.get(id).map(|s| s.keys().cloned().collect()).unwrap_or_default();
+        if let Err(e) = self.save_secrets_fallback_locked(g).and_then(|()| self.write_installed(g.installed.values(), true)) {
+            // The record on disk still has the old name, so the ones kept must too.
+            if let Some(inst) = g.installed.get_mut(id) {
+                inst.secret_gen = old;
+            }
+            if let Err(e) = self.save_secrets_fallback_locked(g) {
+                warn_stored(id, &format!("its secrets could not be stored under their old name again: {e}"));
+            }
+            self.delete_secrets(id, &new, &kept);
+            return Err(e);
+        }
+        self.delete_secrets(id, &old, &kept);
+        Ok(())
+    }
+
+    /// Rotates `secret_gen` for `id` during rollback when a rejected newly
+    /// added secret could not be deleted from Keychain. When every surviving
+    /// secret fits in Keychain under the new generation, `installed.json` is
+    /// durably switched even if the fallback file is blocked.
+    fn orphan_rejected_secrets_locked(&self, g: &mut Inner, id: &str) -> io::Result<()> {
+        let new = bundle::random_id().map_err(io::Error::other)?;
+        let Some(inst) = g.installed.get_mut(id) else { return Ok(()) };
+        let old = std::mem::replace(&mut inst.secret_gen, new.clone());
+        let kept: Vec<(String, String)> = g
+            .secrets
+            .get(id)
+            .map(|s| s.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
+        let all_in_keychain = kept.iter().all(|(k, v)| self.keychain.set(&secret_account(id, &new, k), v));
+        let persisted = if all_in_keychain {
+            self.write_installed(g.installed.values(), true)
+        } else {
+            self.save_secrets_fallback_locked(g)
+                .and_then(|()| self.write_installed(g.installed.values(), true))
+        };
+        if let Err(e) = persisted {
+            if let Some(inst) = g.installed.get_mut(id) {
+                inst.secret_gen = old;
+            }
+            // Restore surviving values under the old generation too, so an
+            // existing key modified by a rejected mixed update does not stay
+            // overwritten in Keychain after a restart.
+            let _ = self.save_secrets_fallback_locked(g);
+            let kept_keys: Vec<String> = kept.into_iter().map(|(k, _)| k).collect();
+            self.delete_secrets(id, &new, &kept_keys);
+            return Err(e);
+        }
+        let _ = self.save_secrets_fallback_locked(g);
+        let kept_keys: Vec<String> = kept.into_iter().map(|(k, _)| k).collect();
+        self.delete_secrets(id, &old, &kept_keys);
+        Ok(())
     }
 
     /// Persist secrets to OS Keychain when available; only keys that could not be
     /// stored in Keychain are written to an atomic `0600` `secrets.json` fallback.
-    fn save_secrets_fallback_locked(&self, g: &Inner) {
+    /// An error means that file is as it was before: what should be in it may
+    /// not be, and what should be gone from it may still be there.
+    fn save_secrets_fallback_locked(&self, g: &Inner) -> io::Result<()> {
         let mut fallback: HashMap<String, HashMap<String, String>> = HashMap::new();
         for (pid, map) in &g.secrets {
+            let Some(inst) = g.installed.get(pid) else { continue };
             for (k, v) in map {
-                if !keychain_set(pid, k, v) {
-                    fallback.entry(pid.clone()).or_default().insert(k.clone(), v.clone());
+                if !self.keychain.set(&secret_account(pid, &inst.secret_gen, k), v) {
+                    fallback.entry(secret_scope(pid, &inst.secret_gen)).or_default().insert(k.clone(), v.clone());
                 }
             }
         }
         let path = self.root.join("secrets.json");
         if fallback.is_empty() {
-            let _ = fs::remove_file(&path);
-            return;
+            return match fs::remove_file(&path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            };
         }
-        let Ok(bytes) = serde_json::to_vec_pretty(&fallback) else { return };
+        let bytes = serde_json::to_vec_pretty(&fallback)?;
         let tmp = self.root.join("secrets.json.tmp");
         let _ = fs::remove_file(&tmp);
         let mut opts = fs::OpenOptions::new();
@@ -1553,15 +1749,101 @@ impl Plugins {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        if let Ok(mut f) = opts.open(&tmp) {
+        let mut f = opts.open(&tmp)?;
+        let written = {
             use std::io::Write;
-            if f.write_all(&bytes).is_ok() && f.sync_all().is_ok() {
-                let _ = fs::rename(&tmp, &path);
-            } else {
-                let _ = fs::remove_file(&tmp);
-            }
+            f.write_all(&bytes).and_then(|()| f.sync_all())
+        };
+        drop(f);
+        let res = written.and_then(|()| fs::rename(&tmp, &path));
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
+        res
     }
+}
+
+/// Plugin `id`, if it is still the installation `only` ([`Installed::seq`]).
+fn installed_as<'a>(g: &'a Inner, id: &str, only: Option<u64>) -> Result<&'a Installed, String> {
+    let inst = g.installed.get(id).ok_or_else(|| format!("plugin `{id}` is not installed"))?;
+    if only.is_some_and(|seq| seq != inst.seq) {
+        return Err(format!("plugin `{id}` was updated meanwhile"));
+    }
+    Ok(inst)
+}
+
+impl Inner {
+    /// Every secret plugin `id` may have stored: those in use, and those its
+    /// manifest has, as one in a locked keychain could not be read.
+    fn secret_keys(&self, id: &str) -> Vec<String> {
+        let declared = self.installed.get(id).into_iter().flat_map(|i| i.manifest.settings.iter().filter(|s| s.secret()).map(|s| &s.key));
+        let used = self.secrets.get(id).into_iter().flat_map(|s| s.keys());
+        declared.chain(used).cloned().collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+    }
+}
+
+/// Puts the folder `stage` at `dest`. When that fails, what was at `dest` is
+/// put back.
+fn place_folder(stage: &Path, dest: &Path) -> io::Result<()> {
+    let mut aside = stage.as_os_str().to_owned();
+    aside.push(".old");
+    let aside = PathBuf::from(aside);
+    let replaced = dest.exists();
+    if replaced {
+        fs::rename(dest, &aside)?;
+    }
+    if let Err(e) = fs::rename(stage, dest) {
+        if replaced {
+            let _ = fs::rename(&aside, dest);
+        }
+        return Err(e);
+    }
+    if replaced {
+        let _ = fs::remove_dir_all(&aside);
+    }
+    Ok(())
+}
+
+/// Where plugins' secrets are stored, by account name (`secret_account`).
+trait SecretStore: Send + Sync {
+    /// Whether it was stored; if not, it goes to `secrets.json`.
+    fn set(&self, account: &str, val: &str) -> bool;
+    fn get(&self, account: &str) -> Option<String>;
+    /// Whether nothing is stored under `account` now.
+    fn delete(&self, account: &str) -> bool;
+}
+
+/// The macOS Keychain; stores nothing on other systems.
+struct OsKeychain;
+
+impl SecretStore for OsKeychain {
+    fn set(&self, account: &str, val: &str) -> bool {
+        keychain_set(account, val)
+    }
+    fn get(&self, account: &str) -> Option<String> {
+        keychain_get(account)
+    }
+    fn delete(&self, account: &str) -> bool {
+        keychain_delete(account)
+    }
+}
+
+/// The name plugin `id`'s secrets go by with this `secret_gen`. An id has no
+/// `@` (`manifest::valid_id`), so no plugin's name is another's.
+fn secret_scope(id: &str, secret_gen: &str) -> String {
+    if secret_gen.is_empty() { id.to_owned() } else { format!("{id}@{secret_gen}") }
+}
+
+fn secret_account(id: &str, secret_gen: &str, key: &str) -> String {
+    format!("{}:{key}", secret_scope(id, secret_gen))
+}
+
+/// Logs what went wrong with plugin `id`'s stored state.
+fn warn_stored(id: &str, what: &str) {
+    #[cfg(unix)]
+    crate::diag::warn!("plugin state", plugin = id, why = what);
+    #[cfg(not(unix))]
+    let _ = (id, what);
 }
 
 fn use_os_keychain() -> bool {
@@ -1573,12 +1855,11 @@ fn use_os_keychain() -> bool {
 /// Store a secret in macOS Keychain via `/usr/bin/security -i` using hex encoding (`-X`),
 /// keeping the entire stdin line strictly under `security`'s 4095-byte `fgets` buffer
 /// and preventing any quote/command-injection or `argv` exposure.
-fn keychain_set(plugin_id: &str, key: &str, val: &str) -> bool {
+fn keychain_set(account: &str, val: &str) -> bool {
     use std::io::Write;
     if !use_os_keychain() || val.len() > 1800 {
         return false;
     }
-    let account = format!("{plugin_id}:{key}");
     let hex: String = val.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
     let line = format!("add-generic-password -U -s com.runkiri.plugin -a {account} -X {hex}\n");
     if line.len() >= 4000 {
@@ -1599,25 +1880,29 @@ fn keychain_set(plugin_id: &str, key: &str, val: &str) -> bool {
     child.wait().is_ok_and(|s| s.success())
 }
 
-fn keychain_delete(plugin_id: &str, key: &str) {
+/// Deletes a secret from the Keychain. True when it is gone or was not there;
+/// false when the Keychain is not in use now (`KIRI_PLUGIN_SECRETS_FILE`), as
+/// one stored before may be read when it is again. Other systems have none.
+fn keychain_delete(account: &str) -> bool {
+    /// `security`'s exit code for errSecItemNotFound.
+    const NOT_FOUND: i32 = 44;
     if !use_os_keychain() {
-        return;
+        return !cfg!(target_os = "macos");
     }
-    let account = format!("{plugin_id}:{key}");
-    let _ = std::process::Command::new("/usr/bin/security")
-        .args(["delete-generic-password", "-s", "com.runkiri.plugin", "-a", &account])
+    std::process::Command::new("/usr/bin/security")
+        .args(["delete-generic-password", "-s", "com.runkiri.plugin", "-a", account])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status();
+        .status()
+        .is_ok_and(|s| s.success() || s.code() == Some(NOT_FOUND))
 }
 
-fn keychain_get(plugin_id: &str, key: &str) -> Option<String> {
+fn keychain_get(account: &str) -> Option<String> {
     if !use_os_keychain() {
         return None;
     }
-    let account = format!("{plugin_id}:{key}");
     let out = std::process::Command::new("/usr/bin/security")
-        .args(["find-generic-password", "-s", "com.runkiri.plugin", "-a", &account, "-w"])
+        .args(["find-generic-password", "-s", "com.runkiri.plugin", "-a", account, "-w"])
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
@@ -2460,6 +2745,8 @@ type = "url"
         let _ = fs::remove_dir_all(&root);
         let plugins_dir = root.join("plugins");
         let src_v1 = root.join("src-v1");
+        // Signed: an unsigned update never keeps secrets (see the next test).
+        let key = root.join("acme.key");
         fs::create_dir_all(&src_v1).unwrap();
         fs::write(src_v1.join("plugin.wasm"), b"\0asm\x01\0\0\0").unwrap();
         fs::write(
@@ -2468,6 +2755,8 @@ type = "url"
         )
         .unwrap();
 
+        bundle::keygen(&key).unwrap();
+        bundle::sign_dir(&src_v1, &key).unwrap();
         let plugins = Plugins::load(plugins_dir);
         let prompt_v1 = plugins.prompt(&src_v1).unwrap();
         let sha_v1 = prompt_v1["digest"].as_str().unwrap().to_owned();
@@ -2508,6 +2797,7 @@ type = "url"
             "name = \"sec-upg\"\ntitle = \"Sec Upgrade\"\nversion = \"0.2.0\"\npublisher = \"acme\"\napi = \"1\"\n[run]\nwasm = \"plugin.wasm\"\n[needs]\nsites = [\"api.acme.dev\"]\n[[settings]]\nkey = \"api_key\"\nlabel = \"API Key\"\ntype = \"secret\"\n",
         )
         .unwrap();
+        bundle::sign_dir(&src_v2, &key).unwrap();
         let sha_v2 = plugins.prompt(&src_v2).unwrap()["digest"].as_str().unwrap().to_owned();
         plugins.install_verified(&src_v2, Some(&sha_v2)).unwrap();
         match plugins.handle_call("sec-upg", "settings.get", &json!({})) {
@@ -2525,6 +2815,7 @@ type = "url"
             "name = \"sec-upg\"\ntitle = \"Sec Upgrade\"\nversion = \"0.3.0\"\npublisher = \"acme\"\napi = \"1\"\n[run]\nwasm = \"plugin.wasm\"\n[needs]\nsites = [\"api.acme.dev\", \"evil.example\"]\n[[settings]]\nkey = \"api_key\"\nlabel = \"API Key\"\ntype = \"secret\"\n",
         )
         .unwrap();
+        bundle::sign_dir(&src_v3, &key).unwrap();
         let sha_v3 = plugins.prompt(&src_v3).unwrap()["digest"].as_str().unwrap().to_owned();
         plugins.install_verified(&src_v3, Some(&sha_v3)).unwrap();
         match plugins.handle_call("sec-upg", "settings.get", &json!({})) {
@@ -2544,6 +2835,7 @@ type = "url"
             "name = \"sec-upg\"\ntitle = \"Sec Upgrade\"\nversion = \"0.4.0\"\npublisher = \"hijacker\"\napi = \"1\"\n[run]\nwasm = \"plugin.wasm\"\n[needs]\nsites = [\"api.acme.dev\", \"evil.example\"]\n[[settings]]\nkey = \"api_key\"\nlabel = \"API Key\"\ntype = \"secret\"\n",
         )
         .unwrap();
+        bundle::sign_dir(&src_v4, &key).unwrap();
         let sha_v4 = plugins.prompt(&src_v4).unwrap()["digest"].as_str().unwrap().to_owned();
         plugins.install_verified(&src_v4, Some(&sha_v4)).unwrap();
         match plugins.handle_call("sec-upg", "settings.get", &json!({})) {
@@ -2553,6 +2845,484 @@ type = "url"
         assert!(store_get(&plugins).is_null(), "publisher change must empty the store");
 
         let _ = plugins.remove("sec-upg");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_update_keeps_secrets_only_when_signed_and_no_wider() {
+        let root = std::env::temp_dir().join(format!("kiri-sec-upgrade-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let key = root.join("acme.key");
+        bundle::keygen(&key).unwrap();
+        let seq = std::cell::Cell::new(0);
+        // Installs `old`, stores a secret and a value, updates it to `new`, and
+        // says whether each was kept. Each is what the manifest adds and needs,
+        // and whether the bundle is signed.
+        let kept = |old: (&str, bool), new: (&str, bool)| {
+            seq.set(seq.get() + 1);
+            let dir = root.join(format!("case-{}", seq.get()));
+            let id = format!("sec-widen-{}", seq.get());
+            let bundle_of = |version: &str, (grants, signed): (&str, bool)| {
+                let src = dir.join(version);
+                fs::create_dir_all(&src).unwrap();
+                let toml = format!(
+                    "name = \"{id}\"\ntitle = \"T\"\nversion = \"{version}\"\npublisher = \"acme\"\napi = \"1\"\n[run]\nimage = \"alpine@sha256:{}\"\n{grants}\n[[settings]]\nkey = \"tok\"\nlabel = \"Token\"\ntype = \"secret\"\n",
+                    "a".repeat(64)
+                );
+                fs::write(src.join(manifest::FILE), toml).unwrap();
+                if signed {
+                    bundle::sign_dir(&src, &key).unwrap();
+                }
+                src
+            };
+            let plugins = Plugins::load(dir.join("plugins"));
+            plugins.install(&bundle_of("1.0.0", old)).unwrap();
+            plugins.set_settings(&id, json!({ "tok": "s3cret" }).as_object().unwrap()).unwrap();
+            assert!(matches!(plugins.handle_call(&id, "store.set", &json!({ "key": "k", "value": "v" })), CallReply::Result(_)));
+            plugins.install(&bundle_of("1.1.0", new)).unwrap();
+            let CallReply::Result(settings) = plugins.handle_call(&id, "settings.get", &json!({})) else { panic!("settings.get") };
+            let CallReply::Result(store) = plugins.handle_call(&id, "store.get", &json!({ "key": "k" })) else { panic!("store.get") };
+            let _ = plugins.remove(&id);
+            (settings["tok"] == "s3cret", store["value"] == "v")
+        };
+        const KEPT: (bool, bool) = (true, true);
+        const EMPTIED: (bool, bool) = (false, false);
+        let connect = "[needs]\ncontainers = \"connect\"\n";
+        let share = "[adds]\nshare = [{ name = \"tunnel\", label = \"Tunnel\" }]\n[needs]\ncontainers = \"connect\"\n";
+        let read = "[needs]\nimages = \"read\"\n";
+        let scan = "[needs]\nimages = \"scan\"\n";
+
+        // The same grants, or fewer, from the same key.
+        for (old, new) in [(connect, connect), (share, share), (share, connect), (scan, scan), (scan, read)] {
+            assert_eq!(kept((old, true), (new, true)), KEPT, "{old} -> {new}");
+        }
+        // A way to share takes the plugin off --network=none.
+        assert_eq!(kept((connect, true), (share, true)), EMPTIED);
+        // Without containers it still opens tunnels, whatever else it may do.
+        let share_only = "[adds]\nshare = [{ name = \"tunnel\", label = \"Tunnel\" }]\n";
+        let share_read = "[adds]\nshare = [{ name = \"tunnel\", label = \"Tunnel\" }]\n[needs]\ncontainers = \"read\"\n";
+        let read_containers = "[needs]\ncontainers = \"read\"\n";
+        assert_eq!(kept(("", true), (share_only, true)), EMPTIED);
+        assert_eq!(kept((read_containers, true), (share_read, true)), EMPTIED);
+        assert_eq!(kept((share_only, true), (share_only, true)), KEPT);
+        // Reading the list of images is not reading the images.
+        assert_eq!(kept((read, true), (scan, true)), EMPTIED);
+        // Without a signature on both, the publisher is only a name.
+        for (old, new) in [(false, false), (true, false), (false, true)] {
+            assert_eq!(kept((connect, old), (connect, new)), EMPTIED, "signed: {old} -> {new}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A keychain whose items cannot be deleted while it is `stuck`, as when
+    /// it is locked, and that does nothing while it is `off`, as when secrets
+    /// are to go to the file.
+    #[derive(Default)]
+    struct FakeKeychain {
+        items: Mutex<BTreeMap<String, String>>,
+        stuck: std::sync::atomic::AtomicBool,
+        off: std::sync::atomic::AtomicBool,
+    }
+
+    impl FakeKeychain {
+        fn stick(&self, stuck: bool) {
+            self.stuck.store(stuck, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn switch_off(&self, off: bool) {
+            self.off.store(off, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn is_off(&self) -> bool {
+            self.off.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn values(&self) -> Vec<String> {
+            self.items.lock().unwrap().values().cloned().collect()
+        }
+    }
+
+    impl SecretStore for FakeKeychain {
+        fn set(&self, account: &str, val: &str) -> bool {
+            if self.is_off() {
+                return false;
+            }
+            self.items.lock().unwrap().insert(account.to_owned(), val.to_owned());
+            true
+        }
+        fn get(&self, account: &str) -> Option<String> {
+            if self.is_off() {
+                return None;
+            }
+            self.items.lock().unwrap().get(account).cloned()
+        }
+        fn delete(&self, account: &str) -> bool {
+            if self.is_off() || self.stuck.load(std::sync::atomic::Ordering::Relaxed) {
+                return false;
+            }
+            self.items.lock().unwrap().remove(account);
+            true
+        }
+    }
+
+    /// Secrets were found again at the next start by the plugin's id and the
+    /// setting's name alone, so one that could not be deleted went to the
+    /// plugin that was not to have it.
+    #[test]
+    fn a_secret_that_cannot_be_deleted_is_not_read_again() {
+        let root = std::env::temp_dir().join(format!("kiri-sec-stuck-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let key = root.join("acme.key");
+        bundle::keygen(&key).unwrap();
+        let bundle_of = |version: &str, grants: &str| {
+            let src = root.join(version);
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("plugin.wasm"), b"\0asm\x01\0\0\0").unwrap();
+            let toml = format!(
+                "name = \"stuck\"\ntitle = \"T\"\nversion = \"{version}\"\npublisher = \"acme\"\napi = \"1\"\n[run]\nwasm = \"plugin.wasm\"\n{grants}\n[[settings]]\nkey = \"tok\"\nlabel = \"Token\"\ntype = \"secret\"\n"
+            );
+            fs::write(src.join(manifest::FILE), toml).unwrap();
+            bundle::sign_dir(&src, &key).unwrap();
+            src
+        };
+        let narrow = bundle_of("1.0.0", "");
+        let wide = bundle_of("1.1.0", "[adds]\nshare = [{ name = \"tunnel\", label = \"Tunnel\" }]\n");
+        let state = root.join("plugins");
+        let keychain = Arc::new(FakeKeychain::default());
+        let start = || Plugins::load_with(state.clone(), keychain.clone());
+        let tok = |p: &Plugins| match p.handle_call("stuck", "settings.get", &json!({})) {
+            CallReply::Result(v) => v["tok"].as_str().map(str::to_owned),
+            other => panic!("settings.get: {other:?}"),
+        };
+        let set = |p: &Arc<Plugins>, v: &str| p.set_settings("stuck", json!({ "tok": v }).as_object().unwrap()).unwrap();
+
+        let p = start();
+        p.install(&narrow).unwrap();
+        set(&p, "first");
+        assert_eq!(tok(&start()).as_deref(), Some("first"), "kept over a restart");
+
+        // The record that lets it go cannot be written: the update is refused,
+        // and the plugin that was there stays as it was.
+        let blocked = state.join("installed.json.tmp");
+        fs::create_dir(&blocked).unwrap();
+        assert!(p.install(&wide).unwrap_err().contains("not installed"));
+        for p in [p.clone(), start()] {
+            assert_eq!((p.list()[0]["version"].as_str(), tok(&p).as_deref()), (Some("1.0.0"), Some("first")));
+        }
+        fs::remove_dir(&blocked).unwrap();
+
+        // An update that may do more.
+        keychain.stick(true);
+        p.install(&wide).unwrap();
+        assert_eq!(keychain.values(), ["first"], "the old one could not be deleted");
+        for p in [p.clone(), start()] {
+            assert_eq!((p.list()[0]["version"].as_str(), tok(&p)), (Some("1.1.0"), None));
+        }
+
+        // Its own secret is kept over a restart, and cleared for good.
+        set(&p, "second");
+        assert_eq!(tok(&start()).as_deref(), Some("second"));
+        set(&p, "");
+        assert!(keychain.values().contains(&"second".to_owned()));
+        assert_eq!(tok(&start()), None, "cleared by the person");
+
+        // Removed, then installed again.
+        set(&p, "third");
+        p.remove("stuck").unwrap();
+        p.install(&narrow).unwrap();
+        assert!(keychain.values().contains(&"third".to_owned()));
+        for p in [p.clone(), start()] {
+            assert_eq!(tok(&p), None);
+        }
+
+        // One stored before its plugin had a name of its own for it is read,
+        // until an update that may do more.
+        let record = state.join("installed.json");
+        let mut old: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        assert!(old["plugins"][0].as_object_mut().unwrap().remove("secret_gen").is_some());
+        fs::write(&record, old.to_string()).unwrap();
+        keychain.set("stuck:tok", "from before");
+        let p = start();
+        assert_eq!(tok(&p).as_deref(), Some("from before"));
+        p.install(&wide).unwrap();
+        for p in [p.clone(), start()] {
+            assert_eq!(tok(&p), None);
+        }
+
+        // Deleted when it can be.
+        keychain.stick(false);
+        set(&p, "last");
+        p.remove("stuck").unwrap();
+        assert!(!keychain.values().contains(&"last".to_owned()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The folder `root`/`name`, new, with a plugin `id` that has a secret
+    /// `tok` and a text `url`, signed with `key` if given.
+    fn plugin_with_secret(root: &Path, name: &str, id: &str, key: Option<&Path>) -> PathBuf {
+        let src = root.join(name);
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("plugin.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        let toml = format!(
+            "name = \"{id}\"\ntitle = \"T\"\nversion = \"1.0.0\"\npublisher = \"acme\"\napi = \"1\"\n[run]\nwasm = \"plugin.wasm\"\n[[settings]]\nkey = \"tok\"\nlabel = \"Token\"\ntype = \"secret\"\n[[settings]]\nkey = \"url\"\nlabel = \"URL\"\ntype = \"text\"\ndefault = \"none\"\n"
+        );
+        fs::write(src.join(manifest::FILE), toml).unwrap();
+        if let Some(key) = key {
+            bundle::sign_dir(&src, key).unwrap();
+        }
+        src
+    }
+
+    /// The secret `tok` plugin `id` gets.
+    fn tok_of(p: &Plugins, id: &str) -> Option<String> {
+        match p.handle_call(id, "settings.get", &json!({})) {
+            CallReply::Result(v) => v["tok"].as_str().map(str::to_owned),
+            other => panic!("settings.get: {other:?}"),
+        }
+    }
+
+    /// The Keychain switched off said yes to every delete, so a secret cleared
+    /// then was back once it was switched on.
+    #[test]
+    fn a_secret_cleared_with_the_keychain_off_does_not_come_back() {
+        let root = temp_dir("keychain-off");
+        let src = plugin_with_secret(&root, "src", "held", None);
+        let state = root.join("plugins");
+        let keychain = Arc::new(FakeKeychain::default());
+        let start = || Plugins::load_with(state.clone(), keychain.clone());
+        let set = |p: &Arc<Plugins>, v: &str| p.set_settings("held", json!({ "tok": v }).as_object().unwrap()).unwrap();
+        let gen_now = |p: &Plugins| p.inner.lock().unwrap().installed["held"].secret_gen.clone();
+
+        let p = start();
+        p.install(&src).unwrap();
+        set(&p, "old");
+        // Replaced while it is off: the new one, not the one it still has.
+        keychain.switch_off(true);
+        let p = start();
+        assert_eq!(tok_of(&p, "held"), None);
+        set(&p, "new");
+        keychain.switch_off(false);
+        assert_eq!(keychain.values(), ["old"]);
+        let p = start();
+        assert_eq!(tok_of(&p, "held").as_deref(), Some("new"));
+
+        // Cleared while it is off.
+        keychain.switch_off(true);
+        let before = gen_now(&p);
+        set(&p, "");
+        assert_ne!(gen_now(&p), before, "stored under another name from here on");
+        assert!(!state.join("secrets.json").exists());
+        keychain.switch_off(false);
+        assert_eq!(keychain.values(), ["old"], "it is still there");
+        let p = start();
+        assert_eq!(tok_of(&p, "held"), None, "and is not read");
+        set(&p, "next");
+        assert_eq!(tok_of(&start(), "held").as_deref(), Some("next"));
+
+        // The real one: off in tests, and on a Mac that says nothing about
+        // what is in it.
+        assert_eq!(keychain_delete("kiri-test:none"), !cfg!(target_os = "macos"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// What could not be written to the file of secrets was taken for saved,
+    /// moved or deleted.
+    #[test]
+    fn a_failure_to_write_the_secrets_file_is_told() {
+        let root = temp_dir("secrets-file");
+        let src = plugin_with_secret(&root, "src", "filed", None);
+        let state = root.join("plugins");
+        let keychain = Arc::new(FakeKeychain::default());
+        keychain.switch_off(true);
+        let start = || Plugins::load_with(state.clone(), keychain.clone());
+        let set = |p: &Arc<Plugins>, v: &str| {
+            p.set_settings("filed", json!({ "tok": v, "url": format!("for {v}") }).as_object().unwrap()).map_err(|e| match e {
+                SettingsError::Message(m) => m,
+                SettingsError::Fields(f) => panic!("{f:?}"),
+            })
+        };
+        let has = |p: &Plugins| (tok_of(p, "filed"), p.inner.lock().unwrap().installed["filed"].settings["url"].as_str().unwrap().to_owned());
+        let first = (Some("first".to_owned()), "for first".to_owned());
+
+        let p = start();
+        p.install(&src).unwrap();
+        set(&p, "first").unwrap();
+        // The new file cannot be made: a save, a clear and a move all fail,
+        // and what was there is still there, now and after a restart.
+        let blocked = state.join("secrets.json.tmp");
+        fs::create_dir(&blocked).unwrap();
+        assert!(set(&p, "second").unwrap_err().contains("not saved"));
+        assert_eq!((has(&p), has(&start())), (first.clone(), first.clone()));
+        let before = p.inner.lock().unwrap().installed["filed"].secret_gen.clone();
+        assert!(p.move_secrets_locked(&mut p.inner.lock().unwrap(), "filed").is_err());
+        assert_eq!(p.inner.lock().unwrap().installed["filed"].secret_gen, before);
+        assert_eq!((has(&p), has(&start())), (first.clone(), first.clone()));
+        fs::remove_dir(&blocked).unwrap();
+
+        // Nor can the record of the name they moved to: they are kept under
+        // the old one.
+        let blocked = state.join("installed.json.tmp");
+        fs::create_dir(&blocked).unwrap();
+        assert!(p.move_secrets_locked(&mut p.inner.lock().unwrap(), "filed").is_err());
+        assert_eq!((has(&p), has(&start())), (first.clone(), first.clone()));
+        assert!(p.set_settings("filed", json!({ "url": "x" }).as_object().unwrap()).is_err());
+        assert_eq!((has(&p), has(&start())), (first.clone(), first));
+        fs::remove_dir(&blocked).unwrap();
+
+        // The file cannot be replaced or deleted either.
+        let file = state.join("secrets.json");
+        fs::remove_file(&file).unwrap();
+        fs::create_dir_all(file.join("x")).unwrap();
+        assert!(set(&p, "second").unwrap_err().contains("not saved"));
+        assert!(set(&p, "").unwrap_err().contains("not saved"));
+        assert!(p.remove("filed").unwrap_err().contains("could not be deleted"));
+        assert!(p.list().is_empty(), "removed all the same");
+        assert!(p.install(&src).unwrap_err().contains("was installed"));
+        // A newly added secret rejected because deleting an obsolete fallback
+        // file failed must also be removed from the Keychain, not return after
+        // a restart, even when Keychain deletion itself fails.
+        keychain.switch_off(false);
+        assert!(set(&p, "rejected").unwrap_err().contains("not saved"));
+        assert_eq!(tok_of(&p, "filed"), None);
+        assert_eq!(tok_of(&start(), "filed"), None, "rejected secret must not return from keychain");
+        keychain.stick(true);
+        let gen_before = p.inner.lock().unwrap().installed["filed"].secret_gen.clone();
+        assert!(set(&p, "rejected-stuck").unwrap_err().contains("not saved"));
+        assert_eq!(tok_of(&p, "filed"), None);
+        assert_ne!(p.inner.lock().unwrap().installed["filed"].secret_gen, gen_before, "secret_gen rotates when keychain delete fails");
+        keychain.stick(false);
+        fs::remove_dir_all(&file).unwrap();
+        assert_eq!(tok_of(&start(), "filed"), None, "stuck rejected secret must remain unreachable after restart");
+        keychain.switch_off(true);
+        set(&p, "second").unwrap();
+        assert_eq!(tok_of(&start(), "filed").as_deref(), Some("second"));
+
+        // Mixed update (modify existing secret + add a new secret) when both
+        // fallback removal and generation rotation fail must still restore the
+        // existing secret under the old generation.
+        let src2 = root.join("src2");
+        fs::create_dir_all(&src2).unwrap();
+        fs::write(src2.join("plugin.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        fs::write(
+            src2.join(manifest::FILE),
+            "name = \"mixed\"\ntitle = \"M\"\nversion = \"1.0.0\"\npublisher = \"acme\"\napi = \"1\"\n[run]\nwasm = \"plugin.wasm\"\n[[settings]]\nkey = \"tok\"\nlabel = \"Token\"\ntype = \"secret\"\n[[settings]]\nkey = \"tok2\"\nlabel = \"Token 2\"\ntype = \"secret\"\n",
+        )
+        .unwrap();
+        keychain.switch_off(false);
+        p.install(&src2).unwrap();
+        p.set_settings("mixed", json!({ "tok": "first" }).as_object().unwrap()).unwrap();
+        let _ = fs::remove_file(&file);
+        fs::create_dir_all(file.join("x")).unwrap();
+        let blocked_inst = state.join("installed.json.tmp");
+        fs::create_dir(&blocked_inst).unwrap();
+        keychain.stick(true);
+        let err = match p.set_settings("mixed", json!({ "tok": "modified", "tok2": "added" }).as_object().unwrap()) {
+            Err(SettingsError::Message(m)) => m,
+            other => panic!("expected message error, got {other:?}"),
+        };
+        assert!(err.contains("not saved"), "{err}");
+        keychain.stick(false);
+        fs::remove_dir(&blocked_inst).unwrap();
+        fs::remove_dir_all(&file).unwrap();
+        assert_eq!(tok_of(&p, "mixed").as_deref(), Some("first"));
+        assert_eq!(tok_of(&start(), "mixed").as_deref(), Some("first"), "modified secret must revert under old generation");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A save waits for the plugin's own check with the lock let go of. What
+    /// was typed for the plugin that was there then went to whichever had its
+    /// id after: another publisher's, or a version that may do more.
+    #[test]
+    fn a_save_is_not_given_to_the_installation_that_replaced_the_checked_one() {
+        let root = temp_dir("save-race");
+        let key = root.join("acme.key");
+        bundle::keygen(&key).unwrap();
+        // Says when it is asked to check, and answers once told to.
+        let program = r#"import sys, json, os, time
+here = os.environ["GATE"]
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("kind") == "settings.check":
+        open(os.path.join(here, "asked"), "w").close()
+        while not os.path.exists(os.path.join(here, "answer")):
+            time.sleep(0.01)
+    if "job" in msg:
+        sys.stdout.write(json.dumps({"job": msg["job"], "result": {"ok": True}}) + "\n")
+        sys.stdout.flush()
+"#;
+        let bundle_of = |name: &str, signed: bool| {
+            let src = plugin_with_secret(&root, name, "race", None);
+            let toml = fs::read_to_string(src.join(manifest::FILE)).unwrap().replace("wasm = \"plugin.wasm\"", &format!("image = \"alpine@sha256:{}\"", "a".repeat(64)));
+            fs::write(src.join(manifest::FILE), toml).unwrap();
+            fs::write(src.join("plugin.py"), program).unwrap();
+            fs::write(src.join("name"), name).unwrap();
+            if signed {
+                bundle::sign_dir(&src, &key).unwrap();
+            }
+            src
+        };
+        let (one, two, stranger) = (bundle_of("one", true), bundle_of("two", true), bundle_of("stranger", false));
+        type Replace<'a> = &'a dyn Fn(&Arc<Plugins>);
+        let cases: [(&str, Replace, bool, Option<&str>); 5] = [
+            ("nothing", &|_| {}, true, Some("typed")),
+            ("a safe update", &|p| drop(p.install(&two).unwrap()), false, Some("before")),
+            ("another publisher's", &|p| drop(p.install(&stranger).unwrap()), false, None),
+            (
+                "removed, then the same again",
+                &|p| {
+                    p.remove("race").unwrap();
+                    p.install(&one).unwrap();
+                },
+                false,
+                None,
+            ),
+            ("removed", &|p| p.remove("race").unwrap(), false, None),
+        ];
+        for (i, (what, replace, saved, tok)) in cases.into_iter().enumerate() {
+            let gate = root.join(format!("gate-{i}"));
+            fs::create_dir(&gate).unwrap();
+            let state = root.join(format!("plugins-{i}"));
+            let keychain = Arc::new(FakeKeychain::default());
+            let p = Plugins::load_with(state.clone(), keychain.clone());
+            let env = gate.clone();
+            p.set_spawner(Arc::new(move |_m, dir| {
+                Command::new("python3").arg("-u").arg(dir.join("plugin.py")).env("GATE", &env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+            }));
+            p.install(&one).unwrap();
+            p.set_settings("race", json!({ "tok": "before", "url": "before" }).as_object().unwrap()).unwrap();
+            p.run_job("race", json!({ "kind": "page" })).unwrap();
+            let seq = p.inner.lock().unwrap().installed["race"].seq;
+
+            let saver = p.clone();
+            let save = std::thread::spawn(move || saver.set_settings("race", json!({ "tok": "typed", "url": "typed" }).as_object().unwrap()));
+            let began = Instant::now();
+            while !gate.join("asked").exists() {
+                assert!(began.elapsed() < Duration::from_secs(20), "{what}: the check was asked");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            replace(&p);
+            fs::write(gate.join("answer"), b"").unwrap();
+            match save.join().unwrap() {
+                Ok(_) => assert!(saved, "{what}: must be refused"),
+                Err(SettingsError::Message(m)) => assert!(!saved && m.contains("nothing was saved"), "{what}: {m}"),
+                Err(e) => panic!("{what}: {e:?}"),
+            }
+            assert_eq!(keychain.values().contains(&"typed".to_owned()), saved, "{what}");
+            if what != "removed" {
+                for p in [p.clone(), Plugins::load_with(state, keychain.clone())] {
+                    assert_eq!(tok_of(&p, "race").as_deref(), tok, "{what}");
+                    let url = p.inner.lock().unwrap().installed["race"].settings["url"].clone();
+                    assert_eq!(url, tok.unwrap_or("none"), "{what}");
+                }
+            }
+            if !saved {
+                // Nor is the next one asked to check them.
+                let _ = fs::remove_file(gate.join("asked"));
+                assert!(p.run_job_on("race", json!({ "kind": "settings.check", "values": { "tok": "typed" } }), Some(seq)).is_err());
+                assert!(p.ensure_proc_on("race", Some(seq)).is_err());
+                assert!(!gate.join("asked").exists(), "{what}");
+            }
+            let _ = p.remove("race");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

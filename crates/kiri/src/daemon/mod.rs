@@ -450,7 +450,11 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     {
         diag::warn!("pinning kiri-init descriptor", error = e);
     }
-    let ctrd_socket = match containerd::start(engine.clone()) {
+    let ctrd_socket = match containerd::start(
+        engine.clone(),
+        #[cfg(target_os = "linux")]
+        gate.clone(),
+    ) {
         Ok(path) => {
             diag::info!("containerd API", socket = format!("unix://{}", path.display()));
             Some(path)
@@ -625,6 +629,20 @@ fn accept(
     let cap = open_conns_for(&who);
     #[cfg(target_os = "linux")]
     let container_engine = matches!(who, caller::Caller::Container).then(|| engine.clone());
+    // A container that mounts the whole run folder, not the socket, reaches
+    // the host's own socket: its connections are served as a container's, and
+    // counted with theirs.
+    #[cfg(target_os = "linux")]
+    let from_container = matches!(who, caller::Caller::Host).then(|| {
+        let (asked, served) = (engine.clone(), engine.clone());
+        FromContainer {
+            is: Box::new(move |conn| host_socket_caller(conn, &asked) == caller::Caller::Container),
+            cap: container_open_conns().clone(),
+            serve: std::sync::Arc::new(move |conn| {
+                let _ = api::serve(conn, served.clone(), caller::Caller::Container);
+            }),
+        }
+    });
     let engine = engine.clone();
     serve_each_inner(
         listener,
@@ -633,10 +651,33 @@ fn accept(
         gate,
         #[cfg(target_os = "linux")]
         container_engine,
+        #[cfg(target_os = "linux")]
+        from_container.as_ref(),
         std::sync::Arc::new(move |conn| {
             let _ = api::serve(conn, engine.clone(), who.clone());
         }),
     );
+}
+
+/// How the host's own socket tells a container's connections apart, and what
+/// serves them instead.
+#[cfg(target_os = "linux")]
+struct FromContainer {
+    is: Box<dyn Fn(&UnixStream) -> bool>,
+    cap: std::sync::Arc<ConnCap>,
+    serve: std::sync::Arc<dyn Fn(UnixStream) + Send + Sync>,
+}
+
+/// Who is at the other end of a connection on the host's own socket, by the
+/// cgroup of the process that made it, as cri.sock tells them apart. One
+/// whose credentials cannot be read is taken for a container.
+#[cfg(target_os = "linux")]
+fn host_socket_caller(conn: &UnixStream, engine: &engine::Engine) -> caller::Caller {
+    let Ok(peer) = peer::of(std::os::fd::AsFd::as_fd(conn)) else { return caller::Caller::Container };
+    let cgroup = peer.pid.and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok());
+    caller::on_host_socket(peer.pid, cgroup.as_deref(), |cg| {
+        caller::in_container(cg, |id| engine.with_id(id, |_| ()).is_ok()) || containerd::in_registered_cgroup(cg)
+    })
 }
 
 /// Maximum concurrent open client connections from host or WSL callers, kept
@@ -774,6 +815,8 @@ fn serve_each_with(
         gate,
         #[cfg(target_os = "linux")]
         None,
+        #[cfg(target_os = "linux")]
+        None,
         serve,
     );
 }
@@ -783,10 +826,17 @@ fn serve_each_inner(
     cap: &std::sync::Arc<ConnCap>,
     #[cfg(target_os = "linux")] gate: &Option<std::sync::Arc<access::Gate>>,
     #[cfg(target_os = "linux")] container_engine: Option<std::sync::Arc<engine::Engine>>,
+    #[cfg(target_os = "linux")] from_container: Option<&FromContainer>,
     serve: std::sync::Arc<dyn Fn(UnixStream) + Send + Sync>,
 ) {
     for conn in listener.incoming() {
         let Ok(conn) = conn else { continue };
+        // Told apart here, before the process at the other end can be gone.
+        #[cfg(target_os = "linux")]
+        let (cap, serve) = match from_container {
+            Some(c) if (c.is)(&conn) => (&c.cap, &c.serve),
+            _ => (cap, &serve),
+        };
         let Some(permit) = cap.try_acquire() else {
             cap.warn_full();
             drop(conn);

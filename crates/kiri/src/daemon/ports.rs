@@ -5774,7 +5774,7 @@ fn flush_nonblock(fd: std::os::fd::RawFd, buf: &mut VecDeque<u8>, chunk_cap: usi
 /// or EOF) and any buffered response drains (or stalls past `TCP_STALL`),
 /// both directions of `guest` are shut down (`SHUT_RDWR`) so a half-open
 /// guest connection can never leave a relay blocked or pin a container permit.
-fn relay_engine_api(
+pub(super) fn relay_engine_api(
     guest: &OwnedFd,
     serve: impl FnOnce(std::os::unix::net::UnixStream) + Send + 'static,
 ) -> io::Result<()> {
