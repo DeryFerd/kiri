@@ -31,7 +31,7 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-/// WSL → Windows: a connection to the proxy or host-gateway on the port in the data (u16 BE).
+/// WSL → Windows: a connection to an explicitly requested proxy (u16 BE).
 pub const OPEN: u8 = 1;
 pub const DATA: u8 = 2;
 /// No more data from this side (a half-close).
@@ -45,7 +45,11 @@ pub const LISTEN: u8 = 6;
 pub const LISTENING: u8 = 7;
 /// Windows → WSL: start the dynamic `192.168.65.254` catch-all host-gateway
 /// listener (empty data, or 4-byte IPv4 override).
-pub const LISTEN_HOST: u8 = 8;
+/// Kind 8 used unqualified OPEN frames. A mixed-version pair must leave
+/// dynamic forwarding off, even if the target is also a configured proxy.
+pub const LISTEN_HOST: u8 = 10;
+/// WSL → Windows: target port and a fresh daemon policy for this connection.
+const OPEN_HOST: u8 = 11;
 /// WSL → Windows: the distro's catch-all host-gateway port (u16 BE), or 0
 /// when it could not listen or configure nftables.
 pub const LISTENING_HOST: u8 = 9;
@@ -708,6 +712,57 @@ impl Drop for HostGateway {
     }
 }
 
+/// The daemon, WSL listener and Windows dialer are separate processes.
+/// Carry the current decision inputs on each dynamic OPEN, so a cached
+/// setting cannot outlive a port move, step-aside, reclaim or daemon exit.
+#[derive(Clone, Copy, Debug)]
+struct HostPolicy {
+    loopback: bool,
+    serving: [u16; 2],
+}
+
+impl HostPolicy {
+    fn from_report(report: &serde_json::Value) -> Option<Self> {
+        let active = |key: &str| {
+            let r = &report[key];
+            let p = u16::try_from(r["port"].as_u64()?).ok().filter(|&p| p != 0)?;
+            Some(if r["serving"].as_bool()? { p } else { 0 })
+        };
+        Some(Self { loopback: report["host_loopback"].as_bool()?, serving: [active("http")?, active("https")?] })
+    }
+
+    fn allows(self, port: u16) -> bool {
+        self.loopback && port != 0 && port != 53 && !self.serving.contains(&port)
+    }
+
+    fn frame(self, port: u16) -> [u8; 7] {
+        let [a, b] = port.to_be_bytes();
+        let [c, d] = self.serving[0].to_be_bytes();
+        let [e, f] = self.serving[1].to_be_bytes();
+        [a, b, u8::from(self.loopback), c, d, e, f]
+    }
+}
+
+fn open_target(kind: u8, data: &[u8], proxy: impl Fn(u16) -> bool, host_listening: bool) -> Option<u16> {
+    let port = port_of(data, 0)?;
+    match kind {
+        OPEN if data.len() == 2 && port != 0 && proxy(port) => Some(port),
+        OPEN_HOST if host_listening && data.len() == 7 => {
+            let policy = HostPolicy { loopback: data[2] == 1, serving: [port_of(data, 3)?, port_of(data, 5)?] };
+            policy.allows(port).then_some(port)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn current_policy() -> Option<HostPolicy> {
+    // Use the daemon's service socket, never a Docker context supplied by a client.
+    let sock = std::path::Path::new(crate::client::SERVICE_SOCKET);
+    let report = crate::client::get_background_at_timeout(sock, "/kiri/domains", Duration::from_secs(2)).ok()?;
+    HostPolicy::from_report(&report)
+}
+
 /// Checks whether `SO_ORIGINAL_DST` returned a valid host-gateway target port
 /// destined to `host_addr` (non-zero and not TCP port 53).
 fn host_gateway_target(dst_ip: [u8; 4], dst_port: u16, host_addr: [u8; 4]) -> Option<u16> {
@@ -791,17 +846,22 @@ fn start_host_gateway(addr: [u8; 4], conns: &Arc<Conns>, out: &Out, next: &Arc<A
                 let _ = s.shutdown(Shutdown::Both);
                 continue;
             };
-            let id = next.fetch_add(1, Ordering::SeqCst);
-            let Some(rx) = conns.open(id) else {
-                let _ = s.shutdown(Shutdown::Both);
-                return;
-            };
-            if send(&out, OPEN, id, &target.to_be_bytes()).is_err() {
-                conns.close(id);
-                let _ = s.shutdown(Shutdown::Both);
+            if conns.state().closed {
                 return;
             }
-            attach(&conns, &out, id, rx, s);
+            // A busy daemon must not stall accepts. On a failed lookup or
+            // thread spawn, dropping this socket denies only this connection.
+            let (conns, out) = (conns.clone(), out.clone());
+            let id = next.fetch_add(1, Ordering::SeqCst);
+            let _ = std::thread::Builder::new().name("kiri-hostrelay-policy".into()).spawn(move || {
+                let Some(policy) = current_policy().filter(|p| p.allows(target)) else { return };
+                let Some(rx) = conns.open(id) else { return };
+                if send(&out, OPEN_HOST, id, &policy.frame(target)).is_err() {
+                    conns.close(id);
+                    return;
+                }
+                attach(&conns, &out, id, rx, s);
+            });
         }
     }) {
         release_host_gateway(
@@ -1163,13 +1223,14 @@ pub fn dial_side_with_host(
     listening: impl Fn(u16, u16),
     listening_host: impl Fn(u16),
 ) -> io::Result<()> {
+    let mut host_listening = false;
     let conns = Arc::new(Conns::default());
     let _close = CloseAll(conns.clone());
     let mut r = BufReader::with_capacity(CHUNK, input);
     while let Some((kind, id, data)) = read_frame(&mut r)? {
         match kind {
-            OPEN => {
-                let target = port_of(&data, 0).filter(|&p| p != 0 && allowed(p));
+            OPEN | OPEN_HOST => {
+                let target = open_target(kind, &data, &allowed, host_listening);
                 let Some(target) = target else {
                     send(out, CLOSE, id, &[])?;
                     continue;
@@ -1196,6 +1257,7 @@ pub fn dial_side_with_host(
             }
             LISTENING_HOST => {
                 if let Some(local) = port_of(&data, 0) {
+                    host_listening = local != 0;
                     listening_host(local);
                 }
             }
@@ -1675,11 +1737,53 @@ mod tests {
     #[test]
     fn host_gateway_target_validates_ip_and_port() {
         assert_eq!(host_gateway_target(WSL_HOST_ADDR, 17433, WSL_HOST_ADDR), Some(17433));
-        assert_eq!(host_gateway_target(WSL_HOST_ADDR, 80, WSL_HOST_ADDR), Some(80));
         assert_eq!(host_gateway_target(WSL_HOST_ADDR, 0, WSL_HOST_ADDR), None, "port 0 rejected");
         assert_eq!(host_gateway_target(WSL_HOST_ADDR, 53, WSL_HOST_ADDR), None, "DNS port 53 excluded");
         assert_eq!(host_gateway_target([172, 17, 0, 1], 17433, WSL_HOST_ADDR), None, "wrong IP rejected");
         assert_eq!(host_gateway_target([127, 0, 0, 1], 17433, WSL_HOST_ADDR), None, "loopback rejected");
+    }
+
+    #[test]
+    fn hostrelay_policy_lookup_times_out_on_a_silent_daemon() {
+        use std::os::unix::net::UnixListener;
+        let sock = std::env::temp_dir().join(format!("kiri-policy-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&sock).unwrap();
+        let start = std::time::Instant::now();
+        let result = crate::client::get_background_at_timeout(&sock, "/kiri/domains", Duration::from_millis(100));
+        drop(listener);
+        std::fs::remove_file(sock).unwrap();
+        assert!(matches!(result, Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)));
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn dynamic_host_opens_require_live_policy_independent_of_proxy_ports() {
+        let mut report = serde_json::json!({
+            "http": {"port": 80, "serving": true},
+            "https": {"port": 443, "serving": true},
+            "host_loopback": true,
+        });
+        let dynamic = |v: &serde_json::Value, port| {
+            let p = HostPolicy::from_report(v)?;
+            open_target(OPEN_HOST, &p.frame(port), |_| true, true)
+        };
+        assert_eq!(dynamic(&report, 80), None);
+        assert_eq!(dynamic(&report, 443), None);
+        assert_eq!(dynamic(&report, 17433), Some(17433));
+        report["http"]["port"] = 17433.into();
+        assert_eq!(dynamic(&report, 80), Some(80));
+        assert_eq!(dynamic(&report, 17433), None);
+        report["http"]["serving"] = false.into();
+        assert_eq!(dynamic(&report, 17433), Some(17433));
+        report["http"]["serving"] = true.into();
+        assert_eq!(dynamic(&report, 17433), None);
+        report["host_loopback"] = false.into();
+        assert_eq!(dynamic(&report, 8080), None);
+        report["host_loopback"] = serde_json::Value::Null;
+        assert_eq!(dynamic(&report, 8080), None);
+        assert_eq!(open_target(OPEN_HOST, &8080u16.to_be_bytes(), |_| true, true), None);
+        assert_eq!(open_target(OPEN, &8080u16.to_be_bytes(), |p| p == 8080, false), Some(8080));
+        assert_eq!(open_target(OPEN, &8081u16.to_be_bytes(), |p| p == 8080, true), None);
     }
 
     #[test]
@@ -1708,24 +1812,24 @@ mod tests {
         let got_host = Arc::new(std::sync::atomic::AtomicU16::new(0));
         let gh = got_host.clone();
         let h = std::thread::spawn(move || {
-            dial_side_with_host(in_rx, &o, |_| true, |_, _| {}, move |p| gh.store(p, Ordering::SeqCst))
+            dial_side_with_host(in_rx, &o, |_| false, |_, _| {}, move |p| gh.store(p, Ordering::SeqCst))
         });
 
         // LISTENING_HOST delivers the reported relay port.
         send(&in_out, LISTENING_HOST, 0, &41234u16.to_be_bytes()).unwrap();
-        // Port 0 is always refused even when `allowed` returns true.
-        send(&in_out, OPEN, 1, &0u16.to_be_bytes()).unwrap();
+        let policy = HostPolicy { loopback: true, serving: [80, 443] };
+        send(&in_out, OPEN_HOST, 1, &policy.frame(0)).unwrap();
         assert_eq!(read_frame(&mut out_rx).unwrap(), Some((CLOSE, 1, vec![])));
         assert_eq!(got_host.load(Ordering::SeqCst), 41234);
 
         // IPv4 loopback server reachable dynamically without prior LISTEN.
-        send(&in_out, OPEN, 2, &port4.to_be_bytes()).unwrap();
+        send(&in_out, OPEN_HOST, 2, &policy.frame(port4)).unwrap();
         assert_eq!(read_frame(&mut out_rx).unwrap(), Some((DATA, 2, b"v4-ok".to_vec())));
         assert_eq!(read_frame(&mut out_rx).unwrap(), Some((EOF, 2, vec![])));
 
         // IPv6-only loopback server reachable via ConnectionRefused fallback.
         if let Some(p6) = port6 {
-            send(&in_out, OPEN, 3, &p6.to_be_bytes()).unwrap();
+            send(&in_out, OPEN_HOST, 3, &policy.frame(p6)).unwrap();
             assert_eq!(read_frame(&mut out_rx).unwrap(), Some((DATA, 3, b"v6-ok".to_vec())));
             assert_eq!(read_frame(&mut out_rx).unwrap(), Some((EOF, 3, vec![])));
         }

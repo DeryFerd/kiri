@@ -2839,7 +2839,7 @@ fn current_vm_subnets() -> Vec<([u8; 4], u8)> {
 
 /// Whether the host egress dialer may connect to `ip:port` now, given the VM
 /// NAT subnets learned so far.
-fn egress_target_allowed(ip: std::net::Ipv4Addr, port: u16) -> bool {
+pub(super) fn egress_target_allowed(ip: std::net::Ipv4Addr, port: u16) -> bool {
     egress_allowed(ip, port, &current_vm_subnets())
 }
 

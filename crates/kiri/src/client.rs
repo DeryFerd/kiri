@@ -345,7 +345,11 @@ pub(crate) fn request_to(sock: &Path, method: &str, path: &str, body: Option<&Va
 
 #[cfg(unix)]
 fn send_to(sock: &Path, method: &str, path: &str, body: Option<&Value>, extra: &str) -> io::Result<Response> {
-    let mut s = connect_to(sock, Some(Duration::from_secs(120)))?;
+    send_on(connect_to(sock, Some(Duration::from_secs(120)))?, method, path, body, extra)
+}
+
+#[cfg(unix)]
+fn send_on(mut s: UnixStream, method: &str, path: &str, body: Option<&Value>, extra: &str) -> io::Result<Response> {
     let payload = body.map(Value::to_string).unwrap_or_default();
     // The window's action this is part of, for the engine's log lines.
     let op = op_header();
@@ -554,7 +558,14 @@ pub(crate) fn probe_socket(sock: &Path) -> io::Result<()> {
 
 #[cfg(unix)]
 pub(crate) fn get_background_at(sock: &Path, path: &str) -> io::Result<Value> {
-    let r = send_to(sock, "GET", path, None, "X-Kiri-Background: 1\r\n")?;
+    get_background_at_timeout(sock, path, Duration::from_secs(120))
+}
+
+#[cfg(unix)]
+pub(crate) fn get_background_at_timeout(sock: &Path, path: &str, timeout: Duration) -> io::Result<Value> {
+    let s = connect_to(sock, Some(timeout))?;
+    s.set_write_timeout(Some(timeout))?;
+    let r = send_on(s, "GET", path, None, "X-Kiri-Background: 1\r\n")?;
     if !r.ok() {
         return Err(io::Error::other(r.error()));
     }

@@ -541,7 +541,7 @@ pub fn ureq_proxy(chosen: ProxyChoice) -> Option<Option<ureq::Proxy>> {
 /// When no [`ProxySource`] is installed (`chosen` is `None`) and `ureq` picks
 /// up `socks5://` / `socks://` from environment variables, rebuilds the proxy
 /// with `resolve_target(false)` so hostnames resolve on the SOCKS5 server.
-fn env_socks_proxy_remote_dns() -> Option<ureq::Proxy> {
+pub fn env_socks_proxy_remote_dns() -> Option<ureq::Proxy> {
     let parsed = ureq::Proxy::try_from_env()?;
     if parsed.protocol() != ureq::ProxyProtocol::Socks5 {
         return None;

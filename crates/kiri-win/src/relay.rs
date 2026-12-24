@@ -51,9 +51,6 @@ struct Relay {
     child: Arc<Mutex<Option<Child>>>,
     distro: Option<String>,
     kiri: String,
-    /// Dynamic host-gateway forwarding (`host.docker.internal` -> any non-zero
-    /// Windows loopback port).
-    host_enabled: AtomicBool,
     /// Catch-all relay port reported by WSL (`LISTENING_HOST`), or 0.
     host_port: AtomicU16,
     /// Static proxy ports requested via `LISTEN`.
@@ -156,7 +153,6 @@ fn start(distro: Option<String>, kiri: String) -> io::Result<Arc<Relay>> {
         child: child_slot.clone(),
         distro,
         kiri,
-        host_enabled: AtomicBool::new(true),
         host_port: AtomicU16::new(0),
         allowed: Mutex::new(HashSet::new()),
         ports: Mutex::new(HashMap::new()),
@@ -172,7 +168,9 @@ fn start(distro: Option<String>, kiri: String) -> io::Result<Arc<Relay>> {
         let end = hostrelay::dial_side_with_host(
             output,
             &r.out,
-            move |port| port != 0 && (a.host_enabled.load(Ordering::SeqCst) || lock(&a.allowed).contains(&port)),
+            // Only explicit proxy OPENs consult this set. OPEN_HOST carries
+            // the live daemon policy checked separately by the shared dialer.
+            move |port| lock(&a.allowed).contains(&port),
             move |target, local| {
                 lock(&p.ports).insert(target, local);
                 p.changed.notify_all();

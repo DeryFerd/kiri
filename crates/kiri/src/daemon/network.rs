@@ -1027,6 +1027,13 @@ impl Networks {
         self.list.iter().any(|n| n.name == name && !n.used.is_empty())
     }
 
+    /// All bridge prefixes reachable from the daemon's network namespace on Linux.
+    pub fn all_bridge_subnets(&self) -> impl Iterator<Item = (std::net::IpAddr, u8)> + '_ {
+        self.list.iter().filter(|n| !n.bridge.is_empty()).flat_map(|n| {
+            std::iter::once((n.subnet.into(), n.prefix)).chain(n.v6.as_ref().map(|v| (v.subnet.into(), v.prefix)))
+        })
+    }
+
     /// IPv4 subnets of every `--internal` bridge network.
     pub fn internal_subnets(&self) -> Vec<([u8; 4], u8)> {
         self.list

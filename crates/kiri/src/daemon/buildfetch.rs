@@ -10,7 +10,11 @@
 //! and time.
 
 use std::io::{self, Write};
+use std::net::SocketAddr;
 use std::time::Duration;
+
+use ureq::unversioned::resolver::ResolvedSocketAddrs;
+use ureq::unversioned::transport::{ConnectionDetails, NextTimeout};
 
 use crate::forge_rpc::{CANCELED, Cancel, Error, HttpReply};
 
@@ -27,13 +31,13 @@ const MAX_REDIRECTS: u32 = 10;
 /// An agent for one request of a build: its connections are made by
 /// [`Tcp`], so the build's cancel ends a connect, and closes a connection
 /// at once (`while_not_cancelled` shuts it down; dropped, it is reset).
-fn agent_with(url: &str, bounds: Bounds, cancel: &Cancel) -> ureq::Agent {
-    use ureq::unversioned::transport::{ConnectProxyConnector, Connector as _, RustlsConnector};
+fn agent_with(policy: &Policy, url: &str, bounds: Bounds, cancel: &Cancel) -> ureq::Agent {
+    use ureq::unversioned::transport::{Connector as _, RustlsConnector};
     let mut cfg = ureq::Agent::config_builder()
         // Any status is the core's to judge (`invalid response status N`).
         .http_status_as_error(false)
         // Redirects are followed by hand in `fetch`, so each hop is checked
-        // against `KIRI_HOST_LOOPBACK` before anything is dialled. A URL's
+        // against the destination policy before anything is dialled. A URL's
         // own password is sent again only where its user is kept (a relative
         // Location), as Go's client does under BuildKit.
         .max_redirects(0)
@@ -52,18 +56,18 @@ fn agent_with(url: &str, bounds: Bounds, cancel: &Cancel) -> ureq::Agent {
         && ureq::Proxy::try_from_env().is_some_and(|p| p.is_no_proxy(u))
     {
         cfg = cfg.proxy(None);
+    } else if let Some(proxy) = kiri_image::registry::env_socks_proxy_remote_dns() {
+        // Defer SOCKS5 DNS to the guarded connector, as for SOCKS5h.
+        cfg = cfg.proxy(Some(proxy));
     }
-    let guard = !super::ports::host_loopback();
     let config = cfg.build();
     // ureq's own chain (a CONNECT or SOCKS5 proxy, TCP, TLS), with the TCP step ours.
     let connector = ()
-        .chain(GuardedConnectProxy { cancel: cancel.clone(), guard })
-        .chain(ConnectProxyConnector::default())
-        .chain(Socks5 { cancel: cancel.clone(), guard })
+        .chain(GuardedConnectProxy { cancel: cancel.clone(), policy: policy.clone() })
+        .chain(Socks5 { cancel: cancel.clone(), policy: policy.clone() })
         .chain(Tcp { cancel: cancel.clone() })
         .chain(RustlsConnector::default());
-    let resolver = Policy { host_names: cfg!(target_os = "macos"), guard };
-    ureq::Agent::with_parts(config, connector, resolver)
+    ureq::Agent::with_parts(config, connector, policy.clone())
 }
 
 fn canceled() -> io::Error {
@@ -174,27 +178,22 @@ impl ureq::unversioned::transport::Transport for TunnelTransport {
     }
 }
 
-/// HTTP/HTTPS CONNECT proxy connector active when `KIRI_HOST_LOOPBACK=off`.
-/// Resolves and checks the target address locally within the request's timeout
-/// and cancel scope, then sends `CONNECT <checked-ip>:<port>` so neither plain
-/// HTTP nor HTTPS requests can be re-resolved to loopback by the proxy while
-/// preserving `details.uri`'s hostname for `Host`, SNI, and TLS verification.
+/// HTTP/HTTPS CONNECT proxy connector for build destinations.
+/// CONNECT uses the checked target while the original URI still supplies
+/// Host, SNI and the name for certificate verification.
 #[derive(Debug)]
 struct GuardedConnectProxy {
     cancel: Cancel,
-    guard: bool,
+    policy: Policy,
 }
 
 impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Connector<In> for GuardedConnectProxy {
     type Out = ureq::unversioned::transport::Either<In, Box<dyn ureq::unversioned::transport::Transport>>;
 
     fn connect(&self, details: &ureq::unversioned::transport::ConnectionDetails, chained: Option<In>) -> Result<Option<Self::Out>, ureq::Error> {
-        use ureq::unversioned::transport::{ConnectionDetails, Either, RustlsConnector, Transport, TransportAdapter};
+        use ureq::unversioned::transport::Either;
         if let Some(t) = chained {
             return Ok(Some(Either::A(t)));
-        }
-        if !self.guard {
-            return Ok(None);
         }
         let Some(proxy) = details.config.proxy() else {
             return Ok(None);
@@ -205,9 +204,29 @@ impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::
         if proxy.is_no_proxy(details.uri) {
             return Ok(None);
         }
-        let checked = resolve_checked_target(details.uri, details.config, remaining_timeout(details)?, details.resolver)?;
-        let proxy_addrs = details.resolver.resolve(proxy.uri(), details.config, remaining_timeout(details)?)?;
-        let mut transport: Box<dyn Transport> = Box::new(dial_addrs(details, &proxy_addrs, remaining_timeout(details)?, &self.cancel)?);
+        let tunnel = try_proxy_targets(&self.policy, details, &self.cancel, |target| {
+            let proxy_addrs = details.resolver.resolve(proxy.uri(), details.config, remaining_timeout(details)?)?;
+            let conn = dial_proxy(details, &proxy_addrs, target, remaining_timeout(details)?, &self.cancel)?;
+            let authority = match target {
+                Some(addr) => addr.to_string(),
+                None => format!("{}:{}", details.uri.host().ok_or(ureq::Error::HostNotFound)?, target_port(details.uri)),
+            };
+            Self::tunnel(details, proxy, proxy_addrs, conn, &authority)
+        })?;
+        Ok(Some(Either::B(Box::new(tunnel))))
+    }
+}
+
+impl GuardedConnectProxy {
+    fn tunnel(
+        details: &ConnectionDetails,
+        proxy: &ureq::Proxy,
+        proxy_addrs: ResolvedSocketAddrs,
+        conn: Conn,
+        target_host_port: &str,
+    ) -> Result<TunnelTransport, ureq::Error> {
+        use ureq::unversioned::transport::{Connector as _, RustlsConnector, Transport, TransportAdapter};
+        let mut transport: Box<dyn Transport> = Box::new(conn);
         if proxy.protocol() == ureq::ProxyProtocol::Https {
             let proxy_details = ConnectionDetails {
                 uri: proxy.uri(),
@@ -227,10 +246,6 @@ impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::
                 None => return Err(ureq::Error::ConnectProxyFailed("TLS connector skipped HTTPS proxy".to_owned())),
             };
         }
-        let target_host_port = match checked {
-            std::net::SocketAddr::V4(a) => format!("{}:{}", a.ip(), a.port()),
-            std::net::SocketAddr::V6(a) => format!("[{}]:{}", a.ip(), a.port()),
-        };
         let mut w = TransportAdapter::new(transport, details.current_time.clone());
         w.set_timeout(remaining_timeout(details)?);
         let mut req = format!(
@@ -271,39 +286,31 @@ impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::
             }
         };
         transport.buffers().input_consume(used);
-        Ok(Some(Either::B(Box::new(TunnelTransport(transport)))))
+        Ok(TunnelTransport(transport))
     }
 }
 
 #[derive(Debug)]
 struct Socks5 {
     cancel: Cancel,
-    guard: bool,
+    policy: Policy,
 }
 
 impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Connector<In> for Socks5 {
     type Out = ureq::unversioned::transport::Either<In, Conn>;
 
     fn connect(&self, details: &ureq::unversioned::transport::ConnectionDetails, chained: Option<In>) -> Result<Option<Self::Out>, ureq::Error> {
-        let cancel = &self.cancel;
-        let target_override = if self.guard && chained.is_none() {
-            if let Some(proxy) = details.config.proxy()
-                && matches!(
-                    proxy.protocol(),
-                    ureq::ProxyProtocol::Socks5 | ureq::ProxyProtocol::Socks5h
-                )
-                && !proxy.is_no_proxy(details.uri)
-            {
-                Some(resolve_checked_target(details.uri, details.config, remaining_timeout(details)?, details.resolver)?)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        kiri_image::socks5_connect_target_with(details, chained, target_override, |addrs, timeout| {
-            dial_addrs(details, addrs, timeout, cancel)
-        })
+        if chained.is_none() && let Some(proxy) = details.config.proxy()
+            && matches!(proxy.protocol(), ureq::ProxyProtocol::Socks5 | ureq::ProxyProtocol::Socks5h)
+            && !proxy.is_no_proxy(details.uri)
+        {
+            return try_proxy_targets(&self.policy, details, &self.cancel, |target| {
+                kiri_image::socks5_connect_target_with(details, None, target, |addrs, timeout| {
+                    dial_proxy(details, addrs, target, timeout, &self.cancel)
+                })
+            });
+        }
+        kiri_image::socks5_connect_with(details, chained, |addrs, timeout| dial_addrs(details, addrs, timeout, &self.cancel))
     }
 }
 
@@ -548,80 +555,108 @@ impl Drop for Conn {
 /// container's /etc/hosts, the guest's DNS answers them for build steps).
 const HOST_NAMES: [&str; 3] = ["host.docker.internal", "host.kiri.internal", "gateway.docker.internal"];
 
-/// Resolves a build fetch's destination with two policies:
-///
-/// * `host_names`: on a Mac `HOST_NAMES` lead to the Mac's own loopback,
-///   through the VM's relay (ports.rs host_bound), and this daemon runs on
-///   the Mac: it reaches the same place at 127.0.0.1. So the native
-///   `ADD <url>` fetched here finds what a step's `curl` or the fallback
-///   BuildKit's ADD finds, with no line for the name in the Mac's /etc/hosts.
-///   Any other name is the system's to resolve.
-/// * `guard`: with `KIRI_HOST_LOOPBACK=off`, a fetch must not reach the
-///   host's loopback, unspecified or link-local addresses, whether named
-///   directly, through one of `HOST_NAMES`, or by a name that resolves to
-///   one. The daemon's own configured proxy is still dialled.
-#[derive(Debug)]
-struct Policy {
-    host_names: bool,
-    guard: bool,
+/// Check destination names before DNS and every address returned locally.
+/// Only the configured proxy transport is exempt from destination checks.
+#[derive(Clone, Debug)]
+pub(super) struct Policy {
+    loopback: bool,
+    // Linux (including WSL) can reach the live bridges directly. On macOS
+    // those networks are in the guest and may overlap ordinary LAN addresses.
+    bridges: Option<std::sync::Arc<super::engine::Engine>>,
+    routes: fn(u16) -> bool,
+}
+
+impl Policy {
+    pub(super) fn for_engine(engine: &std::sync::Arc<super::engine::Engine>) -> Self {
+        Self {
+            loopback: super::ports::host_loopback(),
+            bridges: cfg!(target_os = "linux").then(|| engine.clone()),
+            routes: super::domains::routes,
+        }
+    }
+
+    fn refused_destination(&self, uri: &ureq::http::Uri) -> Option<String> {
+        let host = uri.authority()?.host();
+        let port = target_port(uri);
+        let bare = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
+        let literal = bare.split('%').next()?;
+        let ip = if loopback_name(bare) {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        } else {
+            literal.parse().ok().or_else(|| parse_legacy_ipv4(literal).map(Into::into))?
+        };
+        self.refusal(ip, port)
+    }
+
+    fn check_addr(&self, addr: &std::net::SocketAddr) -> Result<(), ureq::Error> {
+        match self.refusal(addr.ip(), addr.port()) {
+            Some(why) => Err(ureq::Error::Io(io::Error::new(io::ErrorKind::PermissionDenied, why))),
+            None => Ok(()),
+        }
+    }
+
+    fn refusal(&self, ip: std::net::IpAddr, port: u16) -> Option<String> {
+        use std::net::IpAddr;
+        let bridge = self.bridges.as_ref().is_some_and(|engine| {
+            engine.lock_net().all_bridge_subnets().any(|(net, prefix)| match (net, ip) {
+                (IpAddr::V4(net), IpAddr::V4(ip)) => super::network::in_subnet(ip.octets(), net.octets(), prefix),
+                (IpAddr::V6(net), IpAddr::V6(ip)) => super::network::in_subnet6(ip.octets(), net.octets(), prefix),
+                _ => false,
+            })
+        });
+        let blocked = if bridge || port == 0 {
+            true
+        } else if ip.is_loopback() {
+            !self.loopback || (self.routes)(port)
+        } else {
+            match ip {
+                IpAddr::V4(v4) => v4.octets() == crate::hostrelay::WSL_HOST_ADDR || !super::ports::egress_target_allowed(v4, port),
+                IpAddr::V6(v6) => {
+                    // RFC 6052: a /48 skips the reserved octet at bit 64.
+                    // The RFC 8215 allocation also contains /96 subprefixes.
+                    let bytes = v6.octets();
+                    let embedded = match v6.segments() {
+                        [0x64, 0xff9b, 1, _, _, _, 0, 0] => Some([bytes[6], bytes[7], bytes[9], bytes[10]].into()),
+                        [0x64, 0xff9b, 0, 0, 0, 0, ..] | [0x64, 0xff9b, 1, ..] => Some([bytes[12], bytes[13], bytes[14], bytes[15]].into()),
+                        _ => v6.to_ipv4(),
+                    };
+                    if let Some(v4) = embedded {
+                        return self.refusal(IpAddr::V4(v4), port);
+                    }
+                    v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local()
+                        || v6.segments() == [0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254] // AWS IMDS
+                }
+            }
+        };
+        blocked.then(|| {
+            let mode = if self.loopback { "" } else { " (KIRI_HOST_LOOPBACK is off)" };
+            format!("refused build destination {}{mode}", std::net::SocketAddr::new(ip, port))
+        })
+    }
 }
 
 impl ureq::unversioned::resolver::Resolver for Policy {
     fn resolve(&self, uri: &ureq::http::Uri, config: &ureq::config::Config, timeout: ureq::unversioned::transport::NextTimeout) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
-        let proxy = is_proxy_uri(uri, config);
-        if self.guard && !proxy && let Some(why) = refused_destination(uri) {
+        // Only the exact proxy URI borrowed by the connector is trusted.
+        // A build can supply a destination with the same spelling.
+        let proxy = config.proxy().is_some_and(|p| std::ptr::eq(p.uri(), uri));
+        if !proxy && let Some(why) = self.refused_destination(uri) {
             return Err(ureq::Error::Io(io::Error::new(io::ErrorKind::PermissionDenied, why)));
         }
-        if self.host_names && let Some(addr) = host_name_addr(uri) {
+        let addrs = if cfg!(target_os = "macos") && let Some(addr) = host_name_addr(uri) {
             let mut out = self.empty();
             out.push(addr);
-            return Ok(out);
-        }
-        let addrs = ureq::unversioned::resolver::DefaultResolver::default().resolve(uri, config, timeout)?;
-        if self.guard && !proxy {
+            out
+        } else {
+            ureq::unversioned::resolver::DefaultResolver::default().resolve(uri, config, timeout)?
+        };
+        if !proxy {
             for addr in &addrs {
-                if refused_ip(addr.ip()) {
-                    return Err(ureq::Error::Io(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!("refused {}: KIRI_HOST_LOOPBACK is off", addr.ip()),
-                    )));
-                }
+                self.check_addr(addr)?;
             }
         }
         Ok(addrs)
     }
-}
-
-/// Whether `uri` is the daemon's own configured proxy (which may listen on
-/// the host's loopback, as the daemon's settings say), not a destination a
-/// build chose.
-fn is_proxy_uri(uri: &ureq::http::Uri, config: &ureq::config::Config) -> bool {
-    config.proxy().is_some_and(|p| p.uri() == uri)
-}
-
-/// Why `uri` is refused with `KIRI_HOST_LOOPBACK=off`, if it is: a name that
-/// reaches this computer's loopback, or an address that is loopback,
-/// unspecified, link-local (cloud metadata), multicast or broadcast, including
-/// legacy `inet_aton` IPv4 forms (`127.1`, `2130706433`, `0177.0.0.1`), IPv6
-/// zone-scoped literals, and NAT64 (`64:ff9b::/96`).
-fn refused_destination(uri: &ureq::http::Uri) -> Option<String> {
-    let host = uri.authority()?.host();
-    let bare = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
-    if loopback_name(bare) {
-        return Some(format!("{bare} leads to this computer's loopback and KIRI_HOST_LOOPBACK is off"));
-    }
-    let no_zone = bare.split('%').next().unwrap_or(bare);
-    if let Ok(ip) = no_zone.parse::<std::net::IpAddr>()
-        && refused_ip(ip)
-    {
-        return Some(format!("{ip} is a local or link-local address and KIRI_HOST_LOOPBACK is off"));
-    }
-    if let Some(v4) = parse_legacy_ipv4(no_zone)
-        && refused_ip(std::net::IpAddr::V4(v4))
-    {
-        return Some(format!("{v4} is a local or link-local address and KIRI_HOST_LOOPBACK is off"));
-    }
-    None
 }
 
 /// Parses POSIX `inet_aton` legacy IPv4 forms (`127.1`, `127.0.1`,
@@ -684,43 +719,68 @@ fn parse_legacy_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
     Some(std::net::Ipv4Addr::from(raw))
 }
 
-/// Resolves `uri` locally through `resolver` (honouring `timeout`) and checks
-/// every returned IP against [`refused_ip`] before forwarding a request
-/// through an HTTP/HTTPS CONNECT or SOCKS5/SOCKS5h proxy while
-/// `KIRI_HOST_LOOPBACK=off`. Fails closed if the host cannot be resolved.
-fn resolve_checked_target(
-    uri: &ureq::http::Uri,
-    config: &ureq::config::Config,
-    timeout: ureq::unversioned::transport::NextTimeout,
-    resolver: &dyn ureq::unversioned::resolver::Resolver,
-) -> Result<std::net::SocketAddr, ureq::Error> {
-    if let Some(why) = refused_destination(uri) {
-        return Err(ureq::Error::Io(io::Error::new(io::ErrorKind::PermissionDenied, why)));
+fn target_port(uri: &ureq::http::Uri) -> u16 {
+    uri.port_u16().unwrap_or(if uri.scheme_str() == Some("https") { 443 } else { 80 })
+}
+
+/// Check the entire DNS answer before attempting any tunnel. A failed
+/// CONNECT can try another family, but never fall back to a hostname once
+/// we have addresses. No HTTP request has been sent at this point.
+fn try_proxy_targets<T>(
+    policy: &Policy,
+    details: &ConnectionDetails,
+    cancel: &Cancel,
+    mut tunnel: impl FnMut(Option<SocketAddr>) -> Result<T, ureq::Error>,
+) -> Result<T, ureq::Error> {
+    let uri = details.uri;
+    if let Some(why) = policy.refused_destination(uri) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, why).into());
     }
-    let host = uri.authority().map(|a| a.host()).unwrap_or_default();
-    let addrs = resolver.resolve(uri, config, timeout).map_err(|e| match e {
-        ureq::Error::Timeout(r) => ureq::Error::Timeout(r),
-        other if other.to_string().contains("KIRI_HOST_LOOPBACK") => other,
-        other => ureq::Error::Io(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("cannot verify proxied destination {host} while KIRI_HOST_LOOPBACK is off: {other}"),
-        )),
-    })?;
-    if addrs.is_empty() {
-        return Err(ureq::Error::Io(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("cannot verify proxied destination {host} while KIRI_HOST_LOOPBACK is off: no addresses"),
-        )));
-    }
+    let host = uri.host().unwrap_or_default();
+    let addrs = match details.resolver.resolve(uri, details.config, remaining_timeout(details)?) {
+        Ok(addrs) => addrs,
+        Err(ureq::Error::HostNotFound) => details.resolver.empty(),
+        // System getaddrinfo failures arrive as I/O errors. Policy refusals
+        // and timeouts must never grant permission to ask a remote proxy.
+        Err(ureq::Error::Io(e)) if e.kind() != io::ErrorKind::PermissionDenied && e.kind() != io::ErrorKind::TimedOut => details.resolver.empty(),
+        Err(e) => return Err(e),
+    };
+    let Some((&last, earlier)) = addrs.split_last() else {
+        if policy.loopback && !loopback_name(host) && crate::weburl::plain_name(host.strip_suffix('.').unwrap_or(host))
+            && parse_legacy_ipv4(host).is_none() && target_port(uri) != 0
+        {
+            return tunnel(None);
+        }
+        let mode = if policy.loopback { "" } else { " while KIRI_HOST_LOOPBACK is off" };
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("cannot verify proxied destination {host}{mode}")).into());
+    };
     for addr in &addrs {
-        if refused_ip(addr.ip()) {
-            return Err(ureq::Error::Io(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("refused {}: KIRI_HOST_LOOPBACK is off", addr.ip()),
-            )));
+        policy.check_addr(addr)?;
+    }
+    for &addr in earlier {
+        match tunnel(Some(addr)) {
+            Err(_) if !cancel.is_cancelled() => continue,
+            result => return result,
         }
     }
-    Ok(addrs[0])
+    tunnel(Some(last))
+}
+
+/// Decide on remote DNS against the actual dial list, including for SOCKS
+/// where the proxy is resolved inside the handshake helper.
+fn dial_proxy(
+    details: &ConnectionDetails,
+    addrs: &ResolvedSocketAddrs,
+    target: Option<SocketAddr>,
+    timeout: NextTimeout,
+    cancel: &Cancel,
+) -> Result<Conn, ureq::Error> {
+    if target.is_none() && (details.config.proxy().is_none_or(|p| loopback_name(p.host()))
+        || addrs.iter().any(|a| a.ip().to_canonical().is_loopback() || a.ip().to_canonical().is_unspecified()))
+    {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "cannot verify proxied destination through a local proxy").into());
+    }
+    dial_addrs(details, addrs, timeout, cancel)
 }
 
 /// Whether `host` (without brackets) is a name that reaches this computer's
@@ -728,36 +788,6 @@ fn resolve_checked_target(
 fn loopback_name(host: &str) -> bool {
     let h = host.trim_end_matches('.').to_ascii_lowercase();
     h == "localhost" || h.ends_with(".localhost") || HOST_NAMES.iter().any(|n| h == *n)
-}
-
-/// Whether `ip` must not be reached with `KIRI_HOST_LOOPBACK=off`: loopback,
-/// unspecified (`0.0.0.0/8`, `::`), link-local (`169.254.0.0/16`, `fe80::/10`,
-/// cloud metadata), multicast, broadcast, or an IPv4 form embedded in IPv6
-/// (including IPv4-mapped `::ffff:0:0/96` and NAT64 `64:ff9b::/96`).
-fn refused_ip(ip: std::net::IpAddr) -> bool {
-    use std::net::{IpAddr, Ipv4Addr};
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            v4.is_loopback() || v4.is_unspecified() || v4.is_link_local() || v4.is_multicast() || v4.is_broadcast() || o[0] == 0
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return refused_ip(IpAddr::V4(v4));
-            }
-            let s = v6.segments();
-            // RFC 6052 well-known NAT64 prefix 64:ff9b::/96 embeds IPv4 in the low 32 bits.
-            if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
-                let v4 = Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
-                return refused_ip(IpAddr::V4(v4));
-            }
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (s[0] & 0xffc0) == 0xfe80
-                || v6.to_ipv4().is_some_and(|v4| refused_ip(IpAddr::V4(v4)))
-        }
-    }
 }
 
 /// 127.0.0.1 at the URL's port, for one of `HOST_NAMES`.
@@ -770,42 +800,51 @@ fn host_name_addr(uri: &ureq::http::Uri) -> Option<std::net::SocketAddr> {
     Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
 }
 
-/// GET `url` for `ADD <url>` (a named URL context, a SOURCE_DATE_EPOCH
-/// source too); the body goes to `out` for a 2xx answer only. Bounded
-/// here whatever the core asks: at most `ADD_MAX_BODY` body bytes, the
-/// whole request within `ADD_MAX_TIME`, each read within `FETCH_MAX_READ`,
-/// and the build's cancel ending it, whatever the server does. The core
-/// adds the build's own, smaller bounds (`kiri_forge::fetch::Limits`).
-pub(super) fn get(url: &str, out: &mut dyn Write, cancel: &Cancel) -> Result<HttpReply, Error> {
-    fetch(url, out, ADD_MAX_BODY, Bounds { global: Some(ADD_MAX_TIME), per_read: Some(FETCH_MAX_READ) }, cancel)
+impl Policy {
+    /// GET `url` for `ADD <url>` (a named URL context, a SOURCE_DATE_EPOCH
+    /// source too); the body goes to `out` for a 2xx answer only. Bounded
+    /// here whatever the core asks: at most `ADD_MAX_BODY` body bytes, the
+    /// whole request within `ADD_MAX_TIME`, each read within `FETCH_MAX_READ`,
+    /// and the build's cancel ending it, whatever the server does. The core
+    /// adds the build's own, smaller bounds (`kiri_forge::fetch::Limits`).
+    pub(super) fn get(&self, url: &str, out: &mut dyn Write, cancel: &Cancel) -> Result<HttpReply, Error> {
+        fetch(self, url, out, ADD_MAX_BODY, Bounds { global: Some(ADD_MAX_TIME), per_read: Some(FETCH_MAX_READ) }, cancel)
+    }
+
+    /// GET `url` for a URL build context: as [`get`] (redirects followed, the
+    /// same errors), with the build's bounds: at most `max` body bytes, the
+    /// whole request within `total`, each read within `per_read`, and the
+    /// build's cancel ending it. The body goes to `out` for a 2xx answer only.
+    pub(super) fn get_bounded(&self, url: &str, out: &mut dyn Write, max: u64, total: Duration, per_read: Duration, cancel: &Cancel) -> Result<HttpReply, Error> {
+        fetch(self, url, out, max.min(FETCH_MAX_BODY), Bounds { global: Some(total.min(FETCH_MAX_TIME)), per_read: Some(per_read.min(FETCH_MAX_READ)) }, cancel)
+    }
 }
 
-/// GET `url` for a URL build context: as [`get`] (redirects followed, the
-/// same errors), with the build's bounds: at most `max` body bytes, the
-/// whole request within `total`, each read within `per_read`, and the
-/// build's cancel ending it. The body goes to `out` for a 2xx answer only.
+#[cfg(test)]
+fn test_policy() -> Policy {
+    Policy { loopback: super::ports::host_loopback(), bridges: None, routes: super::domains::routes }
+}
+
+#[cfg(test)]
 pub(super) fn get_bounded(url: &str, out: &mut dyn Write, max: u64, total: Duration, per_read: Duration, cancel: &Cancel) -> Result<HttpReply, Error> {
-    fetch(url, out, max.min(FETCH_MAX_BODY), Bounds { global: Some(total.min(FETCH_MAX_TIME)), per_read: Some(per_read.min(FETCH_MAX_READ)) }, cancel)
+    test_policy().get_bounded(url, out, max, total, per_read, cancel)
 }
 
 /// One GET within `bounds`, at most `limit` body bytes, ended by `cancel`.
 /// Redirects are followed here, one hop at a time, so every hop's
-/// destination is checked against `KIRI_HOST_LOOPBACK` before it is dialled.
-fn fetch(url: &str, out: &mut dyn Write, limit: u64, bounds: Bounds, cancel: &Cancel) -> Result<HttpReply, Error> {
+/// destination is checked before it is dialled.
+fn fetch(policy: &Policy, url: &str, out: &mut dyn Write, limit: u64, bounds: Bounds, cancel: &Cancel) -> Result<HttpReply, Error> {
     // Go names the request in a transport error: `Get "url": ...`.
     let failed = |e: &dyn std::fmt::Display| Error::Io(io::Error::other(format!("Get {:?}: {e}", redact(url))));
     if cancel.is_cancelled() {
         return Err(Error::Io(canceled()));
     }
     let started = std::time::Instant::now();
-    let guard = !super::ports::host_loopback();
     let mut current = url.to_owned();
     let got = (|| -> Result<HttpReply, Error> {
         for hop in 0..=MAX_REDIRECTS {
             let uri: ureq::http::Uri = current.parse().map_err(|e| failed(&e))?;
-            if guard
-                && let Some(why) = refused_destination(&uri)
-            {
+            if let Some(why) = policy.refused_destination(&uri) {
                 return Err(Error::Io(io::Error::other(format!("Get {:?}: {why}", redact(&current)))));
             }
             // The whole fetch, redirects included, stays within `bounds.global`.
@@ -814,7 +853,7 @@ fn fetch(url: &str, out: &mut dyn Write, limit: u64, bounds: Bounds, cancel: &Ca
                 return Err(failed(&"timeout: global"));
             }
             let hop_bounds = Bounds { global: left, per_read: bounds.per_read };
-            let agent = agent_with(&current, hop_bounds, cancel);
+            let agent = agent_with(policy, &current, hop_bounds, cancel);
             enum HopOutcome {
                 Redirect(String),
                 Done(HttpReply),
@@ -1049,7 +1088,7 @@ pub(super) mod hostile {
     }
 
     /// Reads a request's head (and a body of Content-Length bytes).
-    fn read_request(c: &mut TcpStream) -> String {
+    pub(super) fn read_request(c: &mut TcpStream) -> String {
         let mut head = Vec::new();
         let mut b = [0u8; 1];
         while !head.ends_with(b"\r\n\r\n") {
@@ -1197,6 +1236,10 @@ pub(super) mod hostile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn get(url: &str, out: &mut dyn Write, cancel: &Cancel) -> Result<HttpReply, Error> {
+        test_policy().get(url, out, cancel)
+    }
 
     #[test]
     fn the_names_for_the_mac_are_its_loopback() {
@@ -1556,8 +1599,72 @@ mod tests {
     }
 
     #[test]
+    fn default_buildfetch_checks_router_ports_on_redirects_and_resolved_addresses() {
+        let policy = Policy { loopback: true, routes: |p| matches!(p, 80 | 443 | 17890), bridges: None };
+        for host in ["localhost", "demo.kiri.localhost", "host.kiri.internal", "host.docker.internal", "gateway.docker.internal",
+                     "127.1", "2130706433", "[::1]", "[::ffff:127.0.0.1]", "[64:ff9b::127.0.0.1]"] {
+            for url in [format!("http://{host}/"), format!("https://{host}/"), format!("http://{host}:17890/")] {
+                assert!(policy.refused_destination(&url.parse().unwrap()).is_some(), "{url}");
+            }
+            assert!(policy.refused_destination(&format!("http://{host}:17891/").parse().unwrap()).is_none(), "{host}");
+        }
+        for ip in ["10.1.2.3", "192.168.1.1", "fd00::1", "2001:db8::2", "64:ff9b:1::192.0.2.1", "64:ff9b:1:c000:2:100::"] {
+            assert!(policy.refusal(ip.parse().unwrap(), 80).is_none());
+        }
+        assert!(policy.check_addr(&"127.3.2.1:17890".parse().unwrap()).is_err());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let srv = std::thread::spawn(move || {
+            use std::io::Read;
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0; 4096];
+            assert!(stream.read(&mut buf).unwrap() > 0);
+            stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://demo.kiri.localhost:17890/\r\nContent-Length: 0\r\n\r\n").unwrap();
+        });
+        let err = policy.get(&url, &mut Vec::new(), &Cancel::default()).unwrap_err();
+        srv.join().unwrap();
+        assert!(err.to_string().contains("refused build destination 127.0.0.1:17890"), "{err}");
+    }
+
+    #[test]
+    fn buildfetch_checks_live_ipv4_and_ipv6_bridge_prefixes() {
+        use super::super::network::{Settings, parse_ipam_both};
+        let dir = std::env::temp_dir().join(format!("kiri-fetch-bridges-{}", std::process::id()));
+        let engine = super::super::engine::boot_without_vm(&dir);
+        let policy = Policy { bridges: Some(engine.clone()), ..test_policy() };
+        let (ipam, ipam6) = parse_ipam_both(&serde_json::json!({"Config": [
+            {"Subnet": "10.97.4.0/24"}, {"Subnet": "fd00:1234::/64"}
+        ]})).unwrap();
+        engine.network_create("fetch-test", Settings { ipam, ipam6, ipv6: true, ..Default::default() }).unwrap();
+        for addr in ["10.97.4.2:8080", "[::ffff:10.97.4.2]:80", "[64:ff9b::10.97.4.2]:80", "[fd00:1234::2]:80"] {
+            assert!(policy.check_addr(&addr.parse().unwrap()).is_err(), "{addr}");
+        }
+        assert!(policy.check_addr(&"[fd00:1234:0:1::2]:80".parse().unwrap()).is_ok());
+        engine.network_remove("fetch-test").unwrap();
+        assert!(policy.check_addr(&"10.97.4.2:8080".parse().unwrap()).is_ok());
+        drop(policy);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn default_buildfetch_refuses_special_destinations_before_dial() {
+        for url in [
+            "http://169.254.169.254/latest/", "http://0xa9fea9fe/", "http://[::ffff:169.254.169.254]/",
+            "http://[64:ff9b::169.254.169.254]/", "http://0/", "http://[::]/", "http://[fe80::1%25en0]/",
+            "http://224.0.0.1/", "http://[ff02::1]/", "http://255.255.255.255/", "http://198.19.248.254/",
+            "http://192.168.64.1/", "http://192.168.65.254/", "http://[fd00:ec2::254]/",
+            "http://[64:ff9b:1::169.254.169.254]/", "http://[64:ff9b:1:a9fe:a9:fe00::]/",
+        ] {
+            let err = get_bounded(url, &mut Vec::new(), 100, Duration::from_millis(200), Duration::from_millis(100), &Cancel::default()).unwrap_err();
+            assert!(err.to_string().contains("refused"), "{url}: {err}");
+        }
+    }
+
+    #[test]
     fn host_loopback_off_refuses_loopback_link_local_and_host_names_only() {
-        let refused = |u: &str| refused_destination(&u.parse().unwrap()).is_some();
+        let policy = Policy { loopback: false, ..test_policy() };
+        let refused = |u: &str| policy.refused_destination(&u.parse().unwrap()).is_some();
         for u in [
             "http://127.0.0.1/x",
             "http://127.1.2.3/x",
@@ -1705,6 +1812,117 @@ mod tests {
             redir_srv.join().unwrap();
             assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0, "a redirect reached the host's loopback listener");
         }
+    }
+
+    #[derive(Debug)]
+    struct ProxyResolver {
+        proxy: SocketAddr,
+        targets: Vec<SocketAddr>,
+    }
+
+    impl ureq::unversioned::resolver::Resolver for ProxyResolver {
+        fn resolve(&self, uri: &ureq::http::Uri, config: &ureq::config::Config, _: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+            let mut out = self.empty();
+            if std::ptr::eq(uri, config.proxy().unwrap().uri()) {
+                out.push(self.proxy);
+            } else if self.targets.is_empty() {
+                return Err(ureq::Error::HostNotFound);
+            } else {
+                for &addr in &self.targets {
+                    out.push(addr);
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    fn proxy_agent(protocol: &str, proxy: SocketAddr, targets: &[&str], loopback: bool) -> ureq::Agent {
+        use ureq::unversioned::transport::{Connector as _, RustlsConnector};
+        let cancel = Cancel::default();
+        let cfg = ureq::Agent::config_builder()
+            .proxy(Some(ureq::Proxy::new(&format!("{protocol}://proxy.example.test:{}", proxy.port())).unwrap()))
+            .timeout_global(Some(Duration::from_secs(2)))
+            .build();
+        let policy = Policy { loopback, bridges: None, routes: |p| p == 443 };
+        let connector = ()
+            .chain(GuardedConnectProxy { cancel: cancel.clone(), policy: policy.clone() })
+            .chain(Socks5 { cancel: cancel.clone(), policy })
+            .chain(Tcp { cancel })
+            .chain(RustlsConnector::default());
+        let targets = targets.iter().map(|a| a.parse().unwrap()).collect();
+        ureq::Agent::with_parts(cfg, connector, ProxyResolver { proxy, targets })
+    }
+
+    #[test]
+    fn buildfetch_only_allows_remote_dns_for_a_remote_proxy_by_default() {
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = proxy.local_addr().unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let url = "http://corporate.example.test:8080/";
+        for protocol in ["http", "socks5h"] {
+            let err = proxy_agent(protocol, local, &[], true).get(url).call().unwrap_err();
+            assert!(err.to_string().contains("cannot verify"), "{err}");
+            let mixed = ["192.0.2.1:8080", "169.254.169.254:8080"];
+            let err = proxy_agent(protocol, local, &mixed, true).get(url).call().unwrap_err();
+            assert!(err.to_string().contains("refused build destination"), "{err}");
+        }
+        assert!(proxy.accept().is_err());
+
+        let Some(ip) = non_loopback_ipv4() else { return };
+        let proxy = std::net::TcpListener::bind((ip, 0)).unwrap();
+        let addr = proxy.local_addr().unwrap();
+        for protocol in ["http", "socks5h"] {
+            let err = proxy_agent(protocol, addr, &[], false).get(url).call().unwrap_err();
+            assert!(err.to_string().contains("KIRI_HOST_LOOPBACK"), "{err}");
+        }
+        let srv = std::thread::spawn(move || {
+            use std::io::Read;
+            for socks in [false, true] {
+                let (mut c, _) = proxy.accept().unwrap();
+                c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                if socks {
+                    let mut hello = [0; 3];
+                    c.read_exact(&mut hello).unwrap();
+                    assert_eq!(hello, [5, 1, 0]);
+                    c.write_all(&[5, 0]).unwrap();
+                    let mut header = [0; 5];
+                    c.read_exact(&mut header).unwrap();
+                    assert_eq!(&header[..4], &[5, 1, 0, 3]);
+                    let mut name = vec![0; header[4] as usize + 2];
+                    c.read_exact(&mut name).unwrap();
+                    assert_eq!(&name[..name.len() - 2], b"corporate.example.test");
+                    assert_eq!(&name[name.len() - 2..], &8080u16.to_be_bytes());
+                    c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+                } else {
+                    assert!(hostile::read_request(&mut c).starts_with("CONNECT corporate.example.test:8080 HTTP/1.1\r\n"));
+                    c.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                }
+                assert!(hostile::read_request(&mut c).starts_with("GET / HTTP/1.1"));
+                c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").unwrap();
+            }
+        });
+        for protocol in ["http", "socks5h"] {
+            assert_eq!(proxy_agent(protocol, addr, &[], true).get(url).call().unwrap().status(), 200);
+        }
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn buildfetch_retries_checked_ipv4_after_proxy_rejects_ipv6() {
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let agent = proxy_agent("http", proxy.local_addr().unwrap(), &["[2001:db8::1]:80", "192.0.2.1:80"], false);
+        let srv = std::thread::spawn(move || {
+            let (mut v6, _) = proxy.accept().unwrap();
+            assert!(hostile::read_request(&mut v6).starts_with("CONNECT [2001:db8::1]:80 HTTP/1.1\r\n"));
+            v6.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").unwrap();
+            let (mut v4, _) = proxy.accept().unwrap();
+            assert!(hostile::read_request(&mut v4).starts_with("CONNECT 192.0.2.1:80 HTTP/1.1\r\n"));
+            v4.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+            assert!(hostile::read_request(&mut v4).to_ascii_lowercase().contains("host: dual.example.test"));
+            v4.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").unwrap();
+        });
+        assert_eq!(agent.get("http://dual.example.test/").call().unwrap().status(), 200);
+        srv.join().unwrap();
     }
 
     /// With `KIRI_HOST_LOOPBACK=off`, configured HTTP and SOCKS5/SOCKS5h proxies
@@ -1884,29 +2102,6 @@ mod tests {
                 // resolver: verifies CONNECT receives the checked IP (never
                 // the hostname), and a hostname resolving to 127.0.0.1 is
                 // refused before the proxy is dialled.
-                #[derive(Debug)]
-                struct StaticResolver {
-                    proxy_port: u16,
-                    target_ip: std::net::IpAddr,
-                }
-                impl ureq::unversioned::resolver::Resolver for StaticResolver {
-                    fn resolve(
-                        &self,
-                        uri: &ureq::http::Uri,
-                        _config: &ureq::config::Config,
-                        _timeout: ureq::unversioned::transport::NextTimeout,
-                    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
-                        let mut out = self.empty();
-                        if uri.host() == Some("127.0.0.1") {
-                            out.push(std::net::SocketAddr::from(([127, 0, 0, 1], self.proxy_port)));
-                        } else {
-                            let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("https") { 443 } else { 80 });
-                            out.push(std::net::SocketAddr::new(self.target_ip, port));
-                        }
-                        Ok(out)
-                    }
-                }
-
                 assert_eq!(base64_encode(b"user:pass"), "dXNlcjpwYXNz");
                 assert_eq!(base64_encode(b"a"), "YQ==");
                 assert_eq!(base64_encode(b"ab"), "YWI=");
@@ -1943,24 +2138,23 @@ mod tests {
                     }
                 });
 
-                let build_agent = |target_ip: std::net::IpAddr| {
-                    use ureq::unversioned::transport::{ConnectProxyConnector, Connector as _, RustlsConnector};
-                    let cancel = Cancel::default();
-                    let cfg = ureq::Agent::config_builder()
-                        .proxy(Some(ureq::Proxy::new(&format!("http://127.0.0.1:{proxy_port}")).unwrap()))
-                        .timeout_global(Some(Duration::from_secs(2)))
-                        .build();
-                    let connector = ()
-                        .chain(GuardedConnectProxy { cancel: cancel.clone(), guard: true })
-                        .chain(ConnectProxyConnector::default())
-                        .chain(Socks5 { cancel: cancel.clone(), guard: true })
-                        .chain(Tcp { cancel })
-                        .chain(RustlsConnector::default());
-                    ureq::Agent::with_parts(cfg, connector, StaticResolver { proxy_port, target_ip })
+                let build_agent = |protocol: &str, target_ip: std::net::IpAddr, loopback: bool| {
+                    let target = SocketAddr::new(target_ip, 443);
+                    proxy_agent(protocol, ([127, 0, 0, 1], proxy_port).into(), &[&target.to_string()], loopback)
                 };
 
+                // With loopback enabled, every proxy still checks DNS answers
+                // against the router and metadata rules before connecting.
+                for protocol in ["http", "https", "socks5", "socks5h"] {
+                    for ip in ["127.0.0.1", "169.254.169.254", "::ffff:169.254.169.254"] {
+                        let err = build_agent(protocol, ip.parse().unwrap(), true)
+                            .get("https://rebind.example.test/secret").call().unwrap_err();
+                        assert!(err.to_string().contains("refused build destination"), "{protocol} {ip}: {err}");
+                    }
+                }
+
                 // 1. Hostname resolving to 127.0.0.1 is refused before touching the proxy.
-                let err = build_agent(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)))
+                let err = build_agent("http", "127.0.0.1".parse().unwrap(), false)
                     .get("https://rebind.example.test/secret")
                     .call()
                     .unwrap_err();
@@ -1968,7 +2162,7 @@ mod tests {
                 assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "loopback rebind must not dial proxy");
 
                 // 2. Hostname resolving to 93.184.216.34 sends CONNECT with the checked IP, never the hostname.
-                let _ = build_agent(std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34)))
+                let _ = build_agent("http", "93.184.216.34".parse().unwrap(), false)
                     .get("https://rebind.example.test/ok")
                     .call();
                 assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);

@@ -1859,12 +1859,13 @@ impl Ports {
             "fetch_url" => {
                 let url = params["url"].as_str().unwrap_or_default();
                 let mut temp = self.open_unlinked_temp_file()?;
+                let policy = super::buildfetch::Policy::for_engine(&self.engine);
                 let reply = if let (Some(max_bytes), Some(total_ms), Some(read_ms)) = (
                     params["max_bytes"].as_u64(),
                     params["total_ms"].as_u64(),
                     params["read_ms"].as_u64(),
                 ) {
-                    super::buildfetch::get_bounded(
+                    policy.get_bounded(
                         url,
                         &mut temp,
                         max_bytes,
@@ -1873,7 +1874,7 @@ impl Ports {
                         &self.cancel,
                     )?
                 } else {
-                    super::buildfetch::get(url, &mut temp, &self.cancel)?
+                    policy.get(url, &mut temp, &self.cancel)?
                 };
                 temp.flush()?;
                 temp.seek(SeekFrom::Start(0))?;

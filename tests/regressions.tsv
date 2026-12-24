@@ -1027,3 +1027,19 @@ crates/kiri-vmm/src/hvf/vsock.rs::vsock_caps_conns_with_agent_reservation_propag
 crates/kiri-vmm/src/usernet.rs::split_horizon_dns_resolver_serves_udp_tcp_and_truncates_oversized_udp	#1439	userspace NAT only forwarded DNS to /etc/resolv.conf over UDP, missing macOS split-horizon VPN /etc/resolver/DoH and TCP port 53 fallback
 crates/kiri-vmm/src/usernet.rs::tcp_negotiates_rfc7323_window_scaling_and_sends_zero_window_persist_probes	#1439	userspace NAT capped TCP windows at 64 KiB without RFC 7323 scaling and stalled indefinitely when guest advertised a zero receive window
 crates/kiri-vmm/src/usernet.rs::ipv4_fragment_table_reassembles_out_of_order_udp_and_rejects_overlaps	#1439	userspace NAT silently dropped fragmented outbound IPv4 UDP packets instead of bounded fragment reassembly
+crates/kiri/src/daemon/buildfetch.rs::default_buildfetch_refuses_special_destinations_before_dial	#1564	build URL fetches could reach metadata, VM gateways and special addresses with host loopback enabled
+crates/kiri/src/daemon/buildfetch.rs::default_buildfetch_checks_router_ports_on_redirects_and_resolved_addresses	#1564	a loopback URL, host alias or redirect could reach the active domain routers
+crates/kiri/src/daemon/buildfetch.rs::buildfetch_checks_live_ipv4_and_ipv6_bridge_prefixes	#1564	the daemon could fetch container addresses directly across Linux bridge networks
+crates/kiri/src/daemon/domains.rs::domains_reject_cross_site_writes_and_websockets	#1013	the domain routers accepted cross-site writes and WebSocket handshakes
+crates/kiri/src/daemon/domains.rs::domains_forward_one_request_even_when_pipelined	#1013	later requests on a domain connection bypassed the first request's origin check
+crates/kiri/src/daemon/domains.rs::domains_release_upgrade_bytes_only_after_switching_protocols	#1013	a declined protocol upgrade could expose unchecked HTTP requests to the upstream
+crates/kiri/src/daemon/engine.rs::domains_exclude_internal_endpoints_even_after_attachment_changes	#1013	domain lookup and the index exposed internal-only containers and could select an internal endpoint
+crates/kiri/src/hostrelay.rs::dynamic_host_opens_require_live_policy_independent_of_proxy_ports	#1527	dynamic WSL host forwarding ignored active router ports and the daemon loopback setting
+crates/kiri/src/daemon/domains.rs::domains_report_live_moves_step_aside_and_reclaim	#1527	the host relay needed authoritative serving ports after live domain changes
+crates/kiri/src/daemon/domains.rs::domains_http_waits_for_slow_response	#1013	The HTTP router closed the request stream early, cancelling slow handlers
+crates/kiri/src/daemon/domains.rs::domains_https_waits_for_slow_response	#1013	The TLS router closed the upstream early and missed idle client disconnects
+crates/kiri/src/daemon/domains.rs::domains_forward_h2c_posts_as_http11	#1013	The router rejected POST bodies when a client offered h2c
+crates/kiri/src/daemon/domains.rs::domains_allow_preflights_and_local_development_origins	#1013	Origin checks broke CORS preflights and writes between local development services
+crates/kiri/src/daemon/buildfetch.rs::buildfetch_only_allows_remote_dns_for_a_remote_proxy_by_default	#1564	Build fetches required local DNS even when only a remote proxy could resolve the hostname
+crates/kiri/src/daemon/buildfetch.rs::buildfetch_retries_checked_ipv4_after_proxy_rejects_ipv6	#1564	Proxy tunnels tried only the first approved target address
+crates/kiri/src/hostrelay.rs::hostrelay_policy_lookup_times_out_on_a_silent_daemon	#1527	A slow domain policy query stalled dynamic forwarding on WSL

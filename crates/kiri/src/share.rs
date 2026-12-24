@@ -1794,20 +1794,20 @@ enum ChunkState {
     Done,
 }
 
-struct ChunkTracker {
+pub(crate) struct ChunkTracker {
     state: ChunkState,
     line: Vec<u8>,
 }
 
 impl ChunkTracker {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { state: ChunkState::SizeLine, line: Vec::new() }
     }
 
     /// Consumes bytes from `input` belonging to a single HTTP/1.1 chunked body.
     /// Returns `(forward_len, finished)` where `forward_len <= input.len()` and
     /// `finished` is true once the terminating `0\r\n[trailers]\r\n` completes.
-    fn scan(&mut self, input: &[u8]) -> Result<(usize, bool), ()> {
+    pub(crate) fn scan(&mut self, input: &[u8]) -> Result<(usize, bool), ()> {
         let mut i = 0;
         while i < input.len() {
             match self.state {

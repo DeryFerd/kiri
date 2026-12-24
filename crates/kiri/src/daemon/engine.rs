@@ -1985,17 +1985,28 @@ struct ForwardTarget {
 /// non-internal bridge network in attachment order. Returns `None` when all
 /// attached networks are `--internal` or the mode cannot publish host ports.
 fn resolve_forwarding_target(c: &Container, nets: &Networks, host_shares_netns: bool) -> Option<ForwardTarget> {
+    let (ip, net) = forwarding_endpoint(c, nets, host_shares_netns)?;
+    Some(ForwardTarget { ip, net: net.cloned() })
+}
+
+/// Domain requests also use the first open endpoint. Borrow the network so
+/// an index lookup does not clone address allocations for every container.
+fn forwarding_endpoint<'a>(
+    c: &Container,
+    nets: &'a Networks,
+    host_shares_netns: bool,
+) -> Option<([u8; 4], Option<&'a super::network::Network>)> {
     if c.spec.left_all_networks || c.spec.network_mode == "none" || c.spec.network_mode.starts_with("container:") {
         return None;
     }
     if c.spec.network_mode == "host" {
-        return port_forward_target_for("host", None, false, host_shares_netns).map(|ip| ForwardTarget { ip, net: None });
+        return port_forward_target_for("host", None, false, host_shares_netns).map(|ip| (ip, None));
     }
     if let Some(net) = nets.find(&c.spec.network_mode)
         && net.driver == "bridge"
         && let Some(ip) = port_forward_target_for(&c.spec.network_mode, c.ip, net.internal, host_shares_netns)
     {
-        return Some(ForwardTarget { ip, net: Some(net.clone()) });
+        return Some((ip, Some(net)));
     }
     for extra in &c.spec.extra_networks {
         let Some((_, ip)) = c.extra_ips.iter().find(|(name, ip)| name == &extra.name && *ip != [0; 4]) else {
@@ -2007,10 +2018,15 @@ fn resolve_forwarding_target(c: &Container, nets: &Networks, host_shares_netns: 
         if net.driver == "bridge"
             && let Some(ip) = port_forward_target_for(&extra.name, Some(*ip), net.internal, host_shares_netns)
         {
-            return Some(ForwardTarget { ip, net: Some(net.clone()) });
+            return Some((ip, Some(net)));
         }
     }
     None
+}
+
+fn domain_ip(c: &Container, nets: &Networks) -> Option<[u8; 4]> {
+    // Host mode still has a domain even where publishing a host port is redundant.
+    forwarding_endpoint(c, nets, false).map(|(ip, _)| ip)
 }
 
 /// The non-internal bridge network expected to carry a container's published
@@ -8450,10 +8466,11 @@ impl Engine {
                 !s.is_empty() && !p.is_empty() && format!("{s}.{p}").eq_ignore_ascii_case(&name)
             })
         };
+        let nets = self.lock_networks();
         // Tier 3: routable container (`--network host` or assigned IP) matching `dev.kiri.domain`.
         let tier3 = || {
             running.iter().copied().find(|c| {
-                (c.spec.network_mode == "host" || c.ip.is_some())
+                domain_ip(c, &nets).is_some()
                     && label_of(c, DOMAIN_LABEL)
                         .split(',')
                         .map(own_name)
@@ -8462,13 +8479,23 @@ impl Engine {
         };
 
         let c = tier1.or_else(tier2).or_else(tier3)?;
-        let ip = if c.spec.network_mode == "host" { [127, 0, 0, 1] } else { c.ip? };
+        let ip = domain_ip(c, &nets)?;
         Some(super::domains::Target {
             ip,
             id: c.id.clone(),
             label: c.spec.labels.get("dev.kiri.http.port").and_then(|v| v.as_str()).and_then(|p| p.parse().ok()),
             published: c.spec.ports.iter().filter(|b| b.proto != "udp").map(|b| b.container_port).collect(),
             exposed: c.spec.exposed.iter().filter_map(|key| key.strip_suffix("/tcp")?.parse().ok()).collect(),
+        })
+    }
+
+    /// Revalidate after port discovery, which may block while attachments change.
+    pub(super) fn domain_endpoint(&self, target: &super::domains::Target) -> bool {
+        let st = self.lock();
+        let nets = self.lock_networks();
+        st.containers.get(&target.id).is_some_and(|c| {
+            c.status == Status::Running && domain_ip(c, &nets) == Some(target.ip)
+                && !nets.internal_subnets().iter().any(|&(net, prefix)| super::network::in_subnet(target.ip, net, prefix))
         })
     }
 
@@ -9001,7 +9028,7 @@ impl Engine {
     pub fn index(&self) -> Vec<super::domains::IndexEntry> {
         let suffix = if super::dns::installed() { "kiri.local" } else { "kiri.localhost" };
         let mut v = self.each(|c| {
-            if c.status != Status::Running || (c.spec.network_mode != "host" && c.ip.is_none()) {
+            if c.status != Status::Running || domain_ip(c, &self.lock_networks()).is_none() {
                 return None;
             }
             let label = |k: &str| c.spec.labels.get(k).and_then(|v| v.as_str()).unwrap_or("").to_owned();
@@ -15867,6 +15894,30 @@ mod internal_port_isolation_tests {
 
     fn http_binding(host_port: u16) -> Binding {
         Binding { container_port: 80, proto: "tcp".into(), host_ip: String::new(), host_port }
+    }
+
+    #[test]
+    fn domains_exclude_internal_endpoints_even_after_attachment_changes() {
+        let (engine, id, dir) = setup_engine("domains", &[("private", true, None), ("open", false, None)], "private", vec![]);
+        engine.mark_running_for_test(&id, [10, 97, 0, 2]);
+        let host = "probe.kiri.localhost";
+        assert!(engine.route(host).is_none());
+        assert!(engine.index().is_empty());
+        {
+            let mut st = engine.lock();
+            let c = st.containers.get_mut(&id).unwrap();
+            c.spec.extra_networks.push(ExtraNetwork { name: "open".into(), ..Default::default() });
+            c.extra_ips.push(("open".into(), [10, 97, 1, 2]));
+        }
+        let target = engine.route(host).unwrap();
+        assert_eq!(target.ip, [10, 97, 1, 2]);
+        assert_eq!(engine.index().len(), 1);
+        assert!(engine.domain_endpoint(&target));
+        engine.lock().containers.get_mut(&id).unwrap().extra_ips.clear();
+        assert!(!engine.domain_endpoint(&target));
+        assert!(engine.route(host).is_none());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

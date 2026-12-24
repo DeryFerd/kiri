@@ -118,6 +118,7 @@ impl Router {
 /// that port pause meanwhile; the router takes the port back once it is
 /// free (`reclaim`). Other routers, and other ports, are left alone.
 pub fn step_aside(port: u16) -> bool {
+    let _one = MOVING.lock().unwrap_or_else(PoisonError::into_inner);
     let routers: Vec<Arc<Router>> = ROUTERS.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|r| r.port == port).cloned().collect();
     let mut stepped = false;
     for r in routers {
@@ -134,6 +135,7 @@ pub fn step_aside(port: u16) -> bool {
 /// by Host header alone: through it a container would reach every other
 /// container, whatever network it is on.
 pub fn routes(port: u16) -> bool {
+    let _one = MOVING.lock().unwrap_or_else(PoisonError::into_inner);
     ROUTERS.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|r| r.port == port && !r.serving.lock().unwrap_or_else(PoisonError::into_inner).is_empty())
 }
 
@@ -141,31 +143,33 @@ pub fn routes(port: u16) -> bool {
 fn reclaim() {
     loop {
         std::thread::sleep(RECLAIM_EVERY);
-        let idle: Vec<Arc<Router>> = ROUTERS.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|r| r.serving.lock().unwrap_or_else(PoisonError::into_inner).is_empty()).cloned().collect();
-        for r in idle {
-            let mut serving = r.serving.lock().unwrap_or_else(PoisonError::into_inner);
-            if serving.is_empty()
-                && let Ok(threads) = r.listen(r.want.load(std::sync::atomic::Ordering::Relaxed))
-            {
-                *serving = threads;
-                crate::diag::info!("the container-domain router has its port again", port = r.port);
-            }
+        reclaim_idle();
+    }
+}
+
+fn reclaim_idle() {
+    let _one = MOVING.lock().unwrap_or_else(PoisonError::into_inner);
+    for r in ROUTERS.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+        let mut serving = r.serving.lock().unwrap_or_else(PoisonError::into_inner);
+        if serving.is_empty()
+            && let Ok(threads) = r.listen(r.want.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            *serving = threads;
+            crate::diag::info!("the container-domain router has its port again", port = r.port);
         }
     }
 }
 
-/// Adds a router to the list, starting the take-back thread with the first
-/// (once: the list is empty again after `reset` turns a test copy's off).
-fn register(router: Arc<Router>) -> io::Result<()> {
+/// Start the take-back thread before binding. A failure must never leave
+/// an active listener missing from the policy registry.
+fn ensure_reclaim() -> io::Result<()> {
     static RECLAIMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let mut routers = ROUTERS.lock().unwrap_or_else(PoisonError::into_inner);
     if !RECLAIMING.swap(true, std::sync::atomic::Ordering::Relaxed)
         && let Err(e) = std::thread::Builder::new().name("kiri-domains-reclaim".into()).spawn(reclaim)
     {
         RECLAIMING.store(false, std::sync::atomic::Ordering::Relaxed);
         return Err(e);
     }
-    routers.push(router);
     Ok(())
 }
 
@@ -179,9 +183,12 @@ fn bind_router(engine: Arc<Engine>, port: u16, tls: Option<Arc<rustls::ServerCon
 }
 
 fn start_router(engine: Arc<Engine>, kind: Kind, tls: Option<Arc<rustls::ServerConfig>>) -> io::Result<u16> {
+    let _one = MOVING.lock().unwrap_or_else(PoisonError::into_inner);
     let port = kind.port();
     let how = if env_port(kind.var()).is_some() { format!("set {}", kind.var()) } else { "pick another in Settings → Domains".into() };
-    register(bind_router(engine, port, tls).map_err(|_| io::Error::new(io::ErrorKind::AddrInUse, format!("port {port} is taken; {how}")))?)?;
+    ensure_reclaim()?;
+    let router = bind_router(engine, port, tls).map_err(|_| io::Error::new(io::ErrorKind::AddrInUse, format!("port {port} is taken; {how}")))?;
+    ROUTERS.lock().unwrap_or_else(PoisonError::into_inner).push(router);
     Ok(port)
 }
 
@@ -354,11 +361,18 @@ pub fn own_ports() -> bool {
 /// (not while a container has its port), and which ones an environment
 /// variable fixes.
 pub fn report() -> serde_json::Value {
-    let mut v = serde_json::json!({});
+    let _one = MOVING.lock().unwrap_or_else(PoisonError::into_inner);
+    report_locked()
+}
+
+// The WSL relay queries this on each dynamic connection. Snapshot both
+// serving ports together, including a step-aside or reclaim in progress.
+fn report_locked() -> serde_json::Value {
+    let mut v = serde_json::json!({"host_loopback": super::ports::host_loopback()});
     for kind in [Kind::Http, Kind::Https] {
         let r = kind.router();
         v[kind.key()] = serde_json::json!({
-            "port": r.as_ref().map_or(kind.port(), |r| r.port),
+            "port": r.as_ref().map_or_else(|| kind.port(), |r| r.port),
             "default": kind.default(),
             // Off: no router (its port was taken at start, or Kiri Dev
             // without ports of its own). Running but not serving: it
@@ -392,13 +406,15 @@ pub fn set_ports(engine: &Arc<Engine>, http: u16, https: u16) -> Result<serde_js
     std::fs::write(&tmp, serde_json::json!({"http": http, "https": https}).to_string())
         .and_then(|()| std::fs::rename(&tmp, &path))
         .map_err(|e| e.to_string())?;
-    Ok(report())
+    Ok(report_locked())
 }
 
 /// Moves the routers to `http` and `https` (starting one that isn't
 /// running); the caller holds `MOVING`.
 fn move_routers(engine: &Arc<Engine>, http: u16, https: u16) -> Result<(), String> {
-    let mut moves: Vec<(Option<Arc<Router>>, Arc<Router>)> = Vec::new();
+    // Finish fallible configuration before opening any listeners.
+    ensure_reclaim().map_err(|e| e.to_string())?;
+    let mut planned = Vec::new();
     for (kind, want) in [(Kind::Http, http), (Kind::Https, https)] {
         if let Some(p) = env_port(kind.var())
             && p != want
@@ -413,6 +429,10 @@ fn move_routers(engine: &Arc<Engine>, http: u16, https: u16) -> Result<(), Strin
             Kind::Https => Some(super::tls::server_config().map_err(|e| e.to_string())?),
             Kind::Http => None,
         };
+        planned.push((old, want, tls));
+    }
+    let mut moves: Vec<(Option<Arc<Router>>, Arc<Router>)> = Vec::new();
+    for (old, want, tls) in planned {
         match bind_router(engine.clone(), want, tls) {
             Ok(new) => moves.push((old, new)),
             Err(_) => {
@@ -429,7 +449,7 @@ fn move_routers(engine: &Arc<Engine>, http: u16, https: u16) -> Result<(), Strin
             old.stop();
         }
         let port = new.port;
-        register(new).map_err(|e| e.to_string())?;
+        ROUTERS.lock().unwrap_or_else(PoisonError::into_inner).push(new);
         crate::diag::info!("the container-domain router moved", port = port);
     }
     Ok(())
@@ -465,7 +485,175 @@ pub fn reset(engine: &Arc<Engine>) -> Result<serde_json::Value, String> {
         Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => return Err(e.to_string()),
         _ => {}
     }
-    Ok(report())
+    Ok(report_locked())
+}
+
+/// The bytes after a request head belong to exactly one body. A second
+/// request, even one in the same read or TLS record, never reaches the relay.
+enum Body {
+    Length(u64),
+    Chunked(crate::share::ChunkTracker),
+    Upgraded,
+}
+
+impl Body {
+    /// Forward only the current body's bytes. True once the request is complete.
+    fn forward(&mut self, bytes: &[u8], out: &mut impl Write) -> io::Result<bool> {
+        let (n, done) = match self {
+            Self::Length(left) => {
+                let n = (*left).min(bytes.len() as u64);
+                *left -= n;
+                (n as usize, *left == 0)
+            }
+            Self::Chunked(chunks) => chunks.scan(bytes).map_err(|_| io::ErrorKind::InvalidData)?,
+            Self::Upgraded => (bytes.len(), false),
+        };
+        out.write_all(&bytes[..n])?;
+        Ok(done)
+    }
+}
+
+fn forward_body(body: &mut Option<Body>, bytes: &[u8], out: &mut impl Write) -> io::Result<()> {
+    if let Some(pending) = body && pending.forward(bytes, out)? {
+        *body = None;
+    }
+    Ok(())
+}
+
+struct Request {
+    host: String,
+    head: Vec<u8>,
+    body: Body,
+    upgrade: bool,
+}
+
+fn same_origin(origin: &str, host: &str, scheme: &str) -> bool {
+    use ureq::http::uri::Authority;
+    let Some((proto, authority)) = origin.split_once("://") else { return false };
+    if !proto.eq_ignore_ascii_case(scheme) || authority.contains('@') || host.contains('@') {
+        return false;
+    }
+    let (Ok(a), Ok(b)) = (authority.parse::<Authority>(), host.parse::<Authority>()) else { return false };
+    let default = if scheme == "https" { 443 } else { 80 };
+    let Some(name) = parse_host_name(authority) else { return false };
+    parse_host_name(host).as_ref() == Some(&name)
+        && a.port_u16().unwrap_or(default) == b.port_u16().unwrap_or(default)
+}
+
+fn local_origin(origin: &str) -> bool {
+    let Some((scheme, authority)) = origin.split_once("://") else { return false };
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || authority.contains('@') || authority.parse::<ureq::http::uri::Authority>().is_err()
+    {
+        return false;
+    }
+    parse_host_name(authority).is_some_and(|name| {
+        name == "localhost" || name.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+            || super::tls::ours(&name)
+    })
+}
+
+fn request(head: &[u8], scheme: &str) -> Result<Request, u16> {
+    let text = std::str::from_utf8(head).map_err(|_| 400u16)?;
+    let mut lines = text.strip_suffix("\r\n\r\n").ok_or(400u16)?.split("\r\n");
+    let first = lines.next().ok_or(400u16)?;
+    let mut parts = first.split(' ');
+    let (Some(method), Some(path), Some(version), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return Err(400);
+    };
+    if first.bytes().any(|b| b.is_ascii_control()) || method.is_empty() || path.is_empty() || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+        return Err(400);
+    }
+    let mut out = format!("{first}\r\n");
+    let (mut host, mut origin, mut length) = (None, None, None);
+    let (mut cross_site, mut upgrade, mut key, mut chunked) = (false, false, false, false);
+    for line in lines {
+        let (name, value) = line.split_once(':').ok_or(400u16)?;
+        let name = ureq::http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| 400u16)?;
+        if value.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
+            return Err(400);
+        }
+        let value = value.trim_matches([' ', '\t']);
+        match name.as_str() {
+            "host" if host.replace(value).is_some() => return Err(400),
+            "origin" if origin.replace(value).is_some() => return Err(400),
+            "sec-fetch-site" => cross_site |= value.split(',').any(|v| v.trim().eq_ignore_ascii_case("cross-site")),
+            "sec-websocket-key" => key = true,
+            "upgrade" => {
+                upgrade |= value.split(',').any(|v| v.trim().eq_ignore_ascii_case("websocket"));
+                continue;
+            }
+            "connection" | "proxy-connection" | "http2-settings" => continue,
+            "content-length" => {
+                if length.is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(400);
+                }
+                length = Some(value.parse::<u64>().map_err(|_| 400u16)?);
+            }
+            "transfer-encoding" => {
+                if chunked || version == "HTTP/1.0" || !value.eq_ignore_ascii_case("chunked") {
+                    return Err(400);
+                }
+                chunked = true;
+            }
+            _ => {}
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    let host = host.ok_or(400u16)?;
+    // Browsers can omit Fetch Metadata on http://*.kiri.local. Origin is
+    // independently authoritative, including the opaque origin "null".
+    // A loopback frontend can be cross-site to a Compose service. Without
+    // an Origin, cross-site metadata alone is enough to refuse a write.
+    let upgrade = upgrade || key;
+    if (upgrade || !matches!(method, "GET" | "HEAD" | "OPTIONS"))
+        && origin.map_or(cross_site, |o| !same_origin(o, host, scheme) && !local_origin(o))
+    {
+        return Err(403);
+    }
+    if (chunked && length.is_some()) || (upgrade && (chunked || length.unwrap_or(0) != 0)) {
+        return Err(400);
+    }
+    out.push_str(if upgrade { "Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n" } else { "Connection: close\r\n\r\n" });
+    let body = if chunked { Body::Chunked(crate::share::ChunkTracker::new()) } else { Body::Length(length.unwrap_or(0)) };
+    Ok(Request { host: host.to_owned(), head: out.into_bytes(), body, upgrade })
+}
+
+/// A client asking for an upgrade is still speaking HTTP until the upstream
+/// accepts it. Do not release buffered bytes on a declined handshake.
+fn begin_request(
+    req: Request,
+    buffered: &[u8],
+    client: &mut impl Write,
+    guest: &mut impl ReadWrite,
+) -> io::Result<Option<Body>> {
+    guest.write_all(&req.head)?;
+    let mut body = req.body;
+    if req.upgrade {
+        let mut reply = Vec::new();
+        let mut buf = [0; 4096];
+        loop {
+            let n = guest.read(&mut buf)?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            reply.extend_from_slice(&buf[..n]);
+            if let Some(end) = reply.windows(4).position(|w| w == b"\r\n\r\n") {
+                client.write_all(&reply)?;
+                client.flush()?;
+                let status = reply[..end].split(|&b| b == b'\r').next().unwrap_or_default();
+                if status == b"HTTP/1.1 101" || status.starts_with(b"HTTP/1.1 101 ") {
+                    body = Body::Upgraded;
+                }
+                break;
+            }
+            if reply.len() > MAX_HEAD {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+    }
+    Ok((!body.forward(buffered, guest)?).then_some(body))
 }
 
 fn serve(mut client: TcpStream, engine: &Engine) -> io::Result<()> {
@@ -474,28 +662,38 @@ fn serve(mut client: TcpStream, engine: &Engine) -> io::Result<()> {
         return Ok(());
     }
     client.set_nodelay(true)?;
-    let Some((head, guest)) = route(&mut client, engine, "http")? else { return Ok(()) };
-    let mut to_guest = std::fs::File::from(guest.fd.try_clone()?);
-    // What the client sent so far goes first, unchanged.
-    to_guest.write_all(&head)?;
-    let mut from_guest = std::fs::File::from(guest.fd.try_clone()?);
+    let Some((body, guest)) = route(&mut client, engine, "http")? else { return Ok(()) };
+    pump_http(client, body, std::fs::File::from(guest.fd.try_clone()?))
+}
+
+fn pump_http(mut client: TcpStream, body: Option<Body>, mut from_guest: std::fs::File) -> io::Result<()> {
+    let mut to_guest = from_guest.try_clone()?;
     let mut client_read = client.try_clone()?;
     let up = std::thread::Builder::new().name("kiri-domain-up".into()).spawn(move || {
-        let _ = io::copy(&mut client_read, &mut to_guest);
-        // SAFETY: half-closing a socket we own.
-        unsafe { libc::shutdown(to_guest.as_raw_fd(), libc::SHUT_WR) };
+        // EOF cancels some handlers. Once the body ends, only watch for
+        // a disconnect and discard any pipelined requests.
+        let mut body = body;
+        let mut buf = [0; 16384];
+        while let Ok(n) = client_read.read(&mut buf) {
+            if n == 0 || forward_body(&mut body, &buf[..n], &mut to_guest).is_err() {
+                break;
+            }
+        }
+        // SAFETY: the client disconnected or framing failed. Wake the response reader too.
+        unsafe { libc::shutdown(to_guest.as_raw_fd(), libc::SHUT_RDWR) };
     })?;
     let _ = io::copy(&mut from_guest, &mut client);
-    let _ = client.shutdown(Shutdown::Write);
+    // SAFETY: the response has ended. Release a blocked upload writer.
+    unsafe { libc::shutdown(from_guest.as_raw_fd(), libc::SHUT_RDWR) };
+    let _ = client.shutdown(Shutdown::Both);
     let _ = up.join();
-    drop(guest);
     Ok(())
 }
 
 /// Reads the request head, finds the container its Host names and connects
 /// to it. `None` once it has answered by itself (no such container, an
 /// unreachable one, or a client that went away).
-fn route(client: &mut impl ReadWrite, engine: &Engine, scheme: &str) -> io::Result<Option<(Vec<u8>, kiri_vmm::VsockStream)>> {
+fn route(client: &mut impl ReadWrite, engine: &Engine, scheme: &str) -> io::Result<Option<(Option<Body>, kiri_vmm::VsockStream)>> {
     let mut head = Vec::with_capacity(2048);
     let mut buf = [0u8; 4096];
     let end = loop {
@@ -512,33 +710,43 @@ fn route(client: &mut impl ReadWrite, engine: &Engine, scheme: &str) -> io::Resu
             return Ok(None);
         }
     };
-    let text = String::from_utf8_lossy(&head[..end]);
-    let mut hosts = text
-        .lines()
-        .skip(1)
-        .filter_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("host")).map(|(_, v)| v.trim().to_owned()));
-    let host = hosts.next().unwrap_or_default();
-    if hosts.next().is_some() {
-        respond(client, 400, "Bad Request", "")?;
+    if end > MAX_HEAD {
+        respond(client, 431, "Request Header Fields Too Large", "")?;
         return Ok(None);
     }
-    let Some(target) = engine.route(&host) else {
-        if index_host(&host) {
+    let req = match request(&head[..end], scheme) {
+        Ok(req) => req,
+        Err(status) => {
+            respond(client, status, if status == 403 { "Forbidden" } else { "Bad Request" }, "")?;
+            return Ok(None);
+        }
+    };
+    let host = req.host.as_str();
+    let Some(target) = engine.route(host) else {
+        if index_host(host) {
             respond(client, 200, "OK", &index_page(&engine.index(), scheme))?;
             return Ok(None);
         }
         // The running containers are listed only for this machine's own
         // names. A page reached through DNS rebinding asks with its own
         // domain as the Host, and could read the list from this answer.
-        let show_running = local_host(&host);
+        let show_running = local_host(host);
         let entries = if show_running { engine.index() } else { Vec::new() };
-        let body = not_found_page(&host, &entries, scheme, show_running);
+        let body = not_found_page(host, &entries, scheme, show_running);
         respond(client, 404, "Not Found", &body)?;
         return Ok(None);
     };
     let port = web_port(engine, &target);
+    if !engine.domain_endpoint(&target) {
+        respond(client, 404, "Not Found", "")?;
+        return Ok(None);
+    }
     match engine.relay_to(target.ip, port) {
-        Ok(g) => Ok(Some((head, g))),
+        Ok(g) => {
+            let mut relay = std::fs::File::from(g.fd.try_clone()?);
+            let body = begin_request(req, &head[end..], client, &mut relay)?;
+            Ok(Some((body, g)))
+        }
         Err(e) => {
             respond(client, 502, "Bad Gateway", &format!("Kiri could not reach the container: {}", escape(&e.to_string())))?;
             Ok(None)
@@ -767,41 +975,33 @@ fn serve_tls(tcp: TcpStream, engine: &Engine, config: Arc<rustls::ServerConfig>)
     tcp.set_nodelay(true)?;
     let conn = rustls::ServerConnection::new(config).map_err(|e| io::Error::other(e.to_string()))?;
     let mut tls = rustls::StreamOwned::new(conn, tcp);
-    let Some((head, guest)) = route(&mut tls, engine, "https")? else {
+    let Some((body, guest)) = route(&mut tls, engine, "https")? else {
         tls.conn.send_close_notify();
         let _ = tls.flush();
         return Ok(());
     };
-    let mut container = std::fs::File::from(guest.fd.try_clone()?);
-    container.write_all(&head)?;
+    pump_tls(tls, body, std::fs::File::from(guest.fd.try_clone()?))
+}
+
+fn pump_tls(mut tls: rustls::StreamOwned<rustls::ServerConnection, TcpStream>, mut body: Option<Body>, mut container: std::fs::File) -> io::Result<()> {
     let (conn, sock) = (&mut tls.conn, &mut tls.sock);
     let mut buf = vec![0u8; 64 * 1024];
-    let mut client_open = true;
-    loop {
-        // Decrypted bytes rustls already holds go first: the socket will not
-        // signal them again.
-        while client_open {
+    'relay: loop {
+        // Keep consuming TLS records after the body, so close_notify and
+        // TCP EOF still release an otherwise idle streaming response.
+        loop {
             match conn.reader().read(&mut buf) {
-                Ok(0) => {
-                    client_open = false;
-                    // SAFETY: half-closing a socket we own.
-                    unsafe { libc::shutdown(container.as_raw_fd(), libc::SHUT_WR) };
-                }
-                Ok(n) => container.write_all(&buf[..n])?,
+                Ok(0) => break 'relay,
+                Ok(n) => forward_body(&mut body, &buf[..n], &mut container)?,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => {
-                    // Closed without TLS's close_notify: the same, for the container.
-                    client_open = false;
-                    // SAFETY: half-closing a socket we own.
-                    unsafe { libc::shutdown(container.as_raw_fd(), libc::SHUT_WR) };
-                }
+                Err(_) => break 'relay,
             }
         }
         while conn.wants_write() {
             conn.write_tls(sock)?;
         }
         let mut fds = [
-            libc::pollfd { fd: sock.as_raw_fd(), events: if client_open { libc::POLLIN } else { 0 }, revents: 0 },
+            libc::pollfd { fd: sock.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: container.as_raw_fd(), events: libc::POLLIN, revents: 0 },
         ];
         // SAFETY: two valid pollfds, owned for the call.
@@ -813,13 +1013,9 @@ fn serve_tls(tcp: TcpStream, engine: &Engine, config: Arc<rustls::ServerConfig>)
             return Err(e);
         }
         let ready = |f: &libc::pollfd| f.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0;
-        if client_open && ready(&fds[0]) {
+        if ready(&fds[0]) {
             match conn.read_tls(sock) {
-                Ok(0) | Err(_) => {
-                    client_open = false;
-                    // SAFETY: half-closing a socket we own.
-                    unsafe { libc::shutdown(container.as_raw_fd(), libc::SHUT_WR) };
-                }
+                Ok(0) | Err(_) => break,
                 Ok(_) => {
                     if conn.process_new_packets().is_err() {
                         let _ = conn.write_tls(sock);
@@ -841,7 +1037,6 @@ fn serve_tls(tcp: TcpStream, engine: &Engine, config: Arc<rustls::ServerConfig>)
             break;
         }
     }
-    drop(guest);
     Ok(())
 }
 
@@ -899,6 +1094,246 @@ fn escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{index_host, index_html, index_page, IndexEntry, candidates, choose, default_ports, Kind, Target};
+
+    #[test]
+    fn domains_report_live_moves_step_aside_and_reclaim() {
+        use std::net::TcpListener;
+        const CHILD: &str = "KIRI_TEST_DOMAIN_LIVE_CHILD";
+        // Private router registry and settings, independent of other tests.
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(format!("kiri-domain-live-{}", std::process::id()));
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "daemon::domains::tests::domains_report_live_moves_step_aside_and_reclaim"])
+                .env(CHILD, "1").env("HOME", &dir).env("KIRI_HOST_LOOPBACK", "on")
+                .env_remove("KIRI_HTTP_PORT").env_remove("KIRI_HTTPS_PORT")
+                .output().unwrap();
+            let _ = std::fs::remove_dir_all(dir);
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let dir = crate::daemon::state_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = crate::daemon::engine::boot_without_vm(&dir);
+        let listeners = [(); 3].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+        let [old, tls, new] = listeners.each_ref().map(|l| l.local_addr().unwrap().port());
+        drop(listeners);
+        let check = |port: u16, serving: bool| {
+            let report = super::report();
+            assert_eq!(report["host_loopback"], true);
+            assert_eq!(report["http"]["port"], port);
+            assert_eq!(report["http"]["serving"], serving);
+            assert_eq!(report["https"]["port"], tls);
+            assert_eq!(report["https"]["serving"], true);
+            assert_eq!(super::routes(port), serving);
+            assert!(super::routes(tls));
+        };
+        super::set_ports(&engine, old, tls).unwrap();
+        check(old, true);
+        let policy = crate::daemon::buildfetch::Policy::for_engine(&engine);
+        let url = format!("http://127.0.0.1:{old}/");
+        let err = policy.get(&url, &mut Vec::new(), &Default::default()).unwrap_err();
+        assert!(err.to_string().contains("refused build destination"));
+        super::set_ports(&engine, new, tls).unwrap();
+        assert!(!super::routes(old));
+        check(new, true);
+        assert!(super::step_aside(new));
+        check(new, false);
+        super::reclaim_idle();
+        check(new, true);
+    }
+
+    #[test]
+    fn domains_reject_cross_site_writes_and_websockets() {
+        let parse = |method: &str, extra: &str| {
+            super::request(format!("{method} / HTTP/1.1\r\nHost: app.kiri.local\r\n{extra}\r\n").as_bytes(), "http")
+        };
+        for origin in ["null", "https://evil.example", "http://evil.example@web.kiri.local", "http://evil.example/web.kiri.local", "http://app.kiri.local.evil.example"] {
+            for (method, extra) in [("POST", ""), ("DELETE", ""), ("GET", "Upgrade: WebSocket\r\n"), ("HEAD", "Sec-WebSocket-Key: key\r\n")] {
+                assert!(matches!(parse(method, &format!("Origin: {origin}\r\n{extra}")), Err(403)), "{method} {origin} {extra}");
+            }
+        }
+        assert!(matches!(parse("POST", "Sec-Fetch-Site: cross-site\r\n"), Err(403)));
+        assert!(matches!(parse("GET", "Upgrade: websocket\r\nSec-Fetch-Site: cross-site\r\n"), Err(403)));
+        assert!(matches!(parse("POST", "Origin: null\r\nOrigin: http://app.kiri.local\r\n"), Err(400)));
+        assert!(parse("GET", "Origin: null\r\nSec-Fetch-Site: cross-site\r\n").is_ok());
+        assert!(parse("HEAD", "Origin: https://other.example\r\n").is_ok());
+        assert!(parse("POST", "").is_ok());
+        assert!(parse("POST", "Origin: http://APP.kiri.local:80\r\n").is_ok());
+        assert!(parse("GET", "Upgrade: websocket\r\nOrigin: http://app.kiri.local\r\n").is_ok());
+        assert!(parse("GET", "Upgrade: h2c, WebSocket\r\nOrigin: http://localhost:5173\r\nSec-Fetch-Site: cross-site\r\n").unwrap().upgrade);
+        assert!(matches!(parse("GET", "Upgrade: h2c, WebSocket\r\nOrigin: https://evil.example\r\n"), Err(403)));
+        assert!(super::same_origin("https://app.kiri.local:8443", "app.kiri.local:8443", "https"));
+        assert!(super::same_origin("https://app.kiri.local", "app.kiri.local:443", "https"));
+    }
+
+    #[test]
+    fn domains_allow_preflights_and_local_development_origins() {
+        let parse = |method: &str, host: &str, origin: &str| {
+            let head = format!("{method} / HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nSec-Fetch-Site: cross-site\r\n\r\n");
+            super::request(head.as_bytes(), "http")
+        };
+        for origin in ["http://localhost:5173", "https://evil.example"] {
+            assert!(parse("OPTIONS", "api.kiri.local", origin).is_ok());
+        }
+        assert!(parse("POST", "api.shop.kiri.local", "http://web.shop.kiri.local").is_ok());
+        for origin in ["http://localhost:5173", "http://127.0.0.1", "http://[::1]:8080", "https://web.kiri.localhost", "http://api.kiri.local:8080"] {
+            assert!(parse("POST", "api.kiri.local", origin).is_ok(), "{origin}");
+        }
+        for origin in ["https://evil.example", "null", "http://localhost:bad", "file://localhost", "http://web.kiri.local.."] {
+            assert!(matches!(parse("POST", "api.kiri.local", origin), Err(403)), "{origin}");
+        }
+        assert!(super::same_origin("http://app.kiri.local.", "app.kiri.local", "http"));
+        assert!(super::same_origin("https://app.kiri.local", "app.kiri.local.:443", "https"));
+        assert!(!super::same_origin("http://app.kiri.local..", "app.kiri.local", "http"));
+    }
+
+    #[test]
+    fn domains_forward_h2c_posts_as_http11() {
+        for offer in ["h2c", "", "notwebsocket"] {
+            let head = format!("POST / HTTP/1.1\r\nHost: app.kiri.local\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: {offer}\r\nHTTP2-Settings: abc\r\nContent-Length: 3\r\n\r\n");
+            let req = super::request(head.as_bytes(), "http").unwrap();
+            let mut guest = std::io::Cursor::new(Vec::new());
+            assert!(super::begin_request(req, b"abc", &mut Vec::new(), &mut guest).unwrap().is_none());
+            assert_eq!(guest.into_inner(), b"POST / HTTP/1.1\r\nHost: app.kiri.local\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc");
+        }
+    }
+
+    // A handler watching its request context aborts on EOF. Wait for a
+    // quiet socket before replying, then leave the response stream idle.
+    fn slow_response(https: bool, post: bool) {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+        use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned};
+
+        let timeout = Some(Duration::from_secs(3));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        tcp.set_read_timeout(timeout).unwrap();
+        let (router, _) = listener.accept().unwrap();
+        let (guest, mut backend) = UnixStream::pair().unwrap();
+        let guest = std::fs::File::from(std::os::fd::OwnedFd::from(guest));
+        let head = if post { "POST / HTTP/1.1\r\nContent-Length: 3" } else { "GET / HTTP/1.1" };
+        let head = format!("{head}\r\nHost: localhost\r\n\r\n");
+        let scheme = if https { "https" } else { "http" };
+        let mut expected = super::request(head.as_bytes(), scheme).unwrap().head;
+        let head_len = head.len();
+        let start = move |mut client: &mut dyn super::ReadWrite, mut guest: std::fs::File| {
+            let mut received = vec![0; head_len];
+            client.read_exact(&mut received).unwrap();
+            let req = super::request(&received, scheme).unwrap();
+            let body = super::begin_request(req, &[], &mut client, &mut guest).unwrap();
+            (body, guest)
+        };
+        let (mut client, pump): (Box<dyn super::ReadWrite>, _) = if https {
+            let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+            let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+            let mut roots = RootCertStore::empty();
+            roots.add(cert.cert.der().clone()).unwrap();
+            let server = ServerConfig::builder().with_no_client_auth().with_single_cert(vec![cert.cert.into()], key.into()).unwrap();
+            let config = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+            let conn = ClientConnection::new(config.into(), "localhost".try_into().unwrap()).unwrap();
+            let mut tls = StreamOwned::new(ServerConnection::new(server.into()).unwrap(), router);
+            (Box::new(StreamOwned::new(conn, tcp)), std::thread::spawn(move || {
+                let (body, guest) = start(&mut tls, guest);
+                super::pump_tls(tls, body, guest)
+            }))
+        } else {
+            (Box::new(tcp), std::thread::spawn(move || {
+                let mut router = router;
+                let (body, guest) = start(&mut router, guest);
+                super::pump_http(router, body, guest)
+            }))
+        };
+        client.write_all(head.as_bytes()).unwrap();
+        if post {
+            expected.extend_from_slice(b"abc");
+            client.write_all(b"abc").unwrap();
+        }
+        client.write_all(b"GET /second HTTP/1.1\r\n\r\n").unwrap();
+        client.flush().unwrap();
+        backend.set_read_timeout(timeout).unwrap();
+        let mut received = vec![0; expected.len()];
+        backend.read_exact(&mut received).unwrap();
+        assert_eq!(received, expected);
+        backend.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let result = backend.read(&mut [0]);
+        assert!(matches!(result, Err(ref e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)), "{result:?}");
+        let reply = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+        backend.write_all(reply).unwrap();
+        let mut received = vec![0; reply.len()];
+        client.read_exact(&mut received).unwrap();
+        assert_eq!(received, reply);
+        drop(client);
+        backend.set_read_timeout(timeout).unwrap();
+        assert_eq!(backend.read(&mut [0]).unwrap(), 0, "idle stream leaked after disconnect");
+        pump.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn domains_http_waits_for_slow_response() {
+        slow_response(false, false);
+        slow_response(false, true);
+    }
+
+    #[test]
+    fn domains_https_waits_for_slow_response() {
+        slow_response(true, false);
+        slow_response(true, true);
+    }
+
+    #[test]
+    fn domains_forward_one_request_even_when_pipelined() {
+        const NEXT: &[u8] = b"POST / HTTP/1.1\r\nHost: app.kiri.local\r\nOrigin: null\r\n\r\n";
+        for scheme in ["http", "https"] {
+            for (method, framing, body) in [
+                ("GET", "", ""),
+                ("POST", "Content-Length: 3\r\n", "abc"),
+                ("POST", "Transfer-Encoding: chunked\r\n", "3\r\nabc\r\n0\r\nX-Test: ok\r\n\r\n"),
+            ] {
+                let head = format!("{method} / HTTP/1.1\r\nHost: app.kiri.local\r\nConnection: keep-alive\r\n{framing}\r\n");
+                let wire = [body.as_bytes(), NEXT].concat();
+                for split in 0..=wire.len() {
+                    let req = super::request(head.as_bytes(), scheme).unwrap();
+                    let mut guest = std::io::Cursor::new(Vec::new());
+                    if let Some(mut remaining) = super::begin_request(req, &wire[..split], &mut Vec::new(), &mut guest).unwrap() {
+                        assert!(remaining.forward(&wire[split..], &mut guest).unwrap());
+                    }
+                    let sent = String::from_utf8(guest.into_inner()).unwrap();
+                    assert_eq!(sent, format!("{method} / HTTP/1.1\r\nHost: app.kiri.local\r\n{framing}Connection: close\r\n\r\n{body}"));
+                }
+            }
+        }
+        for framing in ["Content-Length: 1\r\nTransfer-Encoding: chunked", "Content-Length: 2\r\nContent-Length: 3", "Transfer-Encoding : chunked"] {
+            assert!(matches!(super::request(format!("POST / HTTP/1.1\r\nHost: app.kiri.local\r\n{framing}\r\n\r\n").as_bytes(), "http"), Err(400)));
+        }
+    }
+
+    #[test]
+    fn domains_release_upgrade_bytes_only_after_switching_protocols() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        for (status, switch) in [("200 OK", false), ("101 Switching Protocols", true)] {
+            let (mut guest, mut backend) = UnixStream::pair().unwrap();
+            let req = super::request(b"GET / HTTP/1.1\r\nHost: app.kiri.local\r\nUpgrade: websocket\r\n\r\n", "http").unwrap();
+            let mut expected = req.head.clone();
+            let reply = format!("HTTP/1.1 {status}\r\n\r\n");
+            backend.write_all(reply.as_bytes()).unwrap();
+            let mut client = Vec::new();
+            let body = super::begin_request(req, b"next", &mut client, &mut guest).unwrap();
+            assert_eq!(body.is_some(), switch);
+            assert_eq!(client, reply.as_bytes());
+            drop(guest);
+            let mut received = Vec::new();
+            backend.read_to_end(&mut received).unwrap();
+            if switch {
+                expected.extend_from_slice(b"next");
+            }
+            assert_eq!(received, expected);
+        }
+    }
 
     /// Back to the start: Kiri's routers return to 80 and 443 (or the
     /// environment's ports); a test copy's stop, unless the environment
