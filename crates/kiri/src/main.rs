@@ -48,7 +48,7 @@ mod hostrelay;
 mod cli_pins;
 #[cfg(any(unix, windows))]
 mod client;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 mod credhelper;
 #[cfg(unix)]
 mod daemon;
@@ -498,8 +498,8 @@ fn exit_cli(result: std::io::Result<()>, cmd_label: Option<&str>) -> ExitCode {
 fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().collect();
     flavor::init();
-    #[cfg(target_os = "macos")]
-    if credhelper::multicall_name(raw_args.first().map(String::as_str)).is_some() {
+    #[cfg(any(target_os = "macos", windows))]
+    if credhelper::active_multicall_name(raw_args.first().map(String::as_str)).is_some() {
         let helper_args = raw_args.get(1..).unwrap_or(&[]);
         return credhelper::run_cli(helper_args);
     }

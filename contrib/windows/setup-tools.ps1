@@ -84,6 +84,7 @@ $inPlace = (Resolve-Path $Bundle).Path.TrimEnd('\') -ieq $dir.TrimEnd('\')
 if (-not $inPlace) { Copy-Item (Join-Path $Bundle "bin\docker.exe"), (Join-Path $Bundle "bin\kiri.exe") $bin -Force }
 Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "kiri-forge.exe")
 Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "kfg.exe")
+Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "docker-credential-wincred.exe")
 # Kiri's bin last on this user's PATH: a docker CLI already installed keeps
 # winning. Through the registry so the value keeps its kind (REG_EXPAND_SZ)
 # and its %USERPROFILE%-style entries; SetEnvironmentVariable would flatten

@@ -286,7 +286,7 @@ if ($Uninstall) {
   # kiri or docker command still running from Kiri's folder (`kiri share`, a
   # docker compose up) goes too, before the engine in WSL stops (below).
   Step "Kiri commands still running stopped" {
-    Get-Process kiri, kiri-forge, kfg, docker, docker-compose, docker-buildx -ErrorAction SilentlyContinue |
+    Get-Process kiri, kiri-forge, kfg, docker-credential-wincred, docker, docker-compose, docker-buildx -ErrorAction SilentlyContinue |
       Where-Object { $_.Path -and $_.Path.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase) } |
       Stop-Process -Force
   }
@@ -429,6 +429,7 @@ function Copy-Multicall([string]$Source, [string]$Destination) {
 Copy-Item (Join-Path $Bundle "bin\docker.exe"), (Join-Path $Bundle "bin\kiri.exe") $bin -Force
 Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "kiri-forge.exe")
 Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "kfg.exe")
+Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "docker-credential-wincred.exe")
 Copy-Item (Join-Path $Bundle "bin\cli-plugins\*.exe") $plugins -Force
 Set-KiriPath $true
 Set-KiriPlugins $true

@@ -369,9 +369,9 @@ pub fn find_windows_cli_plugins(exe: Option<&Path>, local_app_data: Option<&Path
     candidates.into_iter().find(|p| p.is_dir())
 }
 
-/// Ensures `bin_dir/kiri-forge.exe` and `bin_dir/kfg.exe` mirror `kiri_exe`
-/// (hardlinked when supported, otherwise copied atomically) for Windows
-/// multicall dispatch.
+/// Ensures `bin_dir/kiri-forge.exe`, `bin_dir/kfg.exe`, and
+/// `bin_dir/docker-credential-wincred.exe` mirror `kiri_exe` (hardlinked when
+/// supported, otherwise copied atomically) for Windows multicall dispatch.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub fn ensure_windows_forge_exe(bin_dir: &Path, kiri_exe: &Path) -> io::Result<()> {
     let Ok(src_meta) = std::fs::metadata(kiri_exe) else {
@@ -380,7 +380,7 @@ pub fn ensure_windows_forge_exe(bin_dir: &Path, kiri_exe: &Path) -> io::Result<(
     if !src_meta.is_file() {
         return Ok(());
     }
-    for exe_name in ["kiri-forge.exe", "kfg.exe"] {
+    for exe_name in ["kiri-forge.exe", "kfg.exe", "docker-credential-wincred.exe"] {
         let target = bin_dir.join(exe_name);
         if let Ok(dst_meta) = std::fs::metadata(&target)
             && dst_meta.is_file()
@@ -1643,22 +1643,26 @@ mod tests {
         let kiri_exe = bin.join("kiri.exe");
         let forge_exe = bin.join("kiri-forge.exe");
         let kfg_exe = bin.join("kfg.exe");
+        let wincred_exe = bin.join("docker-credential-wincred.exe");
 
         // No kiri.exe yet -> no-op.
         ensure_windows_forge_exe(&bin, &kiri_exe).unwrap();
         assert!(!forge_exe.exists());
         assert!(!kfg_exe.exists());
+        assert!(!wincred_exe.exists());
 
         std::fs::write(&kiri_exe, b"kiri-v1").unwrap();
         ensure_windows_forge_exe(&bin, &kiri_exe).unwrap();
         assert_eq!(std::fs::read(&forge_exe).unwrap(), b"kiri-v1");
         assert_eq!(std::fs::read(&kfg_exe).unwrap(), b"kiri-v1");
+        assert_eq!(std::fs::read(&wincred_exe).unwrap(), b"kiri-v1");
 
-        // Upgrade kiri.exe to different size -> updates kiri-forge.exe and kfg.exe.
+        // Upgrade kiri.exe to different size -> updates kiri-forge.exe, kfg.exe and docker-credential-wincred.exe.
         std::fs::write(&kiri_exe, b"kiri-v2-longer").unwrap();
         ensure_windows_forge_exe(&bin, &kiri_exe).unwrap();
         assert_eq!(std::fs::read(&forge_exe).unwrap(), b"kiri-v2-longer");
         assert_eq!(std::fs::read(&kfg_exe).unwrap(), b"kiri-v2-longer");
+        assert_eq!(std::fs::read(&wincred_exe).unwrap(), b"kiri-v2-longer");
         let _ = std::fs::remove_dir_all(&root);
     }
 

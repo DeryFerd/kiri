@@ -1,17 +1,16 @@
-//! Built-in `docker-credential-osxkeychain` multicall helper (#1450).
+//! Built-in Docker credential helper multicall (`docker-credential-osxkeychain`
+//! on macOS, #1450; `docker-credential-wincred` on Windows, #1595).
 //!
-//! When `kiri` is invoked via a symlink named `docker-credential-osxkeychain`,
-//! it implements the Docker credential helper protocol (`store`, `get`,
-//! `erase`, `list`, `version`) backed by the macOS login Keychain using the
-//! same `kSecClassInternetPassword` / `"Docker Credentials"` item layout as
-//! upstream `docker-credential-osxkeychain` and `ui/logins.rs`.
+//! Implements the Docker credential helper protocol (`store`, `get`, `erase`,
+//! `list`, `version`) backed by the macOS login Keychain or Windows Credential
+//! Manager using the same `"Docker Credentials"` item layout as upstream
+//! `docker-credential-helpers` and `ui/logins.rs`.
 
 use std::collections::BTreeMap;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use std::io;
 use std::io::{Read, Write};
-use std::path::Path;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use std::process::ExitCode;
 
 use serde::{Deserialize, Serialize};
@@ -20,24 +19,50 @@ use serde::{Deserialize, Serialize};
 /// keychain failure (`docker-credential-helpers/credentials/error.go`).
 pub const ERR_NOT_FOUND: &str = "credentials not found in native keychain";
 
-/// Keychain label shared with upstream `docker-credential-osxkeychain` and
-/// `crates/kiri/src/ui/logins.rs`.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+/// Credential label shared with upstream `docker-credential-osxkeychain`,
+/// `docker-credential-wincred`, and `crates/kiri/src/ui/logins.rs`.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 const LABEL: &str = "Docker Credentials";
+
+/// Docker Hub canonical key used by Docker CLI and `ui/logins.rs`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+const DOCKER_HUB_URL: &str = "https://index.docker.io/v1/";
 
 /// Cap stdin reads so malformed callers cannot force unbounded allocation.
 const MAX_STDIN: u64 = 1024 * 1024;
 
-const USAGE: &str = "Usage: docker-credential-osxkeychain <store|get|erase|list|version>";
+const OSXKEYCHAIN_NAME: &str = "docker-credential-osxkeychain";
+const WINCRED_NAME: &str = "docker-credential-wincred";
 
-/// Detects multicall invocation as `docker-credential-osxkeychain`.
+fn usage_for(helper_name: &str) -> String {
+    format!("Usage: {helper_name} <store|get|erase|list|version>")
+}
+
+/// Detects multicall invocation as `docker-credential-osxkeychain` or
+/// `docker-credential-wincred` (with or without `.exe`, case-insensitive on
+/// Windows).
 pub fn multicall_name(argv0: Option<&str>) -> Option<&'static str> {
     let raw = argv0?;
-    let name = Path::new(raw).file_name()?.to_str()?;
-    if name == "docker-credential-osxkeychain" {
-        Some("docker-credential-osxkeychain")
+    let name = raw.rsplit(['/', '\\']).next()?;
+    if name == OSXKEYCHAIN_NAME {
+        Some(OSXKEYCHAIN_NAME)
+    } else if name.eq_ignore_ascii_case(WINCRED_NAME) || name.eq_ignore_ascii_case("docker-credential-wincred.exe") {
+        Some(WINCRED_NAME)
     } else {
         None
+    }
+}
+
+/// Returns the multicall helper name active on the current OS, if `argv0`
+/// matches it.
+#[cfg(any(target_os = "macos", windows))]
+pub fn active_multicall_name(argv0: Option<&str>) -> Option<&'static str> {
+    match multicall_name(argv0) {
+        #[cfg(target_os = "macos")]
+        Some(OSXKEYCHAIN_NAME) => Some(OSXKEYCHAIN_NAME),
+        #[cfg(windows)]
+        Some(WINCRED_NAME) => Some(WINCRED_NAME),
+        _ => None,
     }
 }
 
@@ -155,12 +180,60 @@ pub struct Credentials {
     pub secret: String,
 }
 
+/// Candidate Credential Manager `TargetName` keys for `docker-credential-wincred`
+/// lookups and erases: always tries the exact trimmed `ServerURL` first, then
+/// (only for root-level registry URLs, never OAuth sub-paths like
+/// `/v1/access-token` or `/v1/refresh-token`) falls back to the Docker Hub
+/// canonical URL, the bare `host[:port]` key `ui/logins.rs` writes, and the
+/// normalized `https://` / `http://` URLs.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn wincred_lookup_keys(raw_url: &str, server: &ParsedServer) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut push_unique = |k: String| {
+        if !k.is_empty() && !keys.iter().any(|existing| existing == &k) {
+            keys.push(k);
+        }
+    };
+    let trimmed = raw_url.trim();
+    push_unique(trimmed.to_owned());
+
+    let host_lower = server.host.to_ascii_lowercase();
+    let is_hub_root = matches!(
+        host_lower.as_str(),
+        "docker.io" | "index.docker.io" | "registry-1.docker.io" | "registry.hub.docker.com"
+    ) && server.port.is_none()
+        && matches!(server.path.as_str(), "" | "/" | "/v1" | "/v1/");
+    if is_hub_root {
+        push_unique(DOCKER_HUB_URL.to_owned());
+        return keys;
+    }
+
+    if matches!(server.path.as_str(), "" | "/") {
+        let host_port = match server.port.filter(|&p| p != 0) {
+            Some(p) if host_lower.contains(':') => format!("[{host_lower}]:{p}"),
+            Some(p) => format!("{host_lower}:{p}"),
+            None => host_lower,
+        };
+        push_unique(host_port);
+        push_unique(server.to_url());
+        let alt = ParsedServer {
+            protocol: match server.protocol {
+                Protocol::Http => Protocol::Https,
+                Protocol::Https => Protocol::Http,
+            },
+            ..server.clone()
+        };
+        push_unique(alt.to_url());
+    }
+    keys
+}
+
 /// Abstract credential store so protocol handling is tested deterministically
-/// on every OS without touching the user's login Keychain.
+/// on every OS without touching the user's native keychain or Credential Manager.
 pub trait Store {
-    fn store(&mut self, server: &ParsedServer, username: &str, secret: &str) -> Result<(), String>;
-    fn get(&mut self, server: &ParsedServer) -> Result<Option<(String, String)>, String>;
-    fn erase(&mut self, server: &ParsedServer) -> Result<(), String>;
+    fn store(&mut self, raw_url: &str, server: &ParsedServer, username: &str, secret: &str) -> Result<(), String>;
+    fn get(&mut self, raw_url: &str, server: &ParsedServer) -> Result<Option<(String, String)>, String>;
+    fn erase(&mut self, raw_url: &str, server: &ParsedServer) -> Result<(), String>;
     fn list(&mut self) -> Result<BTreeMap<String, String>, String>;
 }
 
@@ -177,16 +250,18 @@ fn read_limited(mut r: impl Read) -> Result<Vec<u8>, String> {
 }
 
 /// Executes one Docker credential helper command (`store`, `get`, `erase`,
-/// `list`, `version`). Per the Docker credential helper contract, both normal
-/// JSON payloads and error messages are written to `stdout`.
-pub fn dispatch<S: Store>(args: &[String], stdin: impl Read, mut stdout: impl Write, store: &mut S) -> bool {
+/// `list`, `version`) for `helper_name`. Per the Docker credential helper
+/// contract, both normal JSON payloads and error messages are written to
+/// `stdout`.
+pub fn dispatch_named<S: Store>(helper_name: &str, args: &[String], stdin: impl Read, mut stdout: impl Write, store: &mut S) -> bool {
+    let usage = usage_for(helper_name);
     let Some(cmd) = args.first().map(String::as_str) else {
-        let _ = writeln!(stdout, "{USAGE}");
+        let _ = writeln!(stdout, "{usage}");
         return false;
     };
     let res: Result<(), String> = match cmd {
         "version" => {
-            let _ = writeln!(stdout, "docker-credential-osxkeychain (kiri {})", env!("CARGO_PKG_VERSION"));
+            let _ = writeln!(stdout, "{helper_name} (kiri {})", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         "store" => (|| {
@@ -195,15 +270,16 @@ pub fn dispatch<S: Store>(args: &[String], stdin: impl Read, mut stdout: impl Wr
             if creds.username.is_empty() {
                 return Err("no username".to_owned());
             }
-            let server = parse_server_url(&creds.server_url)?;
-            store.store(&server, &creds.username, &creds.secret)
+            let trimmed = creds.server_url.trim();
+            let server = parse_server_url(trimmed)?;
+            store.store(trimmed, &server, &creds.username, &creds.secret)
         })(),
         "get" => (|| {
             let raw = read_limited(stdin)?;
             let url = String::from_utf8(raw).map_err(|_| "server URL is not valid UTF-8".to_owned())?;
             let trimmed = url.trim();
             let server = parse_server_url(trimmed)?;
-            let Some((username, secret)) = store.get(&server)? else {
+            let Some((username, secret)) = store.get(trimmed, &server)? else {
                 return Err(ERR_NOT_FOUND.to_owned());
             };
             let payload = Credentials {
@@ -218,8 +294,9 @@ pub fn dispatch<S: Store>(args: &[String], stdin: impl Read, mut stdout: impl Wr
         "erase" => (|| {
             let raw = read_limited(stdin)?;
             let url = String::from_utf8(raw).map_err(|_| "server URL is not valid UTF-8".to_owned())?;
-            let server = parse_server_url(url.trim())?;
-            store.erase(&server)
+            let trimmed = url.trim();
+            let server = parse_server_url(trimmed)?;
+            store.erase(trimmed, &server)
         })(),
         "list" => (|| {
             let entries = store.list()?;
@@ -227,7 +304,7 @@ pub fn dispatch<S: Store>(args: &[String], stdin: impl Read, mut stdout: impl Wr
             let _ = writeln!(stdout);
             Ok(())
         })(),
-        _ => Err(USAGE.to_owned()),
+        _ => Err(usage),
     };
     match res {
         Ok(()) => true,
@@ -238,11 +315,247 @@ pub fn dispatch<S: Store>(args: &[String], stdin: impl Read, mut stdout: impl Wr
     }
 }
 
+#[cfg(test)]
+pub fn dispatch<S: Store>(args: &[String], stdin: impl Read, stdout: impl Write, store: &mut S) -> bool {
+    dispatch_named(OSXKEYCHAIN_NAME, args, stdin, stdout, store)
+}
+
 #[cfg(target_os = "macos")]
 pub fn run_cli(args: &[String]) -> ExitCode {
     let mut store = mac::Keychain;
-    let ok = dispatch(args, io::stdin().lock(), io::stdout().lock(), &mut store);
+    let ok = dispatch_named(OSXKEYCHAIN_NAME, args, io::stdin().lock(), io::stdout().lock(), &mut store);
     if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+#[cfg(windows)]
+pub fn run_cli(args: &[String]) -> ExitCode {
+    let mut store = win::CredManager;
+    let ok = dispatch_named(WINCRED_NAME, args, io::stdin().lock(), io::stdout().lock(), &mut store);
+    if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+/// Windows Credential Manager backend (`docker-credential-wincred`, #1595).
+#[cfg(windows)]
+mod win {
+    use std::collections::BTreeMap;
+    use std::ffi::c_void;
+    use std::io;
+    use std::ptr::{null, null_mut};
+
+    use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
+    use windows_sys::Win32::Security::Credentials::{
+        CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIAL_ATTRIBUTEW, CREDENTIALW, CredDeleteW,
+        CredEnumerateW, CredFree, CredReadW, CredWriteW,
+    };
+
+    use super::{LABEL, ParsedServer, Store, wincred_lookup_keys};
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    /// Reads a NUL-terminated UTF-16 string, or "" if null.
+    ///
+    /// # Safety
+    /// `p` must be null or point to a valid NUL-terminated UTF-16 string.
+    unsafe fn from_wide(p: *const u16) -> String {
+        if p.is_null() {
+            return String::new();
+        }
+        let mut n = 0;
+        // SAFETY: caller guarantees NUL-terminated UTF-16 string.
+        while unsafe { *p.add(n) } != 0 {
+            n += 1;
+        }
+        // SAFETY: `n` units before the NUL terminator.
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, n) })
+    }
+
+    /// True if the credential carries the `"label" = "Docker Credentials"`
+    /// attribute written by `docker-credential-wincred` and `ui/logins.rs`.
+    ///
+    /// # Safety
+    /// `c` must be a valid credential returned by `CredReadW` or `CredEnumerateW`.
+    unsafe fn has_docker_label(c: &CREDENTIALW) -> bool {
+        if c.Attributes.is_null() {
+            return false;
+        }
+        // SAFETY: `AttributeCount` attributes in the returned buffer.
+        let attrs = unsafe { std::slice::from_raw_parts(c.Attributes, c.AttributeCount as usize) };
+        attrs.iter().any(|a| {
+            // SAFETY: valid NUL-terminated keyword and byte slice value.
+            let keyword = unsafe { from_wide(a.Keyword) };
+            let value = if a.Value.is_null() {
+                &[][..]
+            } else {
+                unsafe { std::slice::from_raw_parts(a.Value, a.ValueSize as usize) }
+            };
+            keyword == "label" && value == LABEL.as_bytes()
+        })
+    }
+
+    fn read_key(key: &str, require_label: bool) -> Result<Option<(String, String)>, String> {
+        let target = wide(key);
+        let mut cred: *mut CREDENTIALW = null_mut();
+        // SAFETY: NUL-terminated target name and out-pointer freed with `CredFree`.
+        if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred) } == 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
+                return Ok(None);
+            }
+            return Err(format!("Credential Manager read failed: {err}"));
+        }
+        if cred.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: valid credential pointer returned by `CredReadW`, freed before return.
+        let result = unsafe {
+            let c = &*cred;
+            if require_label && !has_docker_label(c) {
+                Ok(None)
+            } else {
+                let username = from_wide(c.UserName);
+                let mut secret = if c.CredentialBlob.is_null() || c.CredentialBlobSize == 0 {
+                    Vec::new()
+                } else {
+                    std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec()
+                };
+                match String::from_utf8(std::mem::take(&mut secret)) {
+                    Ok(s) => Ok(Some((username, s))),
+                    Err(e) => {
+                        let mut bytes = e.into_bytes();
+                        bytes.fill(0);
+                        Err("stored credential secret is not valid UTF-8".to_owned())
+                    }
+                }
+            }
+        };
+        // SAFETY: `cred` was allocated by `CredReadW`.
+        unsafe { CredFree(cred as *const c_void) };
+        result
+    }
+
+    fn delete_key(key: &str) -> Result<bool, String> {
+        let target = wide(key);
+        // SAFETY: NUL-terminated target name.
+        if unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) } != 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
+            return Ok(false);
+        }
+        Err(format!("Credential Manager delete failed: {err}"))
+    }
+
+    pub struct CredManager;
+
+    /// Windows Credential Manager generic credential blob limit
+    /// (`CRED_MAX_CREDENTIAL_BLOB_SIZE` = 5 * 512 bytes).
+    const MAX_CREDENTIAL_BLOB_BYTES: usize = 2560;
+
+    impl Store for CredManager {
+        fn store(&mut self, raw_url: &str, _server: &ParsedServer, username: &str, secret: &str) -> Result<(), String> {
+            let mut target = wide(raw_url);
+            let mut user = wide(username);
+            let mut keyword = wide("label");
+            let mut label = LABEL.as_bytes().to_vec();
+            let mut secret_bytes = secret.as_bytes().to_vec();
+            if secret_bytes.len() > MAX_CREDENTIAL_BLOB_BYTES {
+                secret_bytes.fill(0);
+                return Err(format!(
+                    "credential secret exceeds Windows Credential Manager {MAX_CREDENTIAL_BLOB_BYTES}-byte limit"
+                ));
+            }
+            let blob_len = secret_bytes.len() as u32;
+            // SAFETY: plain Win32 structs; zero-initialized default is valid.
+            let mut attr: CREDENTIAL_ATTRIBUTEW = unsafe { std::mem::zeroed() };
+            attr.Keyword = keyword.as_mut_ptr();
+            attr.ValueSize = label.len() as u32;
+            attr.Value = label.as_mut_ptr();
+            // SAFETY: as above.
+            let mut c: CREDENTIALW = unsafe { std::mem::zeroed() };
+            c.Type = CRED_TYPE_GENERIC;
+            c.TargetName = target.as_mut_ptr();
+            c.CredentialBlobSize = blob_len;
+            c.CredentialBlob = if secret_bytes.is_empty() { null_mut() } else { secret_bytes.as_mut_ptr() };
+            c.Persist = CRED_PERSIST_LOCAL_MACHINE;
+            c.AttributeCount = 1;
+            c.Attributes = &mut attr;
+            c.UserName = user.as_mut_ptr();
+            // SAFETY: all pointers inside `c` outlive the `CredWriteW` call.
+            let ok = unsafe { CredWriteW(&c, 0) } != 0;
+            let err = (!ok).then(io::Error::last_os_error);
+            secret_bytes.fill(0);
+            if let Some(e) = err {
+                Err(format!("Credential Manager write failed: {e}"))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn get(&mut self, raw_url: &str, server: &ParsedServer) -> Result<Option<(String, String)>, String> {
+            // Require the "Docker Credentials" label on every key (including the
+            // exact target name), matching upstream `docker-credential-wincred`
+            // so unrelated Windows generic credentials are never exposed.
+            for key in wincred_lookup_keys(raw_url, server) {
+                if let Some(found) = read_key(&key, true)? {
+                    return Ok(Some(found));
+                }
+            }
+            Ok(None)
+        }
+
+        fn erase(&mut self, raw_url: &str, server: &ParsedServer) -> Result<(), String> {
+            let keys = wincred_lookup_keys(raw_url, server);
+            if let Some(first) = keys.first() {
+                let _ = delete_key(first)?;
+            }
+            // Clear any duplicate Docker-labeled fallback entries (for example
+            // an entry saved by `ui/logins.rs` under bare `ghcr.io` alongside
+            // `https://ghcr.io`) without touching unlabeled non-Docker items.
+            for fallback in keys.iter().skip(1) {
+                if read_key(fallback, true)?.is_some() {
+                    let _ = delete_key(fallback)?;
+                }
+            }
+            Ok(())
+        }
+
+        fn list(&mut self) -> Result<BTreeMap<String, String>, String> {
+            let mut count = 0u32;
+            let mut creds: *mut *mut CREDENTIALW = null_mut();
+            // SAFETY: enumerating all user credentials; freed below via `CredFree`.
+            if unsafe { CredEnumerateW(null(), 0, &mut count, &mut creds) } == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
+                    return Ok(BTreeMap::new());
+                }
+                return Err(format!("Credential Manager list failed: {err}"));
+            }
+            if creds.is_null() {
+                return Ok(BTreeMap::new());
+            }
+            let mut map = BTreeMap::new();
+            // SAFETY: `count` pointers returned by `CredEnumerateW`, freed below.
+            unsafe {
+                for &p in std::slice::from_raw_parts(creds, count as usize) {
+                    if p.is_null() {
+                        continue;
+                    }
+                    let c = &*p;
+                    if c.Type == CRED_TYPE_GENERIC && has_docker_label(c) {
+                        let target = from_wide(c.TargetName);
+                        if !target.is_empty() {
+                            map.insert(target, from_wide(c.UserName));
+                        }
+                    }
+                }
+                CredFree(creds as *const c_void);
+            }
+            Ok(map)
+        }
+    }
 }
 
 /// macOS login Keychain backend via `Security.framework`.
@@ -458,7 +771,7 @@ mod mac {
     pub struct Keychain;
 
     impl Store for Keychain {
-        fn store(&mut self, server: &ParsedServer, username: &str, secret: &str) -> Result<(), String> {
+        fn store(&mut self, _raw_url: &str, server: &ParsedServer, username: &str, secret: &str) -> Result<(), String> {
             let label = cf_str(LABEL);
             let host = cf_str(&server.host);
             let port_cf = server.port.map(|p| cf_i32(i32::from(p)));
@@ -559,7 +872,7 @@ mod mac {
             Err(format!("Keychain error {status}"))
         }
 
-        fn get(&mut self, server: &ParsedServer) -> Result<Option<(String, String)>, String> {
+        fn get(&mut self, _raw_url: &str, server: &ParsedServer) -> Result<Option<(String, String)>, String> {
             let label = cf_str(LABEL);
             let host = cf_str(&server.host);
             let port_cf = cf_i32(i32::from(server.port.unwrap_or(0)));
@@ -637,7 +950,7 @@ mod mac {
             Ok(None)
         }
 
-        fn erase(&mut self, server: &ParsedServer) -> Result<(), String> {
+        fn erase(&mut self, _raw_url: &str, server: &ParsedServer) -> Result<(), String> {
             let label = cf_str(LABEL);
             let host = cf_str(&server.host);
             let port_cf = cf_i32(i32::from(server.port.unwrap_or(0)));
@@ -753,12 +1066,12 @@ mod tests {
     }
 
     impl Store for MemStore {
-        fn store(&mut self, server: &ParsedServer, username: &str, secret: &str) -> Result<(), String> {
+        fn store(&mut self, _raw_url: &str, server: &ParsedServer, username: &str, secret: &str) -> Result<(), String> {
             self.items.insert(server.clone(), (username.to_owned(), secret.to_owned()));
             Ok(())
         }
 
-        fn get(&mut self, server: &ParsedServer) -> Result<Option<(String, String)>, String> {
+        fn get(&mut self, _raw_url: &str, server: &ParsedServer) -> Result<Option<(String, String)>, String> {
             if let Some(v) = self.items.get(server) {
                 return Ok(Some(v.clone()));
             }
@@ -772,7 +1085,7 @@ mod tests {
             Ok(self.items.get(&alt).cloned())
         }
 
-        fn erase(&mut self, server: &ParsedServer) -> Result<(), String> {
+        fn erase(&mut self, _raw_url: &str, server: &ParsedServer) -> Result<(), String> {
             self.items.remove(server);
             Ok(())
         }
@@ -794,6 +1107,18 @@ mod tests {
         assert_eq!(
             multicall_name(Some("/Users/alice/.kiri/bin/docker-credential-osxkeychain")),
             Some("docker-credential-osxkeychain")
+        );
+        assert_eq!(
+            multicall_name(Some("docker-credential-wincred")),
+            Some("docker-credential-wincred")
+        );
+        assert_eq!(
+            multicall_name(Some("docker-credential-wincred.exe")),
+            Some("docker-credential-wincred")
+        );
+        assert_eq!(
+            multicall_name(Some(r"C:\Users\alice\AppData\Local\Kiri\bin\DOCKER-CREDENTIAL-WINCRED.EXE")),
+            Some("docker-credential-wincred")
         );
         assert_eq!(multicall_name(Some("kiri")), None);
         assert_eq!(multicall_name(Some("docker-credential-desktop")), None);
@@ -898,5 +1223,159 @@ mod tests {
         assert!(out.starts_with("docker-credential-osxkeychain (kiri "));
         let (ok, out) = run(&mut store, "store", r#"{"ServerURL":"ghcr.io","Username":"","Secret":"x"}"#);
         assert!(!ok && out.contains("no username"), "{out}");
+    }
+
+    /// Issue #1595: built-in `docker-credential-wincred` protocol round-trip
+    /// and lookup key compatibility with both Docker CLI and `ui/logins.rs`.
+    #[test]
+    fn wincred_protocol_round_trip_and_lookup_keys() {
+        #[derive(Default)]
+        struct WinMemStore {
+            /// target_name -> (username, secret, docker_labeled)
+            items: BTreeMap<String, (String, String, bool)>,
+        }
+
+        impl Store for WinMemStore {
+            fn store(&mut self, raw_url: &str, _server: &ParsedServer, username: &str, secret: &str) -> Result<(), String> {
+                self.items.insert(raw_url.to_owned(), (username.to_owned(), secret.to_owned(), true));
+                Ok(())
+            }
+
+            fn get(&mut self, raw_url: &str, server: &ParsedServer) -> Result<Option<(String, String)>, String> {
+                for k in wincred_lookup_keys(raw_url, server) {
+                    if let Some((u, s, labeled)) = self.items.get(&k)
+                        && *labeled
+                    {
+                        return Ok(Some((u.clone(), s.clone())));
+                    }
+                }
+                Ok(None)
+            }
+
+            fn erase(&mut self, raw_url: &str, server: &ParsedServer) -> Result<(), String> {
+                let keys = wincred_lookup_keys(raw_url, server);
+                if let Some(first) = keys.first() {
+                    self.items.remove(first);
+                }
+                for fallback in keys.iter().skip(1) {
+                    if self.items.get(fallback).is_some_and(|(_, _, labeled)| *labeled) {
+                        self.items.remove(fallback);
+                    }
+                }
+                Ok(())
+            }
+
+            fn list(&mut self) -> Result<BTreeMap<String, String>, String> {
+                Ok(self
+                    .items
+                    .iter()
+                    .filter(|(_, (_, _, labeled))| *labeled)
+                    .map(|(k, (u, _, _))| (k.clone(), u.clone()))
+                    .collect())
+            }
+        }
+
+        let run_win = |store: &mut WinMemStore, cmd: &str, stdin: &str| {
+            let mut out = Vec::new();
+            let ok = dispatch_named(WINCRED_NAME, &[cmd.to_owned()], stdin.as_bytes(), &mut out, store);
+            (ok, String::from_utf8(out).unwrap())
+        };
+
+        let mut store = WinMemStore::default();
+        // Unrelated non-Docker generic credential must never be returned on exact or fallback `get`, nor listed.
+        store.items.insert("other.example.com".into(), ("sys".into(), "private".into(), false));
+
+        let (ok, out) = run_win(&mut store, "get", "https://index.docker.io/v1/\n");
+        assert!(!ok && out.trim() == ERR_NOT_FOUND, "{out}");
+
+        // Exact-key AND fallback-key lookups both reject unlabeled non-Docker credentials.
+        let (ok, out) = run_win(&mut store, "get", "other.example.com");
+        assert!(!ok && out.trim() == ERR_NOT_FOUND, "{out}");
+        let (ok, out) = run_win(&mut store, "get", "https://other.example.com");
+        assert!(!ok && out.trim() == ERR_NOT_FOUND, "{out}");
+
+        // Store and retrieve Docker Hub, GHCR, and an HTTP localhost registry.
+        let (ok, out) = run_win(
+            &mut store,
+            "store",
+            r#"{"ServerURL":"https://index.docker.io/v1/","Username":"alice","Secret":"tok-hub"}"#,
+        );
+        assert!(ok && out.is_empty(), "{out}");
+        let (ok, out) = run_win(
+            &mut store,
+            "store",
+            r#"{"ServerURL":"ghcr.io","Username":"octo","Secret":"tok-gh"}"#,
+        );
+        assert!(ok && out.is_empty(), "{out}");
+        let (ok, out) = run_win(
+            &mut store,
+            "store",
+            r#"{"ServerURL":"http://localhost:5000","Username":"dev","Secret":"tok-local"}"#,
+        );
+        assert!(ok && out.is_empty(), "{out}");
+
+        // Lookup by Docker Hub alias, scheme-qualified GHCR, or scheme-less localhost:5000 finds the entry.
+        let (ok, out) = run_win(&mut store, "get", "docker.io");
+        assert!(ok, "{out}");
+        let got: Credentials = serde_json::from_str(&out).unwrap();
+        assert_eq!(got.username, "alice");
+        assert_eq!(got.secret, "tok-hub");
+
+        let (ok, out) = run_win(&mut store, "get", "https://ghcr.io");
+        assert!(ok, "{out}");
+        let got: Credentials = serde_json::from_str(&out).unwrap();
+        assert_eq!(got.username, "octo");
+        assert_eq!(got.secret, "tok-gh");
+
+        let (ok, out) = run_win(&mut store, "get", "localhost:5000");
+        assert!(ok, "{out}");
+        let got: Credentials = serde_json::from_str(&out).unwrap();
+        assert_eq!(got.username, "dev");
+        assert_eq!(got.secret, "tok-local");
+
+        // Docker Hub OAuth sub-paths must NOT fall back to or erase the main Docker Hub credential.
+        for sub in [
+            "https://index.docker.io/v1/access-token",
+            "https://index.docker.io/v1/refresh-token",
+        ] {
+            let (ok, out) = run_win(&mut store, "get", sub);
+            assert!(!ok && out.trim() == ERR_NOT_FOUND, "{sub}: {out}");
+            let (ok, _) = run_win(&mut store, "erase", sub);
+            assert!(ok);
+        }
+        assert!(store.items.contains_key("https://index.docker.io/v1/"), "main Docker Hub cred must remain");
+
+        // List includes only Docker-labeled credentials and omits secrets.
+        let (ok, out) = run_win(&mut store, "list", "");
+        assert!(ok, "{out}");
+        let listed: BTreeMap<String, String> = serde_json::from_str(&out).unwrap();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed.get("https://index.docker.io/v1/").map(String::as_str), Some("alice"));
+        assert_eq!(listed.get("ghcr.io").map(String::as_str), Some("octo"));
+        assert_eq!(listed.get("http://localhost:5000").map(String::as_str), Some("dev"));
+        assert!(!out.contains("tok-hub") && !out.contains("tok-gh") && !out.contains("tok-local") && !out.contains("other.example.com"));
+
+        // Erase via fallback leaves non-Docker credential intact.
+        let (ok, _) = run_win(&mut store, "erase", "https://other.example.com");
+        assert!(ok);
+        assert!(store.items.contains_key("other.example.com"));
+
+        // Erase removes BOTH the exact entry (`https://ghcr.io`) and any Docker-labeled duplicate (`ghcr.io`).
+        let (ok, _) = run_win(
+            &mut store,
+            "store",
+            r#"{"ServerURL":"https://ghcr.io","Username":"octo","Secret":"tok-gh-2"}"#,
+        );
+        assert!(ok);
+        let (ok, _) = run_win(&mut store, "erase", "https://ghcr.io");
+        assert!(ok);
+        assert!(!store.items.contains_key("https://ghcr.io"));
+        assert!(!store.items.contains_key("ghcr.io"));
+
+        // Version and usage report `docker-credential-wincred`.
+        let (ok, out) = run_win(&mut store, "version", "");
+        assert!(ok && out.starts_with("docker-credential-wincred (kiri "), "{out}");
+        let (ok, out) = run_win(&mut store, "bogus", "");
+        assert!(!ok && out.contains("Usage: docker-credential-wincred "), "{out}");
     }
 }

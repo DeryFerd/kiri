@@ -1066,8 +1066,29 @@ fn engine() -> io::Result<()> {
     if !dir().join("bin").join("docker.exe").is_file() {
         verified("bin/docker.exe")?;
     }
-    let out = quiet(&docker().to_string_lossy()).args(["--host", &format!("npipe://{}", pipe.replace('\\', "/")), "run", "--rm", "alpine", "echo", "hello"]).output()?;
-    let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    // Run with the user's normal DOCKER_CONFIG first so logged-in Docker Hub
+    // accounts keep their pull quota. If a pre-existing `credsStore` helper is
+    // missing from `%PATH%` (for example `"wincred"` left by Podman Desktop
+    // before step 4 installs Kiri's built-in helper), retry anonymously with an
+    // isolated empty DOCKER_CONFIG (#1595).
+    let host_arg = format!("npipe://{}", pipe.replace('\\', "/"));
+    let run_smoke = |isolated: Option<&Path>| {
+        let mut cmd = quiet(&docker().to_string_lossy());
+        cmd.args(["--host", &host_arg, "run", "--rm", "alpine", "echo", "hello"]);
+        if let Some(cfg) = isolated {
+            cmd.env("DOCKER_CONFIG", cfg);
+        }
+        cmd.output()
+    };
+    let mut out = run_smoke(None)?;
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    if (!out.status.success() || !text.contains("hello")) && is_credential_helper_error(&text) {
+        crate::serve::log("setup engine: credential helper missing during alpine smoke test; retrying anonymously");
+        let smoke_cfg = TempDockerConfig::new()?;
+        out = run_smoke(Some(smoke_cfg.path()))?;
+        drop(smoke_cfg);
+        text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    }
     for l in text.lines().rev().take(3).collect::<Vec<_>>().into_iter().rev() {
         log_line(l);
     }
@@ -1080,6 +1101,40 @@ fn engine() -> io::Result<()> {
     }
     task(2, "done", "hello");
     tools()
+}
+
+/// Empty temporary `DOCKER_CONFIG` directory removed on drop, so step 3's
+/// anonymous `alpine` smoke test is not blocked by a missing `credsStore`
+/// helper in `%USERPROFILE%\.docker\config.json` (#1595).
+struct TempDockerConfig(PathBuf);
+
+impl TempDockerConfig {
+    fn new() -> io::Result<Self> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("kiri-setup-docker-cfg-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDockerConfig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// True when `docker run` failed because the user's configured credential
+/// helper could not be executed (e.g. `"credsStore": "wincred"` without
+/// `docker-credential-wincred` on `%PATH%`, #1595).
+fn is_credential_helper_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("error getting credentials") || lower.contains("docker-credential-")
 }
 
 /// Why `docker run alpine` failed, from what docker printed: the engine's
@@ -2233,6 +2288,37 @@ mod tests {
             assert!(!leftover_tmp, "{name}: staged temp file leaked");
 
             let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// #1595: step 3's anonymous `alpine` smoke test runs with an empty
+    /// temporary `DOCKER_CONFIG` so a missing `credsStore` helper in the user's
+    /// `.docker\config.json` cannot block setup, and both Windows install
+    /// scripts install `docker-credential-wincred.exe` through `Copy-Multicall`.
+    #[test]
+    fn setup_smoke_config_is_isolated_and_scripts_install_wincred() {
+        let path = {
+            let cfg = super::TempDockerConfig::new().unwrap();
+            let p = cfg.path().to_path_buf();
+            assert!(p.is_dir(), "temp DOCKER_CONFIG must exist while held");
+            assert!(std::fs::read_dir(&p).unwrap().next().is_none(), "temp DOCKER_CONFIG must be empty");
+            p
+        };
+        assert!(!path.exists(), "temp DOCKER_CONFIG must be removed on drop");
+        assert!(super::is_credential_helper_error(
+            r#"docker: error getting credentials - err: exec: "docker-credential-wincred": executable file not found in %PATH%"#
+        ));
+        assert!(!super::is_credential_helper_error(
+            "docker: Error response from daemon: Get https://registry-1.docker.io/v2/: dial tcp: lookup failed"
+        ));
+        for (name, script) in [
+            ("setup-tools.ps1", include_str!("../../../contrib/windows/setup-tools.ps1")),
+            ("kiri.ps1", include_str!("../../../contrib/windows/kiri.ps1")),
+        ] {
+            assert!(
+                script.contains("Copy-Multicall (Join-Path $bin \"kiri.exe\") (Join-Path $bin \"docker-credential-wincred.exe\")"),
+                "{name} must install docker-credential-wincred.exe via Copy-Multicall"
+            );
         }
     }
 }

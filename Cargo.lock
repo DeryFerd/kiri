@@ -1189,6 +1189,7 @@ dependencies = [
  "ureq",
  "wasmtime",
  "webkit2gtk",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
