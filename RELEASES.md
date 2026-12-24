@@ -56,8 +56,12 @@ its signing certificate, signs only what GitHub's own machines built from
 this repository, so `.github/workflows/release-windows.yml` builds it here
 from the release tag and sends it to SignPath. Each release's signing is
 approved by a maintainer in SignPath, and the workflow holds no signing key:
-the key stays with SignPath. The private release repository then takes the
-signed installer from that run and uploads it with the Mac and Linux builds.
+the key stays with SignPath. That approval can take longer than a GitHub job
+may run, so the release run only submits the request. Once it's approved, a
+maintainer runs `.github/workflows/release-windows-collect.yml` on the same
+tag, which downloads the signed installer and its update feed entry. The
+private release repository then takes them from that run and uploads them
+with the Mac and Linux builds.
 
 ## Checking what you download
 

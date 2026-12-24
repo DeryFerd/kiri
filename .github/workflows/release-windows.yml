@@ -1,8 +1,10 @@
 # Builds Kiri's Windows installer on GitHub's own machines from a version tag,
-# sends it to SignPath for Authenticode signing, and keeps the signed MSI and
-# its update feed as this run's artifact. The private release side then
-# downloads that artifact and uploads it to download.runkiri.com, as it does
-# today, so the upload token never comes to this public repository.
+# and sends it to SignPath for Authenticode signing. It doesn't wait for the
+# signature: "Release (Windows, collect signed)" (release-windows-collect.yml)
+# picks up the signed MSI once SignPath has it and keeps it, with its update
+# feed, as an artifact. The private release side then downloads that artifact
+# and uploads it to download.runkiri.com, as it does today, so the upload
+# token never comes to this public repository.
 #
 # Why here and not on Kiri's own build machines: SignPath's GitHub
 # integration, for open source projects, signs only when every job leading
@@ -105,20 +107,25 @@ jobs:
           name: kiri-windows-feed
           path: target/latest-windows-x86_64.json
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 14
 
-  sign:
+  # Sends the MSI to SignPath and stops there. A release-signing request
+  # waits for a person to approve it in SignPath's web app, which can take
+  # longer than any GitHub job may run, so this run doesn't wait for it.
+  # Once the request is approved (or, with test-signing, done in a minute),
+  # run "Release (Windows, collect signed)" on the same tag with this run's
+  # id; it downloads the signed MSI and makes the feed entry.
+  submit:
     needs: build
     runs-on: ubuntu-24.04
     environment: signing
-    # A release-signing request waits for an approver in SignPath; the job
-    # waits with it, up to GitHub's 6 hour limit.
-    timeout-minutes: 360
+    timeout-minutes: 30
     permissions:
       contents: read
       actions: read # SignPath's action reads this run's jobs and downloads the artifact
     steps:
-      - name: Sign with SignPath
+      - name: Submit to SignPath
+        id: signpath
         uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -127,38 +134,37 @@ jobs:
           signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY }}
           artifact-configuration-slug: windows-msi
           github-artifact-id: ${{ needs.build.outputs.unsigned-artifact-id }}
-          wait-for-completion: true
-          wait-for-completion-timeout-in-seconds: 21000
-          output-artifact-directory: signed
+          wait-for-completion: false
           parameters: |
             version: "${{ needs.build.outputs.version }}"
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: kiri-windows-feed
-          path: feed
-
-      # cargo xtask msi wrote the feed with the unsigned MSI's SHA-256 and size.
-      # Signing changes both, and kiri-win refuses an update whose hash doesn't
-      # match the feed, so they are taken again from the signed file.
-      - name: Feed entry for the signed MSI
+      # The collect workflow reads these from this run, so nobody has to copy
+      # the request id by hand.
+      - name: Record the signing request
         env:
+          REQUEST_ID: ${{ steps.signpath.outputs.signing-request-id }}
+          REQUEST_URL: ${{ steps.signpath.outputs.signing-request-web-url }}
           VERSION: ${{ needs.build.outputs.version }}
+          POLICY: ${{ vars.SIGNPATH_SIGNING_POLICY }}
         run: |
           set -euo pipefail
-          msi="signed/Kiri-${VERSION}-x86_64.msi"
-          test -f "$msi"
-          sum=$(sha256sum "$msi" | cut -d' ' -f1)
-          size=$(stat -c %s "$msi")
-          jq --arg sum "$sum" --argjson size "$size" '.sha256 = $sum | .size = $size' \
-            feed/latest-windows-x86_64.json > signed/latest-windows-x86_64.json
-          cat signed/latest-windows-x86_64.json
+          test -n "$REQUEST_ID"
+          mkdir request
+          jq -n --arg id "$REQUEST_ID" --arg version "$VERSION" \
+            '{signing_request_id: $id, version: $version}' > request/signing-request.json
+          {
+            echo "### Signing request for Kiri ${VERSION}"
+            echo
+            echo "Policy: \`${POLICY}\`. Request: ${REQUEST_URL}"
+            echo
+            echo "Approve it in SignPath if the policy needs that, then run"
+            echo "**Release (Windows, collect signed)** on tag \`${GITHUB_REF_NAME}\` with"
+            echo "run id \`${GITHUB_RUN_ID}\`."
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      # What the private release side downloads and uploads.
-      - name: Keep the signed MSI and its feed entry
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: kiri-windows-signed-${{ needs.build.outputs.version }}
-          path: signed/
+          name: kiri-windows-signing-request
+          path: request/signing-request.json
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 14

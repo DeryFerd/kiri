@@ -1,0 +1,193 @@
+# Second half of a signed Windows release. "Release (Windows, signed)" builds
+# the MSI and submits it to SignPath without waiting, because a request on the
+# release-signing policy waits for a person to approve it in SignPath's web
+# app. Once it's approved, run this workflow:
+#
+#   Actions > Release (Windows, collect signed) > Run workflow
+#   Use workflow from: the release tag (e.g. v0.4.0), because the "signing"
+#   environment only lets v* tags use the SignPath token.
+#   run-id: the id of that tag's "Release (Windows, signed)" run (in its URL).
+#
+# It downloads the signed MSI from SignPath, takes the feed entry's SHA-256
+# and size from it, and keeps both as kiri-windows-signed-<version>, the
+# artifact the private release side already picks up.
+name: Release (Windows, collect signed)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run-id:
+        description: Id of the tag's "Release (Windows, signed)" run
+        required: true
+        type: string
+      wait-minutes:
+        description: How long to wait if the request isn't approved yet
+        required: false
+        default: '30'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-windows-collect-${{ inputs.run-id }}
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-24.04
+    environment: signing
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read # downloads the artifacts of the release run
+    steps:
+      - name: Validate tag, inputs and release run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run-id }}
+          WAIT_MINUTES: ${{ inputs.wait-minutes }}
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in
+            refs/tags/v*) ;;
+            *) echo "::error::Run this from the release tag, not $GITHUB_REF"; exit 1 ;;
+          esac
+          if [[ ! "$RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid run-id: must be numeric"
+            exit 1
+          fi
+          if [[ ! "$WAIT_MINUTES" =~ ^[0-9]+$ ]] || [ "$WAIT_MINUTES" -gt 110 ]; then
+            echo "::error::Invalid wait-minutes: must be an integer from 0 to 110"
+            exit 1
+          fi
+          run_json=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}")
+          run_path=$(jq -r '.path // empty' <<< "$run_json")
+          run_branch=$(jq -r '.head_branch // empty' <<< "$run_json")
+          run_sha=$(jq -r '.head_sha // empty' <<< "$run_json")
+          run_conclusion=$(jq -r '.conclusion // empty' <<< "$run_json")
+          if [ "$run_path" != ".github/workflows/release-windows.yml" ]; then
+            echo "::error::Run ${RUN_ID} is ${run_path:-unknown}, not .github/workflows/release-windows.yml"
+            exit 1
+          fi
+          if [ "$run_branch" != "$GITHUB_REF_NAME" ] || [ "$run_sha" != "$GITHUB_SHA" ]; then
+            echo "::error::Run ${RUN_ID} is for ${run_branch} (${run_sha}), not ${GITHUB_REF_NAME} (${GITHUB_SHA})"
+            exit 1
+          fi
+          if [ "$run_conclusion" != "success" ]; then
+            echo "::error::Run ${RUN_ID} has conclusion ${run_conclusion:-in_progress}, expected success"
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kiri-windows-signing-request
+          path: request
+          run-id: ${{ inputs.run-id }}
+          github-token: ${{ github.token }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kiri-windows-feed
+          path: feed
+          run-id: ${{ inputs.run-id }}
+          github-token: ${{ github.token }}
+
+      - name: Read the signing request
+        id: request
+        env:
+          RUN_ID: ${{ inputs.run-id }}
+        run: |
+          set -euo pipefail
+          id=$(jq -r '.signing_request_id // empty' request/signing-request.json)
+          version=$(jq -r '.version // empty' request/signing-request.json)
+          if [[ ! "$id" =~ ^[0-9a-fA-F-]+$ ]]; then
+            echo "::error::Invalid or missing signing_request_id in request/signing-request.json"
+            exit 1
+          fi
+          # The tag this runs from must be the release the request is for.
+          if [ "v${version}" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Run ${RUN_ID} is for v${version}, but this runs from ${GITHUB_REF_NAME}"
+            exit 1
+          fi
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # Status values are SignPath's: InProgress and WaitingForApproval are not
+      # final; Completed, Failed, Denied and Canceled are.
+      - name: Wait for SignPath
+        env:
+          TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          ORG: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          REQUEST_ID: ${{ steps.request.outputs.id }}
+          WAIT_MINUTES: ${{ inputs.wait-minutes }}
+        run: |
+          set -euo pipefail
+          api="https://app.signpath.io/Api/v1/${ORG}/SigningRequests/${REQUEST_ID}"
+          deadline=$(( $(date +%s) + WAIT_MINUTES * 60 ))
+          while :; do
+            resp=$(curl -fsSL --connect-timeout 30 --max-time 60 --retry 5 \
+              -H "Authorization: Bearer ${TOKEN}" "${api}/Status")
+            status=$(jq -r '.status // empty' <<< "$resp")
+            wf_status=$(jq -r '.workflowStatus // empty' <<< "$resp")
+            is_final=$(jq -r 'if .isFinalStatus == true then "true" elif .isFinalStatus == false then "false" else empty end' <<< "$resp")
+            echo "SignPath status: ${status:-empty} (workflow: ${wf_status:-unknown})"
+            case "$status" in
+              Completed) break ;;
+              Failed|Denied|Canceled)
+                echo "::error::The signing request ended as ${status}. Check it in SignPath."
+                exit 1 ;;
+              InProgress|WaitingForApproval) ;;
+              *)
+                if [ "$is_final" = "true" ] || [ -z "$status" ] || [ "$is_final" != "false" ]; then
+                  echo "::error::Unexpected SignPath status '${status}' (isFinalStatus=${is_final:-missing})."
+                  exit 1
+                fi ;;
+            esac
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::Still ${status} after ${WAIT_MINUTES} minutes. Approve it in SignPath, then run this again."
+              exit 1
+            fi
+            sleep 30
+          done
+
+      # The artifact configuration's root is <zip-file>, so SignPath hands back
+      # the same zip with the MSI signed inside it.
+      - name: Download the signed MSI
+        env:
+          TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          ORG: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          REQUEST_ID: ${{ steps.request.outputs.id }}
+        run: |
+          set -euo pipefail
+          curl -fsSL --connect-timeout 30 --max-time 300 --retry 5 \
+            -H "Authorization: Bearer ${TOKEN}" -o signed.zip \
+            "https://app.signpath.io/Api/v1/${ORG}/SigningRequests/${REQUEST_ID}/SignedArtifact"
+          mkdir signed
+          unzip -q signed.zip -d signed
+          ls -l signed
+
+      # cargo xtask msi wrote the feed with the unsigned MSI's SHA-256 and size.
+      # Signing changes both, and kiri-win refuses an update whose hash doesn't
+      # match the feed, so they are taken again from the signed file.
+      - name: Feed entry for the signed MSI
+        env:
+          VERSION: ${{ steps.request.outputs.version }}
+        run: |
+          set -euo pipefail
+          msi="signed/Kiri-${VERSION}-x86_64.msi"
+          test -f "$msi"
+          sum=$(sha256sum "$msi" | cut -d' ' -f1)
+          size=$(stat -c %s "$msi")
+          jq --arg sum "$sum" --argjson size "$size" '.sha256 = $sum | .size = $size' \
+            feed/latest-windows-x86_64.json > signed/latest-windows-x86_64.json
+          cat signed/latest-windows-x86_64.json
+
+      # What the private release side downloads and uploads.
+      - name: Keep the signed MSI and its feed entry
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kiri-windows-signed-${{ steps.request.outputs.version }}
+          path: signed/
+          if-no-files-found: error
+          retention-days: 30
