@@ -6,9 +6,66 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
-use super::ffi::GicApi;
+use super::ffi::{GicApi, HV_SUCCESS};
 use super::mem::{GuestMemory, ipa_in_ram};
+
+/// Tracks live VM worker/vCPU threads so `HvfVm::retire` can wait up to a
+/// bounded deadline instead of blocking forever on a hung host I/O thread.
+pub(super) struct ExitTracker {
+    live: Mutex<usize>,
+    cv: Condvar,
+}
+
+pub(super) struct ExitGuard {
+    tracker: Arc<ExitTracker>,
+}
+
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        let mut live = self.tracker.live.lock().unwrap_or_else(|e| e.into_inner());
+        *live = live.saturating_sub(1);
+        if *live == 0 {
+            self.tracker.cv.notify_all();
+        }
+    }
+}
+
+impl ExitTracker {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self { live: Mutex::new(0), cv: Condvar::new() })
+    }
+
+    pub(super) fn track(self: &Arc<Self>) -> ExitGuard {
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        *live += 1;
+        ExitGuard { tracker: Arc::clone(self) }
+    }
+
+    pub(super) fn wait_zero(&self, deadline: Instant) -> bool {
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        while *live > 0 {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if rem.is_zero() {
+                return false;
+            }
+            let (next, res) = self.cv.wait_timeout(live, rem).unwrap_or_else(|e| e.into_inner());
+            live = next;
+            if res.timed_out() && *live > 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn live_count(&self) -> usize {
+        *self.live.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
 
 const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976; // "virt"
 const VIRTIO_MMIO_VERSION: u32 = 2;
@@ -87,11 +144,22 @@ impl VirtQueue {
         Some(head)
     }
 
+    pub fn has_avail(&self, mem: &GuestMemory) -> bool {
+        if !self.ready || self.num == 0 {
+            return false;
+        }
+        let Some(avail_idx) = self.avail_addr.checked_add(2).and_then(|a| mem.read_u16(a)) else {
+            return false;
+        };
+        std::sync::atomic::fence(Ordering::Acquire);
+        avail_idx != self.last_avail_idx
+    }
+
     pub fn collect_chain(&self, mem: &GuestMemory, head: u16) -> Vec<Desc> {
         let mut out = Vec::new();
         let mut idx = head;
         let mut steps = 0usize;
-        while steps < 512 {
+        while steps < 512 && idx < self.num {
             let Some(d) = self.read_desc(mem, self.desc_addr, idx) else { break };
             if d.flags & VRING_DESC_F_INDIRECT != 0 {
                 let count = (d.len / 16).min(512) as u16;
@@ -182,6 +250,51 @@ pub trait VirtioDevice: Send {
     }
     fn reset(&mut self) {}
     fn handle_queue(&mut self, queue_idx: usize, q: &mut VirtQueue, mem: &GuestMemory) -> bool;
+    /// Optional variant that can raise `IRQ_VRING` per completed request
+    /// (for example so a slow `VIRTIO_BLK_T_FLUSH` does not delay earlier
+    /// completed reads/writes in the same batch).
+    fn handle_queue_with_irq(
+        &mut self,
+        queue_idx: usize,
+        q: &mut VirtQueue,
+        mem: &GuestMemory,
+        _raise_irq: &dyn Fn(),
+    ) -> bool {
+        self.handle_queue(queue_idx, q, mem)
+    }
+}
+
+/// Virtio device whose requests can execute concurrently across a worker pool
+/// without holding the Virtio-MMIO transport lock.
+pub trait ConcurrentVirtioDevice: Send + Sync {
+    fn device_id(&self) -> u32;
+    fn device_features(&self) -> u64;
+    fn num_queues(&self) -> usize;
+    fn read_config(&self, offset: u64, size: usize) -> u64 {
+        let _ = (offset, size);
+        0
+    }
+    fn write_config(&self, offset: u64, size: usize, val: u64) {
+        let _ = (offset, size, val);
+    }
+    /// Fast in-memory reset called under the transport lock with the new reset
+    /// generation. Any host resources whose `Drop` can block (such as file
+    /// descriptors on remote filesystems) are returned to be dropped AFTER the
+    /// transport lock is released.
+    fn begin_reset(&self, new_epoch: u64) -> Option<Box<dyn Send>> {
+        let _ = new_epoch;
+        None
+    }
+    /// Maximum request input payload bytes to snapshot from readable descriptors
+    /// under the transport lock before releasing it to the worker pool.
+    fn max_request_bytes(&self) -> usize {
+        1024 * 1024 + 4096
+    }
+    /// Processes one snapshotted request payload with NO transport lock held and
+    /// WITHOUT reading or writing guest RAM. Returns optional reply bytes that
+    /// `PooledVirtioMmio` publishes into writable descriptors only after
+    /// re-checking `reset_gen == epoch` under the transport lock.
+    fn execute_request(&self, queue_idx: usize, req_bytes: &[u8], epoch: u64) -> Option<Vec<u8>>;
 }
 
 pub trait IrqSink: Send + Sync {
@@ -191,13 +304,27 @@ pub trait IrqSink: Send + Sync {
 struct GicIrqSink {
     gic: &'static GicApi,
     irq_intid: u32,
+    errors: AtomicU64,
+}
+
+impl GicIrqSink {
+    fn new(gic: &'static GicApi, irq_intid: u32) -> Self {
+        Self { gic, irq_intid, errors: AtomicU64::new(0) }
+    }
 }
 
 impl IrqSink for GicIrqSink {
     fn set_level(&self, level: bool) {
         // SAFETY: `gic` was created before vCPUs; `irq_intid` is a valid SPI.
-        unsafe {
-            let _ = (self.gic.set_spi)(self.irq_intid, level);
+        let rc = unsafe { (self.gic.set_spi)(self.irq_intid, level) };
+        if rc != HV_SUCCESS {
+            let count = self.errors.fetch_add(1, Ordering::Relaxed);
+            if count < 5 {
+                eprintln!(
+                    "[kiri-vmm/hvf] hv_gic_set_spi(intid={}, level={level}) failed: 0x{:08x}",
+                    self.irq_intid, rc as u32
+                );
+            }
         }
     }
 }
@@ -255,7 +382,7 @@ pub struct VirtioMmio<D: VirtioDevice> {
 
 impl<D: VirtioDevice> VirtioMmio<D> {
     pub fn new(base: u64, size: u64, irq_intid: u32, gic: &'static GicApi, mem: Arc<GuestMemory>, dev: D) -> Self {
-        let irq = Arc::new(IrqState::new(Arc::new(GicIrqSink { gic, irq_intid })));
+        let irq = Arc::new(IrqState::new(Arc::new(GicIrqSink::new(gic, irq_intid))));
         Self::with_irq(base, size, irq, mem, dev)
     }
 
@@ -298,6 +425,12 @@ impl<D: VirtioDevice> VirtioMmio<D> {
         if self.handle_queue_only(queue_idx) {
             self.irq.raise(IRQ_VRING);
         }
+    }
+
+    fn handle_queue_with_irq(&mut self, qidx: usize, raise_irq: &dyn Fn()) -> bool {
+        self.queues
+            .get_mut(qidx)
+            .is_some_and(|q| self.dev.handle_queue_with_irq(qidx, q, &self.mem, raise_irq))
     }
 
     fn handle_queue_only(&mut self, qidx: usize) -> bool {
@@ -448,7 +581,21 @@ impl<D: VirtioDevice + 'static> AsyncVirtioMmio<D> {
         mem: Arc<GuestMemory>,
         dev: D,
     ) -> io::Result<Self> {
-        Self::spawn_with_sink(name, base, size, Arc::new(GicIrqSink { gic, irq_intid }), mem, dev)
+        Self::spawn_tracked(name, base, size, irq_intid, gic, mem, dev, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn spawn_tracked(
+        name: &str,
+        base: u64,
+        size: u64,
+        irq_intid: u32,
+        gic: &'static GicApi,
+        mem: Arc<GuestMemory>,
+        dev: D,
+        tracker: Option<Arc<ExitTracker>>,
+    ) -> io::Result<Self> {
+        Self::spawn_with_sink_tracked(name, base, size, Arc::new(GicIrqSink::new(gic, irq_intid)), mem, dev, tracker)
     }
 
     pub fn spawn_with_sink(
@@ -458,6 +605,18 @@ impl<D: VirtioDevice + 'static> AsyncVirtioMmio<D> {
         sink: Arc<dyn IrqSink>,
         mem: Arc<GuestMemory>,
         dev: D,
+    ) -> io::Result<Self> {
+        Self::spawn_with_sink_tracked(name, base, size, sink, mem, dev, None)
+    }
+
+    fn spawn_with_sink_tracked(
+        name: &str,
+        base: u64,
+        size: u64,
+        sink: Arc<dyn IrqSink>,
+        mem: Arc<GuestMemory>,
+        dev: D,
+        tracker: Option<Arc<ExitTracker>>,
     ) -> io::Result<Self> {
         let irq = Arc::new(IrqState::new(sink));
         let reset_gen = Arc::new(AtomicU64::new(0));
@@ -471,36 +630,41 @@ impl<D: VirtioDevice + 'static> AsyncVirtioMmio<D> {
         let w_mmio = Arc::clone(&mmio);
         let w_irq = Arc::clone(&irq);
         let w_reset_gen = Arc::clone(&reset_gen);
-        let handle = thread::Builder::new().name(name.into()).spawn(move || loop {
-            let (mask, epoch) = {
-                let mut n = w_notify.inner.lock().unwrap_or_else(|e| e.into_inner());
-                while n.pending_mask == 0 && !n.stop {
-                    n = w_notify.cv.wait(n).unwrap_or_else(|e| e.into_inner());
+        let guard = tracker.as_ref().map(ExitTracker::track);
+        let handle = thread::Builder::new().name(name.into()).spawn(move || {
+            let _guard = guard;
+            loop {
+                let (mask, epoch) = {
+                    let mut n = w_notify.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    while n.pending_mask == 0 && !n.stop {
+                        n = w_notify.cv.wait(n).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if n.stop {
+                        break;
+                    }
+                    let m = n.pending_mask;
+                    let e = n.reset_gen;
+                    n.pending_mask = 0;
+                    (m, e)
+                };
+                let mut m = w_mmio.lock().unwrap_or_else(|e| e.into_inner());
+                // Discard stale notifications popped just before a device reset.
+                if w_reset_gen.load(Ordering::Acquire) != epoch {
+                    continue;
                 }
-                if n.stop {
-                    break;
+                let mut signaled = false;
+                let raise = || w_irq.raise(IRQ_VRING);
+                for qidx in 0..64 {
+                    if mask & (1u64 << qidx) != 0 && m.handle_queue_with_irq(qidx, &raise) {
+                        signaled = true;
+                    }
                 }
-                let m = n.pending_mask;
-                let e = n.reset_gen;
-                n.pending_mask = 0;
-                (m, e)
-            };
-            let mut m = w_mmio.lock().unwrap_or_else(|e| e.into_inner());
-            // Discard stale notifications popped just before a device reset.
-            if w_reset_gen.load(Ordering::Acquire) != epoch {
-                continue;
-            }
-            let mut signaled = false;
-            for qidx in 0..64 {
-                if mask & (1u64 << qidx) != 0 && m.handle_queue_only(qidx) {
-                    signaled = true;
+                // Raise IRQ while still holding `w_mmio` (strict order `mmio -> irq`)
+                // so a concurrent reset (`0x070 = 0`) can never clear the line first
+                // and then observe a stale post-reset interrupt.
+                if signaled {
+                    w_irq.raise(IRQ_VRING);
                 }
-            }
-            // Raise IRQ while still holding `w_mmio` (strict order `mmio -> irq`)
-            // so a concurrent reset (`0x070 = 0`) can never clear the line first
-            // and then observe a stale post-reset interrupt.
-            if signaled {
-                w_irq.raise(IRQ_VRING);
             }
         })?;
 
@@ -565,15 +729,385 @@ impl<D: VirtioDevice + 'static> AsyncVirtioMmio<D> {
         self.notify.cv.notify_all();
     }
 
+    pub fn take_worker(&self) -> Option<JoinHandle<()>> {
+        self.worker.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
     pub fn join(&self) {
         self.shutdown();
-        if let Some(h) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(h) = self.take_worker() {
             let _ = h.join();
         }
     }
 }
 
 impl<D: VirtioDevice + 'static> Drop for AsyncVirtioMmio<D> {
+    fn drop(&mut self) {
+        self.join();
+    }
+}
+
+struct PooledTransport {
+    dev_features_sel: u32,
+    drv_features_sel: u32,
+    drv_features: u64,
+    queue_sel: u32,
+    queues: Vec<VirtQueue>,
+    status: u32,
+    config_gen: u32,
+    reset_gen: u64,
+}
+
+/// Multi-worker Virtio-MMIO transport that pops descriptor chains under a brief
+/// transport lock and executes `ConcurrentVirtioDevice::handle_request` across
+/// a thread pool with NO transport lock held. One blocked host call (such as an
+/// unreachable SMB/NFS share or evicted iCloud file) cannot stall unrelated
+/// requests, IRQ acks, or device resets.
+///
+/// Lock order (strict DAG): `mmio` -> `notify.inner` -> `irq.status`.
+pub struct PooledVirtioMmio<D: ConcurrentVirtioDevice + 'static> {
+    dev: Arc<D>,
+    irq: Arc<IrqState>,
+    status: AtomicU32,
+    stop: Arc<AtomicBool>,
+    notify: Arc<NotifyState>,
+    mmio: Arc<Mutex<PooledTransport>>,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl<D: ConcurrentVirtioDevice + 'static> PooledVirtioMmio<D> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn spawn_tracked(
+        name_prefix: &str,
+        worker_count: usize,
+        irq_intid: u32,
+        gic: &'static GicApi,
+        mem: Arc<GuestMemory>,
+        dev: D,
+        tracker: Option<Arc<ExitTracker>>,
+    ) -> io::Result<Self> {
+        Self::spawn_with_sink_tracked(
+            name_prefix,
+            worker_count,
+            Arc::new(GicIrqSink::new(gic, irq_intid)),
+            mem,
+            dev,
+            tracker,
+        )
+    }
+
+    pub fn spawn_with_sink(
+        name_prefix: &str,
+        worker_count: usize,
+        sink: Arc<dyn IrqSink>,
+        mem: Arc<GuestMemory>,
+        dev: D,
+    ) -> io::Result<Self> {
+        Self::spawn_with_sink_tracked(name_prefix, worker_count, sink, mem, dev, None)
+    }
+
+    pub(super) fn spawn_with_sink_tracked(
+        name_prefix: &str,
+        worker_count: usize,
+        sink: Arc<dyn IrqSink>,
+        mem: Arc<GuestMemory>,
+        dev: D,
+        tracker: Option<Arc<ExitTracker>>,
+    ) -> io::Result<Self> {
+        let count = worker_count.max(1);
+        let dev = Arc::new(dev);
+        let nq = dev.num_queues();
+        let mut queues = Vec::with_capacity(nq);
+        for _ in 0..nq {
+            queues.push(VirtQueue::default());
+        }
+        let irq = Arc::new(IrqState::new(sink));
+        let stop = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(NotifyState {
+            inner: Mutex::new(NotifyInner { pending_mask: 0, reset_gen: 0, stop: false }),
+            cv: Condvar::new(),
+        });
+        let mmio = Arc::new(Mutex::new(PooledTransport {
+            dev_features_sel: 0,
+            drv_features_sel: 0,
+            drv_features: 0,
+            queue_sel: 0,
+            queues,
+            status: 0,
+            config_gen: 0,
+            reset_gen: 0,
+        }));
+
+        let mut workers = Vec::with_capacity(count);
+        for idx in 0..count {
+            let w_dev = Arc::clone(&dev);
+            let w_mem = Arc::clone(&mem);
+            let w_irq = Arc::clone(&irq);
+            let w_stop = Arc::clone(&stop);
+            let w_notify = Arc::clone(&notify);
+            let w_mmio = Arc::clone(&mmio);
+            let guard = tracker.as_ref().map(ExitTracker::track);
+            match thread::Builder::new().name(format!("{name_prefix}-{idx}")).spawn(move || {
+                let _guard = guard;
+                let mut check_now = false;
+                loop {
+                    if w_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if !check_now {
+                        let mut n = w_notify.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        while n.pending_mask == 0 && !n.stop {
+                            n = w_notify.cv.wait(n).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if n.stop {
+                            break;
+                        }
+                        n.pending_mask = 0;
+                    }
+                    let popped = {
+                        let mut m = w_mmio.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut found = None;
+                        for qidx in 0..m.queues.len() {
+                            if let Some(head) = m.queues[qidx].pop_avail(&w_mem) {
+                                let chain = m.queues[qidx].collect_chain(&w_mem, head);
+                                let req_bytes = read_chain_bounded(&chain, &w_mem, w_dev.max_request_bytes(), true);
+                                let epoch = m.reset_gen;
+                                let more = m.queues.iter().any(|q| q.has_avail(&w_mem));
+                                if more {
+                                    let mut n = w_notify.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                    if !n.stop {
+                                        n.pending_mask |= 1u64 << qidx.min(63);
+                                        w_notify.cv.notify_one();
+                                    }
+                                }
+                                found = Some((qidx, head, chain, req_bytes, epoch, more));
+                                break;
+                            }
+                        }
+                        found
+                    };
+                    let Some((qidx, head, chain, req_bytes, epoch, more)) = popped else {
+                        check_now = false;
+                        continue;
+                    };
+                    let reply = req_bytes.and_then(|buf| w_dev.execute_request(qidx, &buf, epoch));
+                    {
+                        let mut m = w_mmio.lock().unwrap_or_else(|e| e.into_inner());
+                        if m.reset_gen == epoch {
+                            let mut written = 0u32;
+                            if let Some(reply) = reply {
+                                let mut off = 0usize;
+                                for d in chain.iter().filter(|d| d.flags & VRING_DESC_F_WRITE != 0) {
+                                    if off >= reply.len() {
+                                        break;
+                                    }
+                                    let cap = (d.len as usize).min(reply.len() - off);
+                                    if w_mem.write_bytes(d.addr, &reply[off..off + cap]).is_ok() {
+                                        off += cap;
+                                        written = written.saturating_add(cap as u32);
+                                    }
+                                }
+                            }
+                            if let Some(q) = m.queues.get_mut(qidx) {
+                                q.push_used(&w_mem, head, written);
+                            }
+                            w_irq.raise(IRQ_VRING);
+                        }
+                        check_now = more || m.queues.iter().any(|q| q.has_avail(&w_mem));
+                    }
+                }
+            }) {
+                Ok(h) => workers.push(h),
+                Err(e) => {
+                    stop.store(true, Ordering::Release);
+                    {
+                        let mut n = notify.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        n.stop = true;
+                        notify.cv.notify_all();
+                    }
+                    for h in workers.drain(..) {
+                        let _ = h.join();
+                    }
+                    return Err(e);
+                }
+            }
+        }
+
+        Ok(Self {
+            dev,
+            irq,
+            status: AtomicU32::new(0),
+            stop,
+            notify,
+            mmio,
+            workers: Mutex::new(workers),
+        })
+    }
+
+    pub fn mmio_read(&self, offset: u64, size: usize) -> u64 {
+        if offset >= 0x100 {
+            return self.dev.read_config(offset - 0x100, size);
+        }
+        match offset {
+            0x000 => VIRTIO_MMIO_MAGIC as u64,
+            0x004 => VIRTIO_MMIO_VERSION as u64,
+            0x008 => self.dev.device_id() as u64,
+            0x00c => VIRTIO_VENDOR_KIRI as u64,
+            0x060 => self.irq.read() as u64,
+            0x070 => self.status.load(Ordering::Acquire) as u64,
+            _ => {
+                let m = self.mmio.lock().unwrap_or_else(|e| e.into_inner());
+                match offset {
+                    0x010 => {
+                        let f = self.dev.device_features();
+                        match m.dev_features_sel {
+                            0 => f as u32 as u64,
+                            1 => (f >> 32) as u32 as u64,
+                            _ => 0,
+                        }
+                    }
+                    0x034 => {
+                        if (m.queue_sel as usize) < m.queues.len() {
+                            QUEUE_MAX as u64
+                        } else {
+                            0
+                        }
+                    }
+                    0x044 => m.queues.get(m.queue_sel as usize).map_or(0, |q| u64::from(q.ready)),
+                    0x0fc => m.config_gen as u64,
+                    _ => 0,
+                }
+            }
+        }
+    }
+
+    pub fn mmio_write(&self, offset: u64, size: usize, val: u64) {
+        if offset >= 0x100 {
+            self.dev.write_config(offset - 0x100, size, val);
+            return;
+        }
+        let v32 = val as u32;
+        match offset {
+            0x050 => {
+                if v32 < 64 {
+                    let mut n = self.notify.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    n.pending_mask |= 1u64 << v32;
+                    self.notify.cv.notify_one();
+                }
+            }
+            0x064 => {
+                self.irq.ack(v32);
+            }
+            0x070 => {
+                let deferred_cleanup = {
+                    let mut m = self.mmio.lock().unwrap_or_else(|e| e.into_inner());
+                    if v32 == 0 {
+                        m.reset_gen = m.reset_gen.wrapping_add(1);
+                        let next_gen = m.reset_gen;
+                        {
+                            let mut n = self.notify.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            n.pending_mask = 0;
+                            n.reset_gen = next_gen;
+                        }
+                        m.status = 0;
+                        self.irq.clear();
+                        for q in &mut m.queues {
+                            q.reset();
+                        }
+                        self.status.store(0, Ordering::Release);
+                        self.dev.begin_reset(next_gen)
+                    } else {
+                        m.status = v32;
+                        self.status.store(v32, Ordering::Release);
+                        None
+                    }
+                };
+                // Drop any host handles (e.g. remote filesystem fds) outside
+                // the transport lock so blocking close(2) never stalls MMIO.
+                drop(deferred_cleanup);
+            }
+            _ => {
+                let mut m = self.mmio.lock().unwrap_or_else(|e| e.into_inner());
+                let qsel = m.queue_sel as usize;
+                match offset {
+                    0x014 => m.dev_features_sel = v32,
+                    0x020 => match m.drv_features_sel {
+                        0 => m.drv_features = (m.drv_features & 0xffff_ffff_0000_0000) | (v32 as u64),
+                        1 => m.drv_features = (m.drv_features & 0x0000_0000_ffff_ffff) | ((v32 as u64) << 32),
+                        _ => {}
+                    },
+                    0x024 => m.drv_features_sel = v32,
+                    0x030 => m.queue_sel = v32,
+                    0x038 => {
+                        if let Some(q) = m.queues.get_mut(qsel) {
+                            q.num = (v32 as u16).min(QUEUE_MAX);
+                        }
+                    }
+                    0x044 => {
+                        if let Some(q) = m.queues.get_mut(qsel) {
+                            q.ready = v32 != 0;
+                        }
+                    }
+                    0x080 => {
+                        if let Some(q) = m.queues.get_mut(qsel) {
+                            q.desc_addr = (q.desc_addr & 0xffff_ffff_0000_0000) | (v32 as u64);
+                        }
+                    }
+                    0x084 => {
+                        if let Some(q) = m.queues.get_mut(qsel) {
+                            q.desc_addr = (q.desc_addr & 0x0000_0000_ffff_ffff) | ((v32 as u64) << 32);
+                        }
+                    }
+                    0x090 => {
+                        if let Some(q) = m.queues.get_mut(qsel) {
+                            q.avail_addr = (q.avail_addr & 0xffff_ffff_0000_0000) | (v32 as u64);
+                        }
+                    }
+                    0x094 => {
+                        if let Some(q) = m.queues.get_mut(qsel) {
+                            q.avail_addr = (q.avail_addr & 0x0000_0000_ffff_ffff) | ((v32 as u64) << 32);
+                        }
+                    }
+                    0x0a0 => {
+                        if let Some(q) = m.queues.get_mut(qsel) {
+                            q.used_addr = (q.used_addr & 0xffff_ffff_0000_0000) | (v32 as u64);
+                        }
+                    }
+                    0x0a4 => {
+                        if let Some(q) = m.queues.get_mut(qsel) {
+                            q.used_addr = (q.used_addr & 0x0000_0000_ffff_ffff) | ((v32 as u64) << 32);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub fn dev(&self) -> &Arc<D> {
+        &self.dev
+    }
+
+    pub fn shutdown(&self) {
+        self.stop.store(true, Ordering::Release);
+        let mut n = self.notify.inner.lock().unwrap_or_else(|e| e.into_inner());
+        n.stop = true;
+        self.notify.cv.notify_all();
+    }
+
+    pub fn take_workers(&self) -> Vec<JoinHandle<()>> {
+        std::mem::take(&mut *self.workers.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub fn join(&self) {
+        self.shutdown();
+        for h in self.take_workers() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl<D: ConcurrentVirtioDevice + 'static> Drop for PooledVirtioMmio<D> {
     fn drop(&mut self) {
         self.join();
     }
@@ -588,6 +1122,7 @@ pub struct VirtioConsole {
     sink: Option<std::os::fd::OwnedFd>,
     on_output: Option<OutputCallback>,
     first_tx_seen: Arc<AtomicBool>,
+    dropped_bytes: Arc<AtomicU64>,
 }
 
 impl VirtioConsole {
@@ -598,17 +1133,38 @@ impl VirtioConsole {
             sink: None,
             on_output: Some(on_output),
             first_tx_seen: Arc::new(AtomicBool::new(false)),
+            dropped_bytes: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    pub fn with_sink(rx_pending: Arc<Mutex<VecDeque<u8>>>, sink: Option<std::os::fd::OwnedFd>) -> Self {
+    pub fn with_sink(rx_pending: Arc<Mutex<VecDeque<u8>>>, mut sink: Option<std::os::fd::OwnedFd>) -> Self {
+        if let Some(fd) = &sink {
+            use std::os::fd::AsRawFd;
+            // Make the console sink non-blocking so a stalled reader or full
+            // pipe can never freeze a vCPU thread during TX MMIO. If setting
+            // O_NONBLOCK fails, disable the sink rather than risk blocking.
+            let ok = unsafe {
+                let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+                flags >= 0 && libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
+            };
+            if !ok {
+                eprintln!("[kiri-vmm/hvf] failed to set O_NONBLOCK on console sink; disabling console sink");
+                sink = None;
+            }
+        }
         Self {
             rx_pending,
             echo_stdout: false,
             sink,
             on_output: None,
             first_tx_seen: Arc::new(AtomicBool::new(false)),
+            dropped_bytes: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    #[cfg(test)]
+    fn dropped_bytes(&self) -> u64 {
+        self.dropped_bytes.load(Ordering::Relaxed)
     }
 }
 
@@ -669,9 +1225,12 @@ impl VirtioDevice for VirtioConsole {
                     self.first_tx_seen.store(true, Ordering::Relaxed);
                     if let Some(fd) = &self.sink {
                         use std::os::fd::AsRawFd;
-                        // SAFETY: valid owned fd for console log capture.
-                        unsafe {
-                            let _ = libc::write(fd.as_raw_fd(), chunk.as_ptr().cast(), chunk.len());
+                        // SAFETY: valid owned fd (O_NONBLOCK) for console log capture.
+                        let rc = unsafe { libc::write(fd.as_raw_fd(), chunk.as_ptr().cast(), chunk.len()) };
+                        if rc < 0 {
+                            self.dropped_bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                        } else if (rc as usize) < chunk.len() {
+                            self.dropped_bytes.fetch_add((chunk.len() - rc as usize) as u64, Ordering::Relaxed);
                         }
                     }
                     if self.echo_stdout {
@@ -1348,5 +1907,253 @@ mod tests {
         assert_eq!(q.pop_avail(&mem), None);
         assert!(q.collect_chain(&mem, 0).is_empty());
         q.push_used(&mem, 0, 0);
+
+        // 4. Direct descriptor chain with out-of-range index (>= queue.num) stops cleanly.
+        let q_small = VirtQueue::new_for_test(2, RAM_BASE + 0x1000, RAM_BASE + 0x2000, RAM_BASE + 0x3000);
+        mem.write_bytes(RAM_BASE + 0x1000, &RAM_BASE.to_le_bytes()).unwrap();
+        mem.write_u32(RAM_BASE + 0x1008, 4).unwrap();
+        mem.write_u16(RAM_BASE + 0x100c, VRING_DESC_F_NEXT).unwrap();
+        mem.write_u16(RAM_BASE + 0x100e, 2).unwrap(); // idx 2 == num (out of bounds)
+        let chain = q_small.collect_chain(&mem, 0);
+        assert_eq!(chain.len(), 1, "out-of-range next descriptor index must not be followed");
+        assert!(q_small.collect_chain(&mem, 2).is_empty());
+    }
+
+    #[test]
+    fn virtio_console_nonblocking_sink_never_stalls_on_full_pipe() {
+        use std::os::fd::FromRawFd;
+        use std::time::{Duration, Instant};
+        use crate::hvf::RAM_BASE;
+
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let _read_end = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) };
+        let write_end = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
+
+        let mut console = VirtioConsole::with_sink(Arc::new(Mutex::new(VecDeque::new())), Some(write_end));
+        let mem = GuestMemory::new_for_test(256 * 1024);
+        let payload_gpa = RAM_BASE + 0x10000;
+        let payload = vec![b'A'; 32 * 1024];
+        mem.write_bytes(payload_gpa, &payload).unwrap();
+
+        let desc_gpa = RAM_BASE;
+        let avail_gpa = RAM_BASE + 0x1000;
+        let used_gpa = RAM_BASE + 0x2000;
+        let mut q = VirtQueue::new_for_test(8, desc_gpa, avail_gpa, used_gpa);
+
+        // Push 16 * 32 KiB = 512 KiB into a pipe with no reader (well beyond macOS pipe buffer).
+        let started = Instant::now();
+        for i in 0..16u16 {
+            let slot = (i % 8) as u64;
+            mem.write_bytes(desc_gpa + slot * 16, &payload_gpa.to_le_bytes()).unwrap();
+            mem.write_u32(desc_gpa + slot * 16 + 8, payload.len() as u32).unwrap();
+            mem.write_u16(desc_gpa + slot * 16 + 12, 0).unwrap();
+            mem.write_u16(desc_gpa + slot * 16 + 14, 0).unwrap();
+            mem.write_u16(avail_gpa + 4 + slot * 2, slot as u16).unwrap();
+            mem.write_u16(avail_gpa + 2, i + 1).unwrap();
+            assert!(console.handle_queue(1, &mut q, &mem));
+        }
+        assert!(started.elapsed() < Duration::from_millis(500), "console TX blocked on full pipe: {:?}", started.elapsed());
+        assert!(console.dropped_bytes() > 0, "expected dropped bytes when pipe buffer filled");
+    }
+
+    #[test]
+    fn pooled_virtio_mmio_serves_concurrent_requests_when_one_worker_blocks_and_tracks_exit() {
+        use std::time::{Duration, Instant};
+        use crate::hvf::RAM_BASE;
+
+        struct BlockingPoolDev {
+            entered_slow: Arc<(Mutex<bool>, Condvar)>,
+            release_slow: Arc<(Mutex<bool>, Condvar)>,
+            fast_done: Arc<AtomicU32>,
+            reset_epoch: Arc<AtomicU64>,
+            slow_kept_snapshot: Arc<AtomicBool>,
+        }
+
+        impl ConcurrentVirtioDevice for BlockingPoolDev {
+            fn device_id(&self) -> u32 {
+                26
+            }
+            fn device_features(&self) -> u64 {
+                VIRTIO_F_VERSION_1
+            }
+            fn num_queues(&self) -> usize {
+                2
+            }
+            fn begin_reset(&self, new_epoch: u64) -> Option<Box<dyn Send>> {
+                self.reset_epoch.store(new_epoch, Ordering::SeqCst);
+                None
+            }
+            fn execute_request(&self, _queue_idx: usize, req_bytes: &[u8], _epoch: u64) -> Option<Vec<u8>> {
+                if req_bytes.len() < 4 {
+                    return None;
+                }
+                if &req_bytes[..4] == b"SLOW" {
+                    {
+                        let mut e = self.entered_slow.0.lock().unwrap();
+                        *e = true;
+                        self.entered_slow.1.notify_all();
+                    }
+                    let mut r = self.release_slow.0.lock().unwrap();
+                    while !*r {
+                        r = self.release_slow.1.wait(r).unwrap();
+                    }
+                    if &req_bytes[..4] == b"SLOW" {
+                        self.slow_kept_snapshot.store(true, Ordering::SeqCst);
+                    }
+                    return Some(b"OVER".to_vec());
+                }
+                self.fast_done.fetch_add(1, Ordering::SeqCst);
+                Some(b"DONE".to_vec())
+            }
+        }
+
+        struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let mut r = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+                *r = true;
+                self.0.1.notify_all();
+            }
+        }
+
+        #[derive(Default)]
+        struct LocalSink {
+            level: AtomicBool,
+        }
+        impl IrqSink for LocalSink {
+            fn set_level(&self, level: bool) {
+                self.level.store(level, Ordering::SeqCst);
+            }
+        }
+
+        let mem = Arc::new(GuestMemory::new_for_test(64 * 1024));
+        let sink = Arc::new(LocalSink::default());
+        let entered_slow = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_slow = Arc::new((Mutex::new(false), Condvar::new()));
+        let fast_done = Arc::new(AtomicU32::new(0));
+        let reset_epoch = Arc::new(AtomicU64::new(0));
+        let slow_kept_snapshot = Arc::new(AtomicBool::new(false));
+        let tracker = ExitTracker::new();
+
+        let dev = BlockingPoolDev {
+            entered_slow: Arc::clone(&entered_slow),
+            release_slow: Arc::clone(&release_slow),
+            fast_done: Arc::clone(&fast_done),
+            reset_epoch: Arc::clone(&reset_epoch),
+            slow_kept_snapshot: Arc::clone(&slow_kept_snapshot),
+        };
+        let pooled = PooledVirtioMmio::spawn_with_sink_tracked(
+            "test-pool",
+            4,
+            sink.clone(),
+            Arc::clone(&mem),
+            dev,
+            Some(Arc::clone(&tracker)),
+        )
+        .unwrap();
+        // Declared AFTER `pooled` so Rust drops `_release_guard` FIRST on unwind,
+        // unblocking any waiting worker before `PooledVirtioMmio::drop` joins it.
+        let _release_guard = ReleaseOnDrop(Arc::clone(&release_slow));
+        assert_eq!(tracker.live_count(), 4);
+
+        let desc_gpa = RAM_BASE;
+        let avail_gpa = RAM_BASE + 0x1000;
+        let used_gpa = RAM_BASE + 0x2000;
+        let slow_buf = RAM_BASE + 0x3000;
+        let slow_out = RAM_BASE + 0x3080;
+        let fast_buf = RAM_BASE + 0x3100;
+        let fast_out = RAM_BASE + 0x3180;
+        mem.write_bytes(slow_buf, b"SLOW").unwrap();
+        mem.write_bytes(slow_out, b"KEEP").unwrap();
+        mem.write_bytes(fast_buf, b"FAST").unwrap();
+        mem.write_bytes(fast_out, b"INIT").unwrap();
+
+        // Configure queue 1.
+        pooled.mmio_write(0x030, 4, 1);
+        pooled.mmio_write(0x038, 4, 8);
+        pooled.mmio_write(0x080, 4, desc_gpa);
+        pooled.mmio_write(0x084, 4, desc_gpa >> 32);
+        pooled.mmio_write(0x090, 4, avail_gpa);
+        pooled.mmio_write(0x094, 4, avail_gpa >> 32);
+        pooled.mmio_write(0x0a0, 4, used_gpa);
+        pooled.mmio_write(0x0a4, 4, used_gpa >> 32);
+        pooled.mmio_write(0x044, 4, 1);
+        pooled.mmio_write(0x070, 4, VIRTIO_STATUS_DRIVER_OK as u64);
+
+        // Chain 0 (desc 0 -> desc 1): SLOW in + writable out buffer.
+        mem.write_bytes(desc_gpa, &slow_buf.to_le_bytes()).unwrap();
+        mem.write_u32(desc_gpa + 8, 4).unwrap();
+        mem.write_u16(desc_gpa + 12, VRING_DESC_F_NEXT).unwrap();
+        mem.write_u16(desc_gpa + 14, 1).unwrap();
+        mem.write_bytes(desc_gpa + 16, &slow_out.to_le_bytes()).unwrap();
+        mem.write_u32(desc_gpa + 24, 4).unwrap();
+        mem.write_u16(desc_gpa + 28, VRING_DESC_F_WRITE).unwrap();
+        mem.write_u16(desc_gpa + 30, 0).unwrap();
+
+        // Chain 1 (desc 2 -> desc 3): FAST in + writable out buffer.
+        mem.write_bytes(desc_gpa + 32, &fast_buf.to_le_bytes()).unwrap();
+        mem.write_u32(desc_gpa + 40, 4).unwrap();
+        mem.write_u16(desc_gpa + 44, VRING_DESC_F_NEXT).unwrap();
+        mem.write_u16(desc_gpa + 46, 3).unwrap();
+        mem.write_bytes(desc_gpa + 48, &fast_out.to_le_bytes()).unwrap();
+        mem.write_u32(desc_gpa + 56, 4).unwrap();
+        mem.write_u16(desc_gpa + 60, VRING_DESC_F_WRITE).unwrap();
+        mem.write_u16(desc_gpa + 62, 0).unwrap();
+
+        // Submit SLOW first and wait until worker 0 is blocked inside execute_request.
+        mem.write_u16(avail_gpa + 4, 0).unwrap();
+        mem.write_u16(avail_gpa + 2, 1).unwrap();
+        pooled.mmio_write(0x050, 4, 1);
+        {
+            let g = entered_slow.0.lock().unwrap();
+            let (g2, res) = entered_slow.1.wait_timeout_while(g, Duration::from_secs(1), |v| !*v).unwrap();
+            assert!(!res.timed_out() && *g2);
+        }
+
+        // Submit FAST while worker 0 is still blocked: wait on used_idx advancing (no race).
+        mem.write_u16(avail_gpa + 6, 2).unwrap();
+        mem.write_u16(avail_gpa + 2, 2).unwrap();
+        pooled.mmio_write(0x050, 4, 1);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while mem.read_u16(used_gpa + 2) != Some(1) {
+            assert!(Instant::now() < deadline, "FAST request stalled behind blocked SLOW worker");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(fast_done.load(Ordering::SeqCst), 1);
+        let mut fast_got = [0u8; 4];
+        mem.read_bytes(fast_out, &mut fast_got).unwrap();
+        assert_eq!(&fast_got, b"DONE");
+
+        // Overwrite the guest's SLOW request buffer in RAM right after it was
+        // popped to prove the worker holds a private snapshot and never re-reads
+        // guest RAM after releasing the transport lock.
+        mem.write_bytes(slow_buf, b"CLOB").unwrap();
+
+        // Reset while SLOW is still blocked must return immediately without waiting for SLOW.
+        let t_reset = Instant::now();
+        pooled.mmio_write(0x070, 4, 0);
+        assert!(t_reset.elapsed() < Duration::from_millis(50));
+        assert_eq!(reset_epoch.load(Ordering::SeqCst), 1);
+        assert_eq!(pooled.mmio_read(0x060, 4), 0);
+
+        // Shutdown while SLOW is still blocked: tracker.wait_zero times out cleanly (1 worker left).
+        pooled.shutdown();
+        assert!(!tracker.wait_zero(Instant::now() + Duration::from_millis(40)));
+        assert_eq!(tracker.live_count(), 1);
+
+        // Unblock SLOW -> stale post-reset reply must NOT overwrite guest RAM or raise IRQ.
+        {
+            let mut r = release_slow.0.lock().unwrap();
+            *r = true;
+            release_slow.1.notify_all();
+        }
+        assert!(tracker.wait_zero(Instant::now() + Duration::from_secs(1)));
+        assert!(slow_kept_snapshot.load(Ordering::SeqCst), "worker must read from its snapshotted buffer");
+        let mut slow_got = [0u8; 4];
+        mem.read_bytes(slow_out, &mut slow_got).unwrap();
+        assert_eq!(&slow_got, b"KEEP", "stale post-reset worker must not write into guest RAM");
+        assert_eq!(pooled.mmio_read(0x060, 4), 0, "stale post-reset completion must not raise IRQ");
+        pooled.join();
     }
 }

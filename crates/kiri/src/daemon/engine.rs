@@ -4136,6 +4136,37 @@ impl Engine {
         ids
     }
 
+    fn retire_lost_vm(&self) {
+        let Some(me) = self.me.get().and_then(Weak::upgrade) else { return };
+        if SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        // Release guest RAM and host I/O workers promptly after an unexpected
+        // VM stop even when idle sleep is disabled (`KIRI_IDLE_SECS=0`) and no
+        // container is eligible for restart.
+        let worker = std::thread::Builder::new().name("kiri-vm-retire".into()).spawn(move || {
+            let _waking = me.waking.lock().unwrap_or_else(|e| e.into_inner());
+            let old = me.link.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let Some(vm) = old.filter(|vm| vm.is_lost()) else {
+                return;
+            };
+            match vm.retire() {
+                Ok(()) => {
+                    let mut slot = me.link.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &vm)) {
+                        *slot = None;
+                    }
+                }
+                Err(e) => {
+                    crate::diag::warn!("the stopped VM did not finish retiring", error = e);
+                }
+            }
+        });
+        if let Err(e) = worker {
+            crate::diag::warn!("VM retirement worker did not start", error = e);
+        }
+    }
+
     fn recover_vm(&self) {
         let Some(me) = self.me.get().and_then(Weak::upgrade) else { return };
         let mut st = self.lock();
@@ -5782,8 +5813,10 @@ impl Engine {
                                 reason = reason,
                                 console = crate::diag::console::path().map(|p| p.display().to_string()).unwrap_or_default()
                             );
-                            // vm() releases this dead link after the reader has
-                            // finished exit accounting. Never wait for it here.
+                            // Retire the dead link asynchronously so guest RAM
+                            // and host workers are released even when idle sleep
+                            // is disabled and no containers need restart.
+                            self.retire_lost_vm();
                             self.recover_vm();
                         }
                     }

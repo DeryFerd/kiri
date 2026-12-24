@@ -7,16 +7,18 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use super::blk::VirtioBlk;
 use super::ffi::{
-    HV_EXIT_REASON_CANCELED, HV_EXIT_REASON_EXCEPTION, HV_EXIT_REASON_VTIMER_ACTIVATED, HV_REG_CPSR, HV_REG_PC,
-    HV_REG_X0, HV_REG_X1, HV_REG_X2, HV_REG_X3, HV_SYS_REG_MPIDR_EL1, hv_err, hv_vcpu_create, hv_vcpu_destroy,
-    hv_vcpu_exit_t, hv_vcpu_get_reg, hv_vcpu_run, hv_vcpu_set_reg, hv_vcpu_set_sys_reg, hv_vcpu_set_vtimer_mask,
-    hv_vcpu_t, hv_vcpus_exit,
+    HV_EXIT_REASON_CANCELED, HV_EXIT_REASON_EXCEPTION, HV_EXIT_REASON_VTIMER_ACTIVATED, HV_NO_DEVICE, HV_REG_CPSR,
+    HV_REG_PC, HV_REG_X0, HV_REG_X1, HV_REG_X2, HV_REG_X3, HV_SUCCESS, HV_SYS_REG_CNTV_CTL_EL0, HV_SYS_REG_CPACR_EL1,
+    HV_SYS_REG_MAIR_EL1, HV_SYS_REG_MPIDR_EL1, HV_SYS_REG_SCTLR_EL1, HV_SYS_REG_SP_EL0, HV_SYS_REG_SP_EL1,
+    HV_SYS_REG_TCR_EL1, HV_SYS_REG_TTBR0_EL1, HV_SYS_REG_TTBR1_EL1, HV_SYS_REG_VBAR_EL1, hv_err, hv_vcpu_create,
+    hv_vcpu_destroy, hv_vcpu_exit_t, hv_vcpu_get_reg, hv_vcpu_get_sys_reg, hv_vcpu_run, hv_vcpu_set_reg,
+    hv_vcpu_set_sys_reg, hv_vcpu_set_vtimer_mask, hv_vcpu_t, hv_vcpus_exit,
 };
 use super::fs::VirtioFs;
 use super::mem::{GuestMemory, ipa_in_ram};
 use super::net::VirtioNet;
 use super::rng::VirtioRng;
-use super::virtio::{AsyncVirtioMmio, VirtioBalloon, VirtioConsole, VirtioMmio};
+use super::virtio::{AsyncVirtioMmio, PooledVirtioMmio, VirtioBalloon, VirtioConsole, VirtioMmio};
 use super::vsock::VirtioVsock;
 
 // ARM64 EL1h with DAIF masked (standard Linux boot PSTATE)
@@ -70,6 +72,15 @@ impl CpuWakeSlot {
 
     pub fn is_on(&self) -> bool {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// Marks this secondary vCPU OFF after `PSCI_CPU_OFF` so
+    /// `PSCI_AFFINITY_INFO` reports OFF and a later `PSCI_CPU_ON` can wake
+    /// the same parked thread without calling `hv_vcpu_destroy` while the VM
+    /// is still running.
+    pub fn park(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *g = None;
     }
 
     pub fn wait(&self, stop: &AtomicBool) -> Option<CpuStart> {
@@ -176,7 +187,7 @@ pub struct VmShared {
     pub blk: Option<AsyncVirtioMmio<VirtioBlk>>,
     pub vsock: Option<Arc<Mutex<VirtioMmio<VirtioVsock>>>>,
     pub net: Option<Arc<Mutex<VirtioMmio<VirtioNet>>>>,
-    pub fs: Option<AsyncVirtioMmio<VirtioFs>>,
+    pub fs: Option<PooledVirtioMmio<VirtioFs>>,
     pub on_stop: Mutex<Option<StopCallback>>,
 }
 
@@ -204,8 +215,9 @@ impl VmShared {
         if !ids.is_empty() {
             // SAFETY: mutex held across `hv_vcpus_exit` so no sibling vCPU can
             // destroy its handle until the call returns.
-            unsafe {
-                let _ = hv_vcpus_exit(ids.as_ptr(), ids.len() as u32);
+            let rc = unsafe { hv_vcpus_exit(ids.as_ptr(), ids.len() as u32) };
+            if rc != HV_SUCCESS && rc != HV_NO_DEVICE {
+                eprintln!("[kiri-vmm/hvf] hv_vcpus_exit failed: 0x{:08x}", rc as u32);
             }
         }
     }
@@ -268,7 +280,14 @@ fn sign_extend(val: u64, size: usize, sf64: bool) -> u64 {
     if sf64 { signed as u64 } else { (signed as u32) as u64 }
 }
 
-fn handle_psci(vcpu: hv_vcpu_t, shared: &VmShared) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PsciAction {
+    Continue,
+    CpuOff,
+    SystemStop,
+}
+
+fn handle_psci(vcpu: hv_vcpu_t, shared: &VmShared) -> PsciAction {
     let mut x0 = 0u64;
     let mut x1 = 0u64;
     let mut x2 = 0u64;
@@ -280,7 +299,7 @@ fn handle_psci(vcpu: hv_vcpu_t, shared: &VmShared) -> bool {
         let _ = hv_vcpu_get_reg(vcpu, HV_REG_X3, &mut x3);
     }
     let fid = x0 as u32;
-    let mut keep_running = true;
+    let mut action = PsciAction::Continue;
     let ret = match fid {
         SMCCC_VERSION => 0x0001_0001,
         SMCCC_ARCH_FEATURES => PSCI_RET_NOT_SUPPORTED,
@@ -319,12 +338,17 @@ fn handle_psci(vcpu: hv_vcpu_t, shared: &VmShared) -> bool {
         }
         PSCI_CPU_SUSPEND_32 | PSCI_CPU_SUSPEND_64 => PSCI_RET_SUCCESS,
         PSCI_CPU_OFF => {
-            keep_running = false;
+            action = PsciAction::CpuOff;
             PSCI_RET_SUCCESS
         }
-        PSCI_SYSTEM_OFF | PSCI_SYSTEM_RESET => {
+        PSCI_SYSTEM_OFF => {
             shared.request_stop();
-            keep_running = false;
+            action = PsciAction::SystemStop;
+            PSCI_RET_SUCCESS
+        }
+        PSCI_SYSTEM_RESET => {
+            shared.request_stop_with(Some("guest requested system reset".to_owned()));
+            action = PsciAction::SystemStop;
             PSCI_RET_SUCCESS
         }
         _ => PSCI_RET_NOT_SUPPORTED,
@@ -332,7 +356,37 @@ fn handle_psci(vcpu: hv_vcpu_t, shared: &VmShared) -> bool {
     unsafe {
         let _ = hv_vcpu_set_reg(vcpu, HV_REG_X0, ret);
     }
-    keep_running
+    action
+}
+
+const RESET_SYS_REGS: &[u16] = &[
+    HV_SYS_REG_SCTLR_EL1,
+    HV_SYS_REG_CPACR_EL1,
+    HV_SYS_REG_TTBR0_EL1,
+    HV_SYS_REG_TTBR1_EL1,
+    HV_SYS_REG_TCR_EL1,
+    HV_SYS_REG_MAIR_EL1,
+    HV_SYS_REG_VBAR_EL1,
+    HV_SYS_REG_SP_EL0,
+    HV_SYS_REG_SP_EL1,
+    HV_SYS_REG_CNTV_CTL_EL0,
+];
+
+fn snapshot_reset_sys_regs(vcpu: hv_vcpu_t) -> io::Result<Vec<(u16, u64)>> {
+    let mut saved = Vec::with_capacity(RESET_SYS_REGS.len());
+    for &reg in RESET_SYS_REGS {
+        let mut val = 0u64;
+        hv_err("snapshot EL1 sysreg", unsafe { hv_vcpu_get_sys_reg(vcpu, reg, &mut val) })?;
+        saved.push((reg, val));
+    }
+    Ok(saved)
+}
+
+fn restore_reset_sys_regs(vcpu: hv_vcpu_t, saved: &[(u16, u64)]) -> io::Result<()> {
+    for &(reg, val) in saved {
+        hv_err("restore EL1 sysreg", unsafe { hv_vcpu_set_sys_reg(vcpu, reg, val) })?;
+    }
+    Ok(())
 }
 
 pub fn run_vcpu(cpu_idx: usize, shared: Arc<VmShared>) -> io::Result<()> {
@@ -363,6 +417,18 @@ pub fn run_vcpu(cpu_idx: usize, shared: Arc<VmShared>) -> io::Result<()> {
         }
         return Err(e);
     }
+    // Snapshot the freshly created vCPU's architectural EL1 reset state so
+    // PSCI_CPU_ON after PSCI_CPU_OFF restores MMU-off / clean EL1 state.
+    let reset_sys_regs = match snapshot_reset_sys_regs(vcpu) {
+        Ok(saved) => saved,
+        Err(e) => {
+            shared.request_stop_with(Some(format!("cpu{cpu_idx}: {e}")));
+            unsafe {
+                let _ = hv_vcpu_destroy(vcpu);
+            }
+            return Err(e);
+        }
+    };
     {
         let mut ids = shared.vcpu_ids.lock().unwrap_or_else(|e| e.into_inner());
         ids.push(vcpu);
@@ -378,205 +444,224 @@ pub fn run_vcpu(cpu_idx: usize, shared: Arc<VmShared>) -> io::Result<()> {
         return Ok(());
     }
 
+    let mut booted_once = false;
     let result = (|| -> io::Result<()> {
-        let Some(start) = shared.wake_slots[cpu_idx].wait(&shared.stop) else {
-            return Ok(());
-        };
-        unsafe {
-            hv_err("set CPSR", hv_vcpu_set_reg(vcpu, HV_REG_CPSR, PSTATE_EL1H))?;
-            hv_err("set PC", hv_vcpu_set_reg(vcpu, HV_REG_PC, start.pc))?;
-            hv_err("set X0", hv_vcpu_set_reg(vcpu, HV_REG_X0, start.x0))?;
-            hv_err("set X1", hv_vcpu_set_reg(vcpu, HV_REG_X1, 0))?;
-            hv_err("set X2", hv_vcpu_set_reg(vcpu, HV_REG_X2, 0))?;
-            hv_err("set X3", hv_vcpu_set_reg(vcpu, HV_REG_X3, 0))?;
-        }
+        'lifecycle: loop {
+            let Some(start) = shared.wake_slots[cpu_idx].wait(&shared.stop) else {
+                return Ok(());
+            };
+            if booted_once {
+                restore_reset_sys_regs(vcpu, &reset_sys_regs)?;
+            }
+            booted_once = true;
+            unsafe {
+                hv_err("set CPSR", hv_vcpu_set_reg(vcpu, HV_REG_CPSR, PSTATE_EL1H))?;
+                hv_err("set PC", hv_vcpu_set_reg(vcpu, HV_REG_PC, start.pc))?;
+                hv_err("set X0", hv_vcpu_set_reg(vcpu, HV_REG_X0, start.x0))?;
+                hv_err("set X1", hv_vcpu_set_reg(vcpu, HV_REG_X1, 0))?;
+                hv_err("set X2", hv_vcpu_set_reg(vcpu, HV_REG_X2, 0))?;
+                hv_err("set X3", hv_vcpu_set_reg(vcpu, HV_REG_X3, 0))?;
+            }
 
-        let mut last_ram_fault: Option<(u64, u64, usize)> = None;
-        while !shared.stop.load(Ordering::Acquire) {
-            hv_err("hv_vcpu_run", unsafe { hv_vcpu_run(vcpu) })?;
-            // SAFETY: `exit_ptr` was validated non-null and stays valid for the lifetime of `vcpu`.
-            let exit = unsafe { exit_ptr.read() };
-            match exit.reason {
-                HV_EXIT_REASON_CANCELED => {
-                    last_ram_fault = None;
-                    if shared.stop.load(Ordering::Acquire) {
-                        break;
+            let mut last_ram_fault: Option<(u64, u64, usize)> = None;
+            while !shared.stop.load(Ordering::Acquire) {
+                hv_err("hv_vcpu_run", unsafe { hv_vcpu_run(vcpu) })?;
+                // SAFETY: `exit_ptr` was validated non-null and stays valid for the lifetime of `vcpu`.
+                let exit = unsafe { exit_ptr.read() };
+                match exit.reason {
+                    HV_EXIT_REASON_CANCELED => {
+                        last_ram_fault = None;
+                        if shared.stop.load(Ordering::Acquire) {
+                            break 'lifecycle;
+                        }
                     }
-                }
-                HV_EXIT_REASON_VTIMER_ACTIVATED => {
-                    last_ram_fault = None;
-                    // With hardware `hv_gic`, the framework routes vtimer PPIs directly;
-                    // unmask in case a host exit fires.
-                    unsafe {
-                        let _ = hv_vcpu_set_vtimer_mask(vcpu, false);
+                    HV_EXIT_REASON_VTIMER_ACTIVATED => {
+                        last_ram_fault = None;
+                        // With hardware `hv_gic`, the framework routes vtimer PPIs directly;
+                        // unmask in case a host exit fires.
+                        unsafe {
+                            let _ = hv_vcpu_set_vtimer_mask(vcpu, false);
+                        }
                     }
-                }
-                HV_EXIT_REASON_EXCEPTION => {
-                    let esr = exit.exception.syndrome;
-                    let ec = (esr >> 26) & 0x3f;
-                    match ec {
-                        // WFI / WFE trapped
-                        0x01 => {
-                            last_ram_fault = None;
-                            let mut pc = 0u64;
-                            unsafe {
-                                let _ = hv_vcpu_get_reg(vcpu, HV_REG_PC, &mut pc);
-                                let _ = hv_vcpu_set_reg(vcpu, HV_REG_PC, pc + 4);
+                    HV_EXIT_REASON_EXCEPTION => {
+                        let esr = exit.exception.syndrome;
+                        let ec = (esr >> 26) & 0x3f;
+                        match ec {
+                            // WFI / WFE trapped
+                            0x01 => {
+                                last_ram_fault = None;
+                                let mut pc = 0u64;
+                                unsafe {
+                                    let _ = hv_vcpu_get_reg(vcpu, HV_REG_PC, &mut pc);
+                                    let _ = hv_vcpu_set_reg(vcpu, HV_REG_PC, pc + 4);
+                                }
                             }
-                        }
-                        // HVC64 (PSCI / SMCCC). Note: ELR_EL2 already points past HVC.
-                        0x16 => {
-                            last_ram_fault = None;
-                            if !handle_psci(vcpu, &shared) {
-                                break;
+                            // HVC64 (PSCI / SMCCC). Note: ELR_EL2 already points past HVC.
+                            0x16 => {
+                                last_ram_fault = None;
+                                match handle_psci(vcpu, &shared) {
+                                    PsciAction::Continue => {}
+                                    PsciAction::CpuOff => {
+                                        shared.wake_slots[cpu_idx].park();
+                                        continue 'lifecycle;
+                                    }
+                                    PsciAction::SystemStop => break 'lifecycle,
+                                }
                             }
-                        }
-                        // SMC64 (if anything invokes SMC instead of HVC). Advance PC by 4.
-                        0x17 => {
-                            last_ram_fault = None;
-                            let mut pc = 0u64;
-                            unsafe {
-                                let _ = hv_vcpu_get_reg(vcpu, HV_REG_PC, &mut pc);
-                                let _ = hv_vcpu_set_reg(vcpu, HV_REG_PC, pc + 4);
+                            // SMC64 (if anything invokes SMC instead of HVC). Advance PC by 4.
+                            0x17 => {
+                                last_ram_fault = None;
+                                let mut pc = 0u64;
+                                unsafe {
+                                    let _ = hv_vcpu_get_reg(vcpu, HV_REG_PC, &mut pc);
+                                    let _ = hv_vcpu_set_reg(vcpu, HV_REG_PC, pc + 4);
+                                }
+                                match handle_psci(vcpu, &shared) {
+                                    PsciAction::Continue => {}
+                                    PsciAction::CpuOff => {
+                                        shared.wake_slots[cpu_idx].park();
+                                        continue 'lifecycle;
+                                    }
+                                    PsciAction::SystemStop => break 'lifecycle,
+                                }
                             }
-                            if !handle_psci(vcpu, &shared) {
-                                break;
-                            }
-                        }
-                        // Instruction Abort from lower EL
-                        0x20 => {
-                            let ipa = exit.exception.physical_address;
-                            if shared.mem.contains_ipa(ipa) {
-                                shared.mem.wait_for_reclaim();
+                            // Instruction Abort from lower EL
+                            0x20 => {
+                                let ipa = exit.exception.physical_address;
+                                if shared.mem.contains_ipa(ipa) {
+                                    shared.mem.wait_for_reclaim();
+                                    let mut pc = 0u64;
+                                    unsafe {
+                                        let _ = hv_vcpu_get_reg(vcpu, HV_REG_PC, &mut pc);
+                                    }
+                                    if shared.mem.fatal_error().is_none()
+                                        && should_retry_ram_abort(&mut last_ram_fault, ipa, pc)
+                                    {
+                                        continue;
+                                    }
+                                    if let Some(msg) = ram_abort_error(
+                                        ipa,
+                                        shared.mem.size(),
+                                        shared.mem.fatal_error(),
+                                        "instruction abort",
+                                        cpu_idx,
+                                        esr,
+                                    ) {
+                                        return Err(io::Error::other(msg));
+                                    }
+                                }
                                 let mut pc = 0u64;
                                 unsafe {
                                     let _ = hv_vcpu_get_reg(vcpu, HV_REG_PC, &mut pc);
                                 }
-                                if shared.mem.fatal_error().is_none()
-                                    && should_retry_ram_abort(&mut last_ram_fault, ipa, pc)
-                                {
-                                    continue;
-                                }
-                                if let Some(msg) = ram_abort_error(
-                                    ipa,
-                                    shared.mem.size(),
-                                    shared.mem.fatal_error(),
-                                    "instruction abort",
-                                    cpu_idx,
-                                    esr,
-                                ) {
-                                    return Err(io::Error::other(msg));
-                                }
-                            }
-                            let mut pc = 0u64;
-                            unsafe {
-                                let _ = hv_vcpu_get_reg(vcpu, HV_REG_PC, &mut pc);
-                            }
-                            return Err(io::Error::other(format!(
-                                "cpu{cpu_idx}: unhandled instruction abort ec={ec:#x} esr={esr:#x} pc={pc:#x} ipa={ipa:#x}"
-                            )));
-                        }
-                        // Data Abort from lower EL (MMIO)
-                        0x24 => {
-                            let ipa = exit.exception.physical_address;
-                            // Never dispatch a guest RAM IPA fault to MMIO: wait for any
-                            // concurrent reclaim window first so benign reads (such as
-                            // load_unaligned_zeropad) retry cleanly once remapped.
-                            if shared.mem.contains_ipa(ipa) {
-                                shared.mem.wait_for_reclaim();
-                                let mut pc = 0u64;
-                                unsafe {
-                                    let _ = hv_vcpu_get_reg(vcpu, HV_REG_PC, &mut pc);
-                                }
-                                if shared.mem.fatal_error().is_none()
-                                    && should_retry_ram_abort(&mut last_ram_fault, ipa, pc)
-                                {
-                                    continue;
-                                }
-                                if let Some(msg) = ram_abort_error(
-                                    ipa,
-                                    shared.mem.size(),
-                                    shared.mem.fatal_error(),
-                                    "data abort",
-                                    cpu_idx,
-                                    esr,
-                                ) {
-                                    return Err(io::Error::other(msg));
-                                }
-                            }
-                            last_ram_fault = None;
-                            let isv = (esr >> 24) & 1 != 0;
-                            if !isv {
                                 return Err(io::Error::other(format!(
-                                    "cpu{cpu_idx}: data abort without ISV at ipa={ipa:#x} esr={esr:#x}"
+                                    "cpu{cpu_idx}: unhandled instruction abort ec={ec:#x} esr={esr:#x} pc={pc:#x} ipa={ipa:#x}"
                                 )));
                             }
-                            let sas = ((esr >> 22) & 3) as usize;
-                            let size = 1usize << sas;
-                            let sse = (esr >> 21) & 1 != 0;
-                            let srt = ((esr >> 16) & 0x1f) as u32;
-                            let sf64 = (esr >> 15) & 1 != 0;
-                            let wnr = (esr >> 6) & 1 != 0;
+                            // Data Abort from lower EL (MMIO)
+                            0x24 => {
+                                let ipa = exit.exception.physical_address;
+                                // Never dispatch a guest RAM IPA fault to MMIO: wait for any
+                                // concurrent reclaim window first so benign reads (such as
+                                // load_unaligned_zeropad) retry cleanly once remapped.
+                                if shared.mem.contains_ipa(ipa) {
+                                    shared.mem.wait_for_reclaim();
+                                    let mut pc = 0u64;
+                                    unsafe {
+                                        let _ = hv_vcpu_get_reg(vcpu, HV_REG_PC, &mut pc);
+                                    }
+                                    if shared.mem.fatal_error().is_none()
+                                        && should_retry_ram_abort(&mut last_ram_fault, ipa, pc)
+                                    {
+                                        continue;
+                                    }
+                                    if let Some(msg) = ram_abort_error(
+                                        ipa,
+                                        shared.mem.size(),
+                                        shared.mem.fatal_error(),
+                                        "data abort",
+                                        cpu_idx,
+                                        esr,
+                                    ) {
+                                        return Err(io::Error::other(msg));
+                                    }
+                                }
+                                last_ram_fault = None;
+                                let isv = (esr >> 24) & 1 != 0;
+                                if !isv {
+                                    return Err(io::Error::other(format!(
+                                        "cpu{cpu_idx}: data abort without ISV at ipa={ipa:#x} esr={esr:#x}"
+                                    )));
+                                }
+                                let sas = ((esr >> 22) & 3) as usize;
+                                let size = 1usize << sas;
+                                let sse = (esr >> 21) & 1 != 0;
+                                let srt = ((esr >> 16) & 0x1f) as u32;
+                                let sf64 = (esr >> 15) & 1 != 0;
+                                let wnr = (esr >> 6) & 1 != 0;
 
-                            if wnr {
-                                let mut val = 0u64;
-                                if srt != 31 {
-                                    unsafe {
-                                        let _ = hv_vcpu_get_reg(vcpu, srt, &mut val);
+                                if wnr {
+                                    let mut val = 0u64;
+                                    if srt != 31 {
+                                        unsafe {
+                                            let _ = hv_vcpu_get_reg(vcpu, srt, &mut val);
+                                        }
+                                    }
+                                    shared.mmio_write(ipa, size, val);
+                                    if let Some(err) = shared.mem.fatal_error() {
+                                        return Err(io::Error::other(format!("cpu{cpu_idx}: {err}")));
+                                    }
+                                } else {
+                                    let mut val = shared.mmio_read(ipa, size);
+                                    if sse {
+                                        val = sign_extend(val, size, sf64);
+                                    }
+                                    if srt != 31 {
+                                        unsafe {
+                                            let _ = hv_vcpu_set_reg(vcpu, srt, val);
+                                        }
                                     }
                                 }
-                                shared.mmio_write(ipa, size, val);
-                                if let Some(err) = shared.mem.fatal_error() {
-                                    return Err(io::Error::other(format!("cpu{cpu_idx}: {err}")));
-                                }
-                            } else {
-                                let mut val = shared.mmio_read(ipa, size);
-                                if sse {
-                                    val = sign_extend(val, size, sf64);
-                                }
-                                if srt != 31 {
-                                    unsafe {
-                                        let _ = hv_vcpu_set_reg(vcpu, srt, val);
-                                    }
-                                }
-                            }
-                            let mut pc = 0u64;
-                            unsafe {
-                                let _ = hv_vcpu_get_reg(vcpu, HV_REG_PC, &mut pc);
-                                let _ = hv_vcpu_set_reg(vcpu, HV_REG_PC, pc + 4);
-                            }
-                        }
-                        // Trapped MSR/MRS: advance PC cleanly
-                        0x18 => {
-                            let is_read = (esr & 1) != 0;
-                            let rt = ((esr >> 5) & 0x1f) as u32;
-                            if is_read && rt != 31 {
+                                let mut pc = 0u64;
                                 unsafe {
-                                    let _ = hv_vcpu_set_reg(vcpu, rt, 0);
+                                    let _ = hv_vcpu_get_reg(vcpu, HV_REG_PC, &mut pc);
+                                    let _ = hv_vcpu_set_reg(vcpu, HV_REG_PC, pc + 4);
                                 }
                             }
-                            let mut pc = 0u64;
-                            unsafe {
-                                let _ = hv_vcpu_get_reg(vcpu, HV_REG_PC, &mut pc);
-                                let _ = hv_vcpu_set_reg(vcpu, HV_REG_PC, pc + 4);
+                            // Trapped MSR/MRS: advance PC cleanly
+                            0x18 => {
+                                last_ram_fault = None;
+                                let is_read = (esr & 1) != 0;
+                                let rt = ((esr >> 5) & 0x1f) as u32;
+                                if is_read && rt != 31 {
+                                    unsafe {
+                                        let _ = hv_vcpu_set_reg(vcpu, rt, 0);
+                                    }
+                                }
+                                let mut pc = 0u64;
+                                unsafe {
+                                    let _ = hv_vcpu_get_reg(vcpu, HV_REG_PC, &mut pc);
+                                    let _ = hv_vcpu_set_reg(vcpu, HV_REG_PC, pc + 4);
+                                }
                             }
-                        }
-                        _ => {
-                            let mut pc = 0u64;
-                            unsafe {
-                                let _ = hv_vcpu_get_reg(vcpu, HV_REG_PC, &mut pc);
+                            _ => {
+                                let mut pc = 0u64;
+                                unsafe {
+                                    let _ = hv_vcpu_get_reg(vcpu, HV_REG_PC, &mut pc);
+                                }
+                                return Err(io::Error::other(format!(
+                                    "cpu{cpu_idx}: unhandled exception ec={ec:#x} esr={esr:#x} pc={pc:#x} ipa={:#x}",
+                                    exit.exception.physical_address
+                                )));
                             }
-                            return Err(io::Error::other(format!(
-                                "cpu{cpu_idx}: unhandled exception ec={ec:#x} esr={esr:#x} pc={pc:#x} ipa={:#x}",
-                                exit.exception.physical_address
-                            )));
                         }
                     }
-                }
-                other => {
-                    return Err(io::Error::other(format!("cpu{cpu_idx}: unexpected exit reason {other}")));
+                    other => {
+                        return Err(io::Error::other(format!("cpu{cpu_idx}: unexpected exit reason {other}")));
+                    }
                 }
             }
+            break 'lifecycle;
         }
         Ok(())
     })();
@@ -721,5 +806,35 @@ mod tests {
         assert_eq!(lookup_mmio_target(&ranges, 0x0a00_0050), Some((MmioTarget::Console, 0x50)));
         assert_eq!(lookup_mmio_target(&ranges, 0x0a00_0c70), Some((MmioTarget::Fs, 0x70)));
         assert_eq!(lookup_mmio_target(&ranges, 0x0a00_0200), None);
+    }
+
+    #[test]
+    fn cpu_wake_slot_park_allows_psci_cpu_off_and_re_on() {
+        let slot = Arc::new(CpuWakeSlot::new(Some(CpuStart { pc: 0x1000, x0: 1 })));
+        let stop = Arc::new(AtomicBool::new(false));
+        assert!(slot.is_on());
+        assert!(!slot.start(CpuStart { pc: 0x2000, x0: 2 }), "already ON must fail");
+
+        // PSCI_CPU_OFF parks the slot so AFFINITY_INFO reports OFF and CPU_ON can re-wake it.
+        slot.park();
+        assert!(!slot.is_on());
+
+        let s2 = Arc::clone(&slot);
+        let stop2 = Arc::clone(&stop);
+        let h = std::thread::spawn(move || s2.wait(&stop2).map(|c| (c.pc, c.x0)));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert!(slot.start(CpuStart { pc: 0x3000, x0: 42 }));
+        assert!(slot.is_on());
+        assert_eq!(h.join().unwrap(), Some((0x3000, 42)));
+
+        // Parking again and signaling VM stop unblocks wait with None.
+        slot.park();
+        let s3 = Arc::clone(&slot);
+        let stop3 = Arc::clone(&stop);
+        let h2 = std::thread::spawn(move || s3.wait(&stop3).is_some());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        stop.store(true, Ordering::Release);
+        slot.notify_stop();
+        assert!(!h2.join().unwrap());
     }
 }

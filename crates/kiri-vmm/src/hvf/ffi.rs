@@ -54,7 +54,12 @@ pub const HV_REG_CPSR: u32 = 34;
 // ARM64 system registers (`hv_sys_reg_t`, u16)
 pub const HV_SYS_REG_MPIDR_EL1: u16 = 0xc005;
 pub const HV_SYS_REG_SCTLR_EL1: u16 = 0xc080;
+pub const HV_SYS_REG_CPACR_EL1: u16 = 0xc082;
+pub const HV_SYS_REG_TTBR0_EL1: u16 = 0xc100;
+pub const HV_SYS_REG_TTBR1_EL1: u16 = 0xc101;
+pub const HV_SYS_REG_TCR_EL1: u16 = 0xc102;
 pub const HV_SYS_REG_SP_EL0: u16 = 0xc208;
+pub const HV_SYS_REG_MAIR_EL1: u16 = 0xc510;
 pub const HV_SYS_REG_VBAR_EL1: u16 = 0xc600;
 pub const HV_SYS_REG_CNTV_CTL_EL0: u16 = 0xdf19;
 pub const HV_SYS_REG_CNTV_CVAL_EL0: u16 = 0xdf1a;
@@ -153,6 +158,47 @@ unsafe fn load_sym<T: Copy>(name: &std::ffi::CStr) -> Option<T> {
     }
     // SAFETY: caller ensures `T` is a C function pointer matching `name`.
     Some(unsafe { std::mem::transmute_copy(&ptr) })
+}
+
+/// Dynamically resolved macOS 13+ VM config API (`hv_vm_config_*`) for
+/// configuring guest IPA width on high-memory Macs.
+#[derive(Clone, Copy)]
+pub struct VmConfigApi {
+    pub create: unsafe extern "C" fn() -> hv_vm_config_t,
+    pub get_max_ipa_size: unsafe extern "C" fn(*mut u32) -> hv_return_t,
+    pub get_default_ipa_size: unsafe extern "C" fn(*mut u32) -> hv_return_t,
+    pub set_ipa_size: unsafe extern "C" fn(hv_vm_config_t, u32) -> hv_return_t,
+}
+
+/// Returns the macOS 13+ `hv_vm_config_*` IPA sizing table when available.
+pub fn vm_config_api() -> Option<&'static VmConfigApi> {
+    static API: OnceLock<Option<VmConfigApi>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        Some(VmConfigApi {
+            create: load_sym(c"hv_vm_config_create")?,
+            get_max_ipa_size: load_sym(c"hv_vm_config_get_max_ipa_size")?,
+            get_default_ipa_size: load_sym(c"hv_vm_config_get_default_ipa_size")?,
+            set_ipa_size: load_sym(c"hv_vm_config_set_ipa_size")?,
+        })
+    })
+    .as_ref()
+}
+
+/// Returns `true` when `sysctl kern.hv_support` reports `1` on this Mac
+/// (returns `false` inside macOS VMs without nested HV support).
+pub fn hv_support_enabled() -> bool {
+    let mut val: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.hv_support".as_ptr(),
+            (&mut val as *mut libc::c_int).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    rc == 0 && val == 1
 }
 
 /// Returns the macOS 15+ hardware GICv3 table when available, or `None` on macOS 12-14.

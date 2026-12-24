@@ -25,26 +25,27 @@ use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use blk::VirtioBlk;
 use fdt::{FdtConfig, VirtioSlot, build_fdt};
 use ffi::{
-    HV_GIC_INT_EL1_PHYSICAL_TIMER, HV_GIC_INT_EL1_VIRTUAL_TIMER, gic_api, hv_err, hv_vm_create, hv_vm_destroy,
-    hv_vm_get_max_vcpu_count, os_release,
+    HV_GIC_INT_EL1_PHYSICAL_TIMER, HV_GIC_INT_EL1_VIRTUAL_TIMER, HV_NO_DEVICE, HV_SUCCESS, gic_api, hv_err,
+    hv_support_enabled, hv_vm_create, hv_vm_destroy, hv_vm_get_max_vcpu_count, os_release, vm_config_api,
 };
 use fs::VirtioFs;
 use mem::{AllocKind, DEFAULT_RECLAIM_MODE, GuestMemory, RAM_BASE, ReclaimMode};
 use net::{NetHost, VirtioLink, VirtioNet, parse_mac, spawn_net_worker};
 use rng::VirtioRng;
 use vcpu::{CpuStart, CpuWakeSlot, MmioRange, MmioTarget, StartRendezvous, StopCallback, VmShared, run_vcpu};
-use virtio::{AsyncVirtioMmio, VirtioBalloon, VirtioConsole, VirtioMmio};
+use virtio::{AsyncVirtioMmio, ExitTracker, PooledVirtioMmio, VirtioBalloon, VirtioConsole, VirtioMmio};
 use vsock::{ListenerCallback, VirtioVsock, VsockHost, spawn_vsock_worker};
 
 const VIRTIO_MMIO_BASE: u64 = 0x0a00_0000;
 const VIRTIO_MMIO_STRIDE: u64 = 0x200;
+const VIRTIO_FS_WORKERS: usize = 4;
 const SPI_CONSOLE_OFFSET: u32 = 16;
 const SPI_RNG_OFFSET: u32 = 17;
 const SPI_BLK_OFFSET: u32 = 18;
@@ -53,9 +54,72 @@ const SPI_BALLOON_OFFSET: u32 = 20;
 const SPI_NET_OFFSET: u32 = 21;
 const SPI_FS_OFFSET: u32 = 22;
 
-/// Serializes `hv_vm_create` / `hv_vm_destroy` within a single process
-/// (macOS allows at most one Hypervisor.framework VM per process at a time).
-static HV_VM_LOCK: Mutex<()> = Mutex::new(());
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VmSlotState {
+    Idle,
+    Active,
+    Reaping,
+    Failed,
+}
+
+/// Tracks the process-wide Hypervisor.framework VM slot (macOS allows at most
+/// one HVF VM per process). Replacing a blocking mutex across `join()` with an
+/// explicit state ensures `HvfVm::start` fails fast with `TimedOut` while a
+/// detached reaper waits on a hung host I/O thread instead of deadlocking.
+static HV_VM_SLOT: Mutex<VmSlotState> = Mutex::new(VmSlotState::Idle);
+
+struct VmSlotGuard;
+
+impl VmSlotGuard {
+    fn acquire() -> io::Result<Self> {
+        let mut slot = HV_VM_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+        match *slot {
+            VmSlotState::Idle => {
+                *slot = VmSlotState::Active;
+                Ok(Self)
+            }
+            VmSlotState::Active => Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "a Hypervisor.framework VM is already active in this process",
+            )),
+            VmSlotState::Reaping => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "previous Hypervisor.framework VM is still waiting for blocked host I/O to finish",
+            )),
+            VmSlotState::Failed => Err(io::Error::other(
+                "previous Hypervisor.framework VM failed to destroy",
+            )),
+        }
+    }
+
+    fn mark_reaping(&self) {
+        let mut slot = HV_VM_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = VmSlotState::Reaping;
+    }
+
+    fn mark_failed(&self) {
+        let mut slot = HV_VM_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = VmSlotState::Failed;
+    }
+
+    fn release(self) {
+        let mut slot = HV_VM_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = VmSlotState::Idle;
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for VmSlotGuard {
+    fn drop(&mut self) {
+        let mut slot = HV_VM_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+        // Only auto-release `Active` slots; if a background reaper was marked
+        // `Reaping` and panicked or failed to spawn before `hv_vm_destroy()`,
+        // keep the slot `Reaping` so a new VM cannot collide with live threads.
+        if *slot == VmSlotState::Active {
+            *slot = VmSlotState::Idle;
+        }
+    }
+}
 
 fn align_up(v: u64, align: u64) -> u64 {
     if align <= 1 {
@@ -64,10 +128,87 @@ fn align_up(v: u64, align: u64) -> u64 {
     (v + align - 1) & !(align - 1)
 }
 
+/// Computes the HVF IPA width required to map `[ram_base, ram_base + ram_bytes)`
+/// and rejects memory ceilings beyond the host chip's `hv_vm_config_get_max_ipa_size`.
+fn compute_ipa_bits(ram_base: u64, ram_bytes: u64, default_bits: u32, max_bits: u32) -> io::Result<u32> {
+    let end = ram_base
+        .checked_add(ram_bytes)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "guest memory size overflows IPA address space"))?;
+    let needed_bits = if end <= 1 { 1 } else { 64 - (end - 1).leading_zeros() };
+    if needed_bits > max_bits {
+        let max_end = if max_bits >= 64 { u64::MAX } else { 1u64 << max_bits };
+        let max_mib = max_end.saturating_sub(ram_base) >> 20;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "guest memory ({} MiB) exceeds this Mac's maximum HVF IPA width ({max_bits} bits, max {max_mib} MiB)",
+                ram_bytes >> 20
+            ),
+        ));
+    }
+    Ok(needed_bits.max(default_bits))
+}
+
+/// Creates the process's HVF VM with an IPA width large enough for `ram_bytes`.
+fn create_hv_vm(ram_bytes: u64) -> io::Result<()> {
+    if let Some(api) = vm_config_api() {
+        let mut default_bits = 36u32;
+        let mut max_bits = 36u32;
+        unsafe {
+            hv_err("hv_vm_config_get_default_ipa_size", (api.get_default_ipa_size)(&mut default_bits))?;
+            hv_err("hv_vm_config_get_max_ipa_size", (api.get_max_ipa_size)(&mut max_bits))?;
+        }
+        let target_bits = compute_ipa_bits(RAM_BASE, ram_bytes, default_bits, max_bits)?;
+        let cfg = unsafe { (api.create)() };
+        if cfg.is_null() {
+            return Err(io::Error::other("hv_vm_config_create returned null"));
+        }
+        let res = unsafe {
+            let set_res = if target_bits > default_bits {
+                hv_err("hv_vm_config_set_ipa_size", (api.set_ipa_size)(cfg, target_bits))
+            } else {
+                Ok(())
+            };
+            set_res.and_then(|()| hv_err("hv_vm_create", hv_vm_create(cfg)))
+        };
+        unsafe { os_release(cfg) };
+        res
+    } else {
+        hv_err("hv_vm_create", unsafe { hv_vm_create(std::ptr::null_mut()) })
+    }
+}
+
+fn destroy_hv_vm() -> bool {
+    let rc = unsafe { hv_vm_destroy() };
+    if rc == HV_SUCCESS || rc == HV_NO_DEVICE {
+        true
+    } else {
+        eprintln!("[kiri-vmm/hvf] hv_vm_destroy failed: 0x{:08x}", rc as u32);
+        false
+    }
+}
+
+fn finish_destroy_and_release_slot(slot_guard: Option<VmSlotGuard>) -> io::Result<()> {
+    if destroy_hv_vm() {
+        if let Some(g) = slot_guard {
+            g.release();
+        }
+        Ok(())
+    } else {
+        if let Some(g) = slot_guard {
+            // Keep the slot locked in `Failed` if `hv_vm_destroy` failed so a
+            // new VM cannot collide with an undestroyed Hypervisor.framework context.
+            g.mark_failed();
+            drop(g);
+        }
+        Err(io::Error::other("hv_vm_destroy failed"))
+    }
+}
+
 /// True when this Mac can run the native `Hypervisor.framework` backend
-/// (Apple Silicon + macOS 15+ hardware GICv3).
+/// (Apple Silicon + `kern.hv_support == 1` + macOS 15+ hardware GICv3).
 pub fn is_supported() -> bool {
-    gic_api().is_some()
+    gic_api().is_some() && hv_support_enabled()
 }
 
 /// Returns `true` when the user opted into the native HVF backend (`KIRI_VMM=hvf`).
@@ -191,6 +332,8 @@ fn load_kernel_and_initrd(mem: &GuestMemory, kernel_path: &PathBuf, initrd_path:
     Ok((kernel_gpa, initrd_start, initrd_end))
 }
 
+type ReapDone = Arc<(Mutex<Option<Result<(), String>>>, Condvar)>;
+
 /// Full Phase 1 VM implementing the `kiri_vmm::Vm` contract on `Hypervisor.framework`.
 pub struct HvfVm {
     events: Receiver<crate::Event>,
@@ -201,6 +344,9 @@ pub struct HvfVm {
     net_host: Option<Arc<NetHost>>,
     net_thread: Option<JoinHandle<()>>,
     vcpu_threads: Vec<JoinHandle<io::Result<()>>>,
+    exit_tracker: Arc<ExitTracker>,
+    slot_guard: Option<VmSlotGuard>,
+    reap_done: Option<ReapDone>,
     ram_bytes: u64,
     memory_target: AtomicU64,
     closing: Arc<AtomicBool>,
@@ -225,30 +371,32 @@ impl HvfConnector {
 
 impl HvfVm {
     pub fn start(cfg: crate::Config) -> io::Result<Self> {
-        let _lock = HV_VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if !is_supported() {
-            return Err(io::Error::other("Hypervisor.framework hardware GICv3 requires Apple Silicon and macOS 15+"));
-        }
         if cfg.nested_virtualization {
             return Err(io::Error::new(io::ErrorKind::Unsupported, format!("nested virtualization is {NO_NESTED_VIRTUALIZATION}")));
+        }
+        if !is_supported() {
+            return Err(io::Error::other("Hypervisor.framework hardware GICv3 requires Apple Silicon and macOS 15+"));
         }
         if cfg.rosetta_tag.is_some() {
             eprintln!("[kiri-vmm/hvf] note: Apple Rosetta directory share is unavailable under HVF; amd64 containers need binfmt/QEMU or default Virtualization.framework");
         }
 
+        let slot_guard = VmSlotGuard::acquire()?;
+        let ram_bytes = cfg.memory_mib << 20;
+
         let mut max_cpus = 0u32;
         hv_err("hv_vm_get_max_vcpu_count", unsafe { hv_vm_get_max_vcpu_count(&mut max_cpus) })?;
         let cpus = cfg.cpus.clamp(1, max_cpus.max(1) as usize);
 
-        hv_err("hv_vm_create", unsafe { hv_vm_create(std::ptr::null_mut()) })?;
+        create_hv_vm(ram_bytes)?;
 
         let (events_tx, events_rx) = mpsc::channel();
         let closing = Arc::new(AtomicBool::new(false));
         let stop_reason = Arc::new(Mutex::new(None));
+        let exit_tracker = ExitTracker::new();
 
         let res = (|| -> io::Result<Self> {
             let layout = setup_hardware_gic()?;
-            let ram_bytes = cfg.memory_mib << 20;
             let mem = Arc::new(GuestMemory::new(ram_bytes as usize, AllocKind::Mmap, DEFAULT_RECLAIM_MODE)?);
             let (kernel_gpa, initrd_start, initrd_end) = load_kernel_and_initrd(&mem, &cfg.kernel, &cfg.initrd)?;
 
@@ -308,7 +456,7 @@ impl HvfVm {
                     let blk_base = layout.virtio_base + VIRTIO_MMIO_STRIDE * 2;
                     slots.push(VirtioSlot { base: blk_base, size: VIRTIO_MMIO_STRIDE, spi: blk_intid - 32 });
                     mmio_ranges.push(MmioRange { base: blk_base, size: VIRTIO_MMIO_STRIDE, target: MmioTarget::Blk });
-                    Some(AsyncVirtioMmio::spawn(
+                    Some(AsyncVirtioMmio::spawn_tracked(
                         "kiri-blk-io",
                         blk_base,
                         VIRTIO_MMIO_STRIDE,
@@ -316,27 +464,28 @@ impl HvfVm {
                         layout.gic,
                         Arc::clone(&mem),
                         dev,
+                        Some(Arc::clone(&exit_tracker)),
                     )?)
                 }
                 None => None,
             };
 
-            // Spawn `fs` before `net_thread` so `AsyncVirtioMmio::Drop` cleans
-            // up both `blk` and `fs` automatically on any later error without
-            // leaking `net_thread` or its `Arc<GuestMemory>` across `hv_vm_destroy()`.
+            // Spawn `fs` before `net_thread` so Drop cleans up both `blk` and
+            // `fs` automatically on any later error without leaking `net_thread`
+            // or its `Arc<GuestMemory>` across `hv_vm_destroy()`.
             let fs = match cfg.share {
                 Some(share) => {
                     let fs_base = layout.virtio_base + VIRTIO_MMIO_STRIDE * 6;
                     slots.push(VirtioSlot { base: fs_base, size: VIRTIO_MMIO_STRIDE, spi: fs_intid - 32 });
                     mmio_ranges.push(MmioRange { base: fs_base, size: VIRTIO_MMIO_STRIDE, target: MmioTarget::Fs });
-                    Some(AsyncVirtioMmio::spawn(
+                    Some(PooledVirtioMmio::spawn_tracked(
                         "kiri-fs-io",
-                        fs_base,
-                        VIRTIO_MMIO_STRIDE,
+                        VIRTIO_FS_WORKERS,
                         fs_intid,
                         layout.gic,
                         Arc::clone(&mem),
                         VirtioFs::new(share),
+                        Some(Arc::clone(&exit_tracker)),
                     )?)
                 }
                 None => None,
@@ -357,7 +506,12 @@ impl HvfVm {
                         Arc::clone(&mem),
                         VirtioNet::new(mac, Arc::clone(&nh)),
                     )));
-                    let nt = spawn_net_worker(Arc::clone(&nh), nwake_r, VirtioLink(Arc::clone(&nm)))?;
+                    let net_guard = exit_tracker.track();
+                    let nt = spawn_net_worker(
+                        Arc::clone(&nh),
+                        nwake_r,
+                        VirtioLink::new(Arc::clone(&nm), Some(net_guard)),
+                    )?;
                     (Some(nh), Some(nm), Some(nt))
                 }
                 None => (None, None, None),
@@ -437,7 +591,11 @@ impl HvfVm {
                 VirtioVsock::new(Arc::clone(&vsock_host)),
             )));
             let vsock_dev = Arc::clone(&vsock_mmio);
-            let serve = move |queue| vsock_dev.lock().unwrap_or_else(|e| e.into_inner()).serve_queue(queue);
+            let vsock_guard = exit_tracker.track();
+            let serve = move |queue| {
+                let _keep = &vsock_guard;
+                vsock_dev.lock().unwrap_or_else(|e| e.into_inner()).serve_queue(queue);
+            };
             let mut vsock_thread = match spawn_vsock_worker(Arc::clone(&vsock_host), wake_r, serve) {
                 Ok(h) => Some(h),
                 Err(e) => {
@@ -491,10 +649,11 @@ impl HvfVm {
             let mut vcpu_threads = Vec::with_capacity(cpus);
             for cpu_idx in 0..cpus {
                 let s = Arc::clone(&shared);
-                match thread::Builder::new()
-                    .name(format!("kiri-vcpu-{cpu_idx}"))
-                    .spawn(move || run_vcpu(cpu_idx, s))
-                {
+                let vcpu_guard = exit_tracker.track();
+                match thread::Builder::new().name(format!("kiri-vcpu-{cpu_idx}")).spawn(move || {
+                    let _guard = vcpu_guard;
+                    run_vcpu(cpu_idx, s)
+                }) {
                     Ok(h) => vcpu_threads.push(h),
                     Err(e) => {
                         vsock_host.shutdown();
@@ -525,6 +684,9 @@ impl HvfVm {
                 net_host,
                 net_thread,
                 vcpu_threads,
+                exit_tracker,
+                slot_guard: None,
+                reap_done: None,
                 ram_bytes,
                 memory_target: AtomicU64::new(ram_bytes),
                 closing,
@@ -533,12 +695,18 @@ impl HvfVm {
             })
         })();
 
-        if res.is_err() {
-            unsafe {
-                let _ = hv_vm_destroy();
+        match res {
+            Ok(mut vm) => {
+                vm.slot_guard = Some(slot_guard);
+                Ok(vm)
+            }
+            Err(e) => {
+                // `res` already dropped all threads and `GuestMemory` owners
+                // inside the closure; destroy the HV VM BEFORE releasing `slot_guard`.
+                let _ = finish_destroy_and_release_slot(Some(slot_guard));
+                Err(e)
             }
         }
-        res
     }
 
     pub fn next_event(&self, timeout: Duration) -> Option<crate::Event> {
@@ -571,15 +739,7 @@ impl HvfVm {
         while self.is_running() && Instant::now() < grace_deadline {
             thread::sleep(Duration::from_millis(10));
         }
-        if self.is_running() {
-            self.force_stop();
-            let force_deadline = Instant::now() + forced;
-            while self.is_running() && Instant::now() < force_deadline {
-                thread::sleep(Duration::from_millis(10));
-            }
-        }
-        self.teardown();
-        Ok(())
+        self.teardown_with_timeout(forced)
     }
 
     pub fn set_memory_target(&self, bytes: u64) -> Option<u64> {
@@ -610,52 +770,202 @@ impl HvfVm {
         HvfConnector { vsock_host: Arc::clone(&self.vsock_host), closing: Arc::clone(&self.closing) }
     }
 
-    fn teardown(&mut self) {
+    fn wait_reap_done(done: &ReapDone, timeout: Duration) -> io::Result<()> {
+        let deadline = Instant::now() + timeout;
+        let mut finished = done.0.lock().unwrap_or_else(|e| e.into_inner());
+        while finished.is_none() {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "HVF VM teardown is still waiting for blocked host I/O",
+                ));
+            };
+            if rem.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "HVF VM teardown is still waiting for blocked host I/O",
+                ));
+            }
+            let (next, res) = done.1.wait_timeout(finished, rem).unwrap_or_else(|e| e.into_inner());
+            finished = next;
+            if res.timed_out() && finished.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "HVF VM teardown is still waiting for blocked host I/O",
+                ));
+            }
+        }
+        match finished.as_ref() {
+            Some(Ok(())) => Ok(()),
+            Some(Err(msg)) => Err(io::Error::other(msg.clone())),
+            None => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HVF VM teardown is still waiting for blocked host I/O",
+            )),
+        }
+    }
+
+    fn teardown_with_timeout(&mut self, timeout: Duration) -> io::Result<()> {
         if self.destroyed {
-            return;
+            if let Some(done) = &self.reap_done {
+                return Self::wait_reap_done(done, timeout);
+            }
+            return Ok(());
         }
         self.destroyed = true;
-        // Signal all threads to exit immediately, then serialize teardown and
-        // `hv_vm_destroy` against any concurrent `HvfVm::start` (`HV_VM_LOCK`)
-        // so `hv_vm_create` waits for teardown instead of failing with HV_BUSY.
-        self.closing.store(true, Ordering::Release);
-        self.vsock_host.shutdown();
-        if let Some(nh) = &self.net_host {
-            nh.shutdown();
-        }
-        if let Some(s) = &self.shared {
-            s.request_stop();
-        }
-        let _lock = HV_VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        for h in self.vcpu_threads.drain(..) {
-            let _ = h.join();
-        }
-        if let Some(h) = self.vsock_thread.take() {
-            let _ = h.join();
-        }
-        if let Some(h) = self.net_thread.take() {
-            let _ = h.join();
-        }
-        if let Some(s) = &self.shared {
-            if let Some(blk) = &s.blk {
-                blk.join();
+        self.force_stop();
+
+        // Drain open VirtioFS file descriptors off the retiring thread and close
+        // them on a tracked helper so a blocked close(2) on a dead remote share
+        // is also bounded by `timeout`. Keep them inside `fs_fds_slot` so a
+        // spawn failure does not drop them synchronously before `wait_zero`.
+        let fs_fds = self
+            .shared
+            .as_ref()
+            .and_then(|s| s.fs.as_ref())
+            .map(|fs| fs.dev().take_fds_for_close())
+            .unwrap_or_default();
+        let fs_fds_slot = Arc::new(Mutex::new((!fs_fds.is_empty()).then_some(fs_fds)));
+        let (fs_close_thread, fs_close_spawn_failed) =
+            if fs_fds_slot.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                let guard = self.exit_tracker.track();
+                let slot = Arc::clone(&fs_fds_slot);
+                match thread::Builder::new().name("kiri-fs-close".into()).spawn(move || {
+                    let _guard = guard;
+                    let fds = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    drop(fds);
+                }) {
+                    Ok(h) => (Some(h), false),
+                    Err(e) => {
+                        eprintln!("[kiri-vmm/hvf] failed to spawn kiri-fs-close thread: {e}");
+                        (None, true)
+                    }
+                }
+            } else {
+                (None, false)
+            };
+
+        let deadline = Instant::now() + timeout;
+        let all_exited = self.exit_tracker.wait_zero(deadline);
+
+        let vcpu_threads = std::mem::take(&mut self.vcpu_threads);
+        let vsock_thread = self.vsock_thread.take();
+        let net_thread = self.net_thread.take();
+        let blk_worker = self.shared.as_ref().and_then(|s| s.blk.as_ref()).and_then(AsyncVirtioMmio::take_worker);
+        let fs_workers = self
+            .shared
+            .as_ref()
+            .and_then(|s| s.fs.as_ref())
+            .map(PooledVirtioMmio::take_workers)
+            .unwrap_or_default();
+        let net_host = self.net_host.take();
+        let shared = self.shared.take();
+        let mem = self.mem.take();
+        let slot_guard = self.slot_guard.take();
+
+        if all_exited && !fs_close_spawn_failed {
+            for h in vcpu_threads {
+                let _ = h.join();
             }
-            if let Some(fs) = &s.fs {
-                fs.join();
+            if let Some(h) = vsock_thread {
+                let _ = h.join();
             }
+            if let Some(h) = net_thread {
+                let _ = h.join();
+            }
+            if let Some(h) = blk_worker {
+                let _ = h.join();
+            }
+            for h in fs_workers {
+                let _ = h.join();
+            }
+            if let Some(h) = fs_close_thread {
+                let _ = h.join();
+            }
+            // Drop all `Arc<GuestMemory>` and host owners before `hv_vm_destroy()`.
+            drop(net_host);
+            drop(shared);
+            drop(mem);
+            let destroy_res = finish_destroy_and_release_slot(slot_guard);
+            if let Err(ref e) = destroy_res {
+                // Persist the failure so any subsequent `retire()` call reports
+                // the error instead of falsely succeeding via `self.destroyed`.
+                self.reap_done = Some(Arc::new((Mutex::new(Some(Err(e.to_string()))), Condvar::new())));
+            }
+            return destroy_res;
         }
-        // Drop all `Arc<GuestMemory>` owners before `hv_vm_destroy()`.
-        self.shared.take();
-        self.mem.take();
-        unsafe {
-            let _ = hv_vm_destroy();
+
+        // At least one thread (e.g. a FUSE worker stuck in a dead SMB/NFS/iCloud
+        // host call) did not exit before `timeout`. Move all unjoined handles,
+        // `GuestMemory`, and `slot_guard` into a background reaper so guest RAM
+        // stays mapped and valid while the stuck worker finishes, and return
+        // `TimedOut` immediately instead of hanging `sleep_if_idle`/`vm()`.
+        let done = Arc::new((Mutex::new(None), Condvar::new()));
+        self.reap_done = Some(Arc::clone(&done));
+        if let Some(ref g) = slot_guard {
+            g.mark_reaping();
         }
+        // Keep an Arc clone outside the reaper closure so if spawning the
+        // reaper ALSO fails under thread exhaustion, dropping the rejected
+        // closure does not synchronously run `close(2)` on a hung remote fd.
+        let fs_fds_keep = Arc::clone(&fs_fds_slot);
+        let done_bg = Arc::clone(&done);
+        let reap_res = thread::Builder::new().name("kiri-hv-reap".into()).spawn(move || {
+            for h in vcpu_threads {
+                let _ = h.join();
+            }
+            if let Some(h) = vsock_thread {
+                let _ = h.join();
+            }
+            if let Some(h) = net_thread {
+                let _ = h.join();
+            }
+            if let Some(h) = blk_worker {
+                let _ = h.join();
+            }
+            for h in fs_workers {
+                let _ = h.join();
+            }
+            if let Some(h) = fs_close_thread {
+                let _ = h.join();
+            }
+            let fds = fs_fds_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            drop(fds);
+            drop(net_host);
+            drop(shared);
+            drop(mem);
+            let outcome = finish_destroy_and_release_slot(slot_guard).map_err(|e| e.to_string());
+            let mut finished = done_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+            *finished = Some(outcome);
+            done_bg.1.notify_all();
+        });
+        if let Err(e) = reap_res {
+            // Leak the drained VirtioFS fds rather than blocking teardown
+            // forever in `close(2)` after both close and reaper spawns failed.
+            if fs_close_spawn_failed {
+                std::mem::forget(fs_fds_keep);
+            }
+            let msg = format!("failed to spawn reaper thread: {e}");
+            eprintln!("[kiri-vmm/hvf] {msg}");
+            *HV_VM_SLOT.lock().unwrap_or_else(|e| e.into_inner()) = VmSlotState::Failed;
+            let mut finished = done.0.lock().unwrap_or_else(|e| e.into_inner());
+            *finished = Some(Err(msg.clone()));
+            done.1.notify_all();
+            return Err(io::Error::other(msg));
+        }
+        drop(fs_fds_keep);
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "HVF VM teardown timed out waiting for blocked host I/O",
+        ))
     }
 }
 
 impl Drop for HvfVm {
     fn drop(&mut self) {
-        self.teardown();
+        if !self.destroyed {
+            let _ = self.teardown_with_timeout(Duration::from_secs(5));
+        }
     }
 }
 
@@ -678,18 +988,19 @@ pub struct Phase0Vm {
     pub shared: Arc<VmShared>,
     rx_queue: Arc<Mutex<VecDeque<u8>>>,
     threads: Vec<JoinHandle<io::Result<()>>>,
+    slot_guard: Option<VmSlotGuard>,
 }
 
 impl Phase0Vm {
     pub fn start(cfg: Phase0Config, on_output: virtio::OutputCallback) -> io::Result<Self> {
-        let _lock = HV_VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let slot_guard = VmSlotGuard::acquire()?;
         let boot_started = Instant::now();
 
         let mut max_cpus = 0u32;
         hv_err("hv_vm_get_max_vcpu_count", unsafe { hv_vm_get_max_vcpu_count(&mut max_cpus) })?;
         let cpus = cfg.cpus.clamp(1, max_cpus.max(1) as usize);
 
-        hv_err("hv_vm_create", unsafe { hv_vm_create(std::ptr::null_mut()) })?;
+        create_hv_vm(cfg.memory_mib << 20)?;
 
         let res = (|| -> io::Result<Self> {
             let layout = setup_hardware_gic()?;
@@ -804,15 +1115,19 @@ impl Phase0Vm {
                 }
             }
 
-            Ok(Self { boot_started, mem, shared, rx_queue, threads })
+            Ok(Self { boot_started, mem, shared, rx_queue, threads, slot_guard: None })
         })();
 
-        if res.is_err() {
-            unsafe {
-                let _ = hv_vm_destroy();
+        match res {
+            Ok(mut vm) => {
+                vm.slot_guard = Some(slot_guard);
+                Ok(vm)
+            }
+            Err(e) => {
+                let _ = finish_destroy_and_release_slot(Some(slot_guard));
+                Err(e)
             }
         }
-        res
     }
 
     pub fn send_console(&self, data: &[u8]) {
@@ -845,13 +1160,10 @@ impl Phase0Vm {
                 _ => {}
             }
         }
-        let _lock = HV_VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         drop(self.shared);
         drop(self.mem);
-        unsafe {
-            let _ = hv_vm_destroy();
-        }
-        if let Some(e) = first_err { Err(e) } else { Ok(()) }
+        let destroy_res = finish_destroy_and_release_slot(self.slot_guard.take());
+        if let Some(e) = first_err { Err(e) } else { destroy_res }
     }
 }
 
@@ -893,5 +1205,53 @@ mod tests {
         let e = HvfVm::start(cfg).err().expect("refused");
         assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{e}");
         assert!(e.to_string().contains(NO_NESTED_VIRTUALIZATION), "{e}");
+    }
+
+    #[test]
+    fn compute_ipa_bits_expands_above_36bit_default_and_rejects_above_max() {
+        // Default 36-bit IPA fits up to 62 GiB above RAM_BASE (2 GiB).
+        assert_eq!(compute_ipa_bits(RAM_BASE, 16 << 30, 36, 40).unwrap(), 36);
+        assert_eq!(compute_ipa_bits(RAM_BASE, 62 << 30, 36, 40).unwrap(), 36);
+        // 63 GiB + 2 GiB RAM_BASE needs 37 bits (65 GiB > 64 GiB).
+        assert_eq!(compute_ipa_bits(RAM_BASE, 63 << 30, 36, 40).unwrap(), 37);
+        assert_eq!(compute_ipa_bits(RAM_BASE, 96 << 30, 36, 40).unwrap(), 37);
+        // Above host max IPA width returns a clear InvalidInput error.
+        let err = compute_ipa_bits(RAM_BASE, 63 << 30, 36, 36).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("36 bits"), "{err}");
+    }
+
+    #[test]
+    fn vm_slot_guard_rejects_start_while_reaping_and_recovers_after_drop() {
+        let g = VmSlotGuard::acquire().expect("slot idle");
+        assert_eq!(VmSlotGuard::acquire().err().unwrap().kind(), io::ErrorKind::ResourceBusy);
+        g.mark_reaping();
+        assert_eq!(VmSlotGuard::acquire().err().unwrap().kind(), io::ErrorKind::TimedOut);
+        g.mark_failed();
+        let failed_err = VmSlotGuard::acquire().err().unwrap();
+        assert_eq!(failed_err.kind(), io::ErrorKind::Other);
+        assert!(failed_err.to_string().contains("failed to destroy"), "{failed_err}");
+        g.release();
+        let _g2 = VmSlotGuard::acquire().expect("slot idle after reaper finishes");
+
+        // Second retire() while reaper is still unfinished must return TimedOut,
+        // Ok(()) once the reaper signals success, and Err on hv_vm_destroy failure.
+        let done = Arc::new((Mutex::new(None), Condvar::new()));
+        let err = HvfVm::wait_reap_done(&done, Duration::from_millis(20)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        {
+            let mut f = done.0.lock().unwrap();
+            *f = Some(Ok(()));
+            done.1.notify_all();
+        }
+        HvfVm::wait_reap_done(&done, Duration::from_millis(50)).unwrap();
+
+        let done_err = Arc::new((Mutex::new(Some(Err("hv_vm_destroy failed".to_owned()))), Condvar::new()));
+        let err = HvfVm::wait_reap_done(&done_err, Duration::from_millis(50)).unwrap_err();
+        assert!(err.to_string().contains("hv_vm_destroy failed"), "{err}");
+        // Repeated retire() calls against a persisted destroy failure must keep
+        // returning Err instead of falsely reporting Ok(()).
+        let err2 = HvfVm::wait_reap_done(&done_err, Duration::from_millis(50)).unwrap_err();
+        assert!(err2.to_string().contains("hv_vm_destroy failed"), "{err2}");
     }
 }

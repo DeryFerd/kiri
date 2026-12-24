@@ -7,7 +7,7 @@ pub use crate::usernet::{NetHost, parse_mac, spawn_net_worker};
 use crate::usernet::GuestLink;
 
 use super::mem::GuestMemory;
-use super::virtio::{VIRTIO_F_VERSION_1, VirtQueue, VirtioDevice, VirtioMmio};
+use super::virtio::{ExitGuard, VIRTIO_F_VERSION_1, VirtQueue, VirtioDevice, VirtioMmio};
 
 const VIRTIO_NET_F_MAC: u64 = 1 << 5;
 const VIRTIO_NET_F_STATUS: u64 = 1 << 16;
@@ -114,10 +114,19 @@ impl VirtioDevice for VirtioNet {
 
 /// The virtio device as the NAT worker's [`GuestLink`]: frames reach the
 /// guest through its receive queue.
-pub struct VirtioLink(pub Arc<Mutex<VirtioMmio<VirtioNet>>>);
+pub struct VirtioLink {
+    mmio: Arc<Mutex<VirtioMmio<VirtioNet>>>,
+    _exit_guard: Option<ExitGuard>,
+}
+
+impl VirtioLink {
+    pub(super) fn new(mmio: Arc<Mutex<VirtioMmio<VirtioNet>>>, exit_guard: Option<ExitGuard>) -> Self {
+        Self { mmio, _exit_guard: exit_guard }
+    }
+}
 
 impl GuestLink for VirtioLink {
     fn deliver(&mut self, _host: &NetHost) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).try_deliver_rx();
+        self.mmio.lock().unwrap_or_else(|e| e.into_inner()).try_deliver_rx();
     }
 }

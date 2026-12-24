@@ -12,9 +12,14 @@ use std::path::Path;
 use super::mem::GuestMemory;
 use super::virtio::{Desc, VIRTIO_F_VERSION_1, VRING_DESC_F_WRITE, VirtQueue, VirtioDevice};
 
+const VIRTIO_BLK_F_SEG_MAX: u64 = 1 << 2;
 const VIRTIO_BLK_F_BLK_SIZE: u64 = 1 << 6;
 const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
 const VIRTIO_BLK_F_DISCARD: u64 = 1 << 13;
+
+const BLK_SEG_MAX: u32 = 128;
+const MAX_BLK_REQ_BYTES: usize = 16 * 1024 * 1024;
+const BLK_IO_CHUNK: usize = 1024 * 1024;
 
 const VIRTIO_BLK_T_IN: u32 = 0;
 const VIRTIO_BLK_T_OUT: u32 = 1;
@@ -88,6 +93,7 @@ pub struct VirtioBlk {
     file: File,
     capacity_sectors: u64,
     config: [u8; 64],
+    scratch: Vec<u8>,
 }
 
 impl VirtioBlk {
@@ -95,16 +101,34 @@ impl VirtioBlk {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
         // Take a non-blocking exclusive advisory lock matching Virtualization.framework's
         // O_EXLOCK so two daemons or disk resize (`wait_unlocked_and_grow`) cannot
-        // touch `data.img` concurrently.
+        // touch `data.img` concurrently. Retry briefly to smooth over a previous VM's
+        // final fd close.
         let fd = file.as_raw_fd();
-        if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(io::Error::last_os_error());
+        let mut locked = false;
+        let mut last_err = None;
+        for attempt in 0..5 {
+            if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                locked = true;
+                break;
+            }
+            let err = io::Error::last_os_error();
+            let retryable = err.kind() == io::ErrorKind::WouldBlock || err.kind() == io::ErrorKind::Interrupted;
+            last_err = Some(err);
+            if !retryable || attempt == 4 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if !locked {
+            return Err(last_err.unwrap_or_else(io::Error::last_os_error));
         }
         let len = file.metadata()?.len();
         let capacity_sectors = len / SECTOR_SIZE;
         let mut config = [0u8; 64];
         // 0x00: capacity (u64 LE, 512-byte sectors)
         config[0..8].copy_from_slice(&capacity_sectors.to_le_bytes());
+        // 0x0c: seg_max (u32 LE) = 128
+        config[0x0c..0x10].copy_from_slice(&BLK_SEG_MAX.to_le_bytes());
         // 0x14: blk_size (u32 LE) = 4096
         config[0x14..0x18].copy_from_slice(&(APFS_BLOCK_SIZE as u32).to_le_bytes());
         // 0x24: max_discard_sectors (u32 LE) = 1 GiB
@@ -113,7 +137,7 @@ impl VirtioBlk {
         config[0x28..0x2c].copy_from_slice(&128u32.to_le_bytes());
         // 0x2c: discard_sector_alignment (u32 LE) = 8 sectors (4096 bytes)
         config[0x2c..0x30].copy_from_slice(&((APFS_BLOCK_SIZE / SECTOR_SIZE) as u32).to_le_bytes());
-        Ok(Self { file, capacity_sectors, config })
+        Ok(Self { file, capacity_sectors, config, scratch: Vec::new() })
     }
 
     fn pread_exact(&self, mut off: u64, buf: &mut [u8]) -> bool {
@@ -174,40 +198,22 @@ impl VirtioBlk {
             fp_length: (end - start) as libc::off_t,
         };
         // SAFETY: `F_PUNCHHOLE` takes `*mut Fpunchhole` on macOS.
-        unsafe {
-            let _ = libc::fcntl(self.file.as_raw_fd(), libc::F_PUNCHHOLE, &mut arg);
-        }
-    }
-}
-
-impl VirtioDevice for VirtioBlk {
-    fn device_id(&self) -> u32 {
-        2
-    }
-
-    fn device_features(&self) -> u64 {
-        VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_BLK_SIZE | VIRTIO_BLK_F_FLUSH | VIRTIO_BLK_F_DISCARD
-    }
-
-    fn num_queues(&self) -> usize {
-        1
-    }
-
-    fn read_config(&self, offset: u64, size: usize) -> u64 {
-        let off = offset as usize;
-        if off >= self.config.len() {
-            return 0;
-        }
-        let mut val = 0u64;
-        for i in 0..size.min(8) {
-            if let Some(&b) = self.config.get(off + i) {
-                val |= (b as u64) << (i * 8);
+        if unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_PUNCHHOLE, &mut arg) } != 0 {
+            let err = io::Error::last_os_error();
+            let raw = err.raw_os_error().unwrap_or(0);
+            if raw != libc::ENOTSUP && raw != libc::EOPNOTSUPP && raw != libc::EINVAL {
+                eprintln!("[kiri-vmm/hvf/blk] F_PUNCHHOLE failed at {start}+{}: {err}", end - start);
             }
         }
-        val
     }
 
-    fn handle_queue(&mut self, queue_idx: usize, q: &mut VirtQueue, mem: &GuestMemory) -> bool {
+    fn drain_queue(
+        &mut self,
+        queue_idx: usize,
+        q: &mut VirtQueue,
+        mem: &GuestMemory,
+        notify_each: Option<&dyn Fn()>,
+    ) -> bool {
         if queue_idx != 0 {
             return false;
         }
@@ -216,24 +222,27 @@ impl VirtioDevice for VirtioBlk {
             let chain = q.collect_chain(mem, head);
             if chain.len() < 2 {
                 q.push_used(mem, head, 0);
-                signaled = true;
+                if let Some(cb) = notify_each {
+                    cb();
+                } else {
+                    signaled = true;
+                }
                 continue;
             }
             let hdr_desc = chain[0];
             let status_desc = chain[chain.len() - 1];
             let data_descs = &chain[1..chain.len() - 1];
+            let valid_status_desc = (status_desc.flags & VRING_DESC_F_WRITE != 0) && status_desc.len >= 1;
 
             let mut hdr = [0u8; 16];
             let mut status = VIRTIO_BLK_S_IOERR;
-            let mut written_bytes: u32 = 1; // status byte
+            let mut written_bytes: u32 = if valid_status_desc { 1 } else { 0 };
 
-            if hdr_desc.len >= 16 && mem.read_bytes(hdr_desc.addr, &mut hdr).is_ok() {
+            if valid_status_desc && hdr_desc.len >= 16 && mem.read_bytes(hdr_desc.addr, &mut hdr).is_ok() {
                 let req_type = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
                 let sector = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
                 match req_type {
                     VIRTIO_BLK_T_IN => {
-                        const MAX_BLK_REQ_BYTES: usize = 16 * 1024 * 1024;
-                        const BLK_IO_CHUNK: usize = 1024 * 1024;
                         let cap_bytes = self.capacity_sectors.saturating_mul(SECTOR_SIZE);
                         let mut total_req = 0usize;
                         let mut ok = sector.checked_mul(SECTOR_SIZE).is_some();
@@ -257,12 +266,16 @@ impl VirtioDevice for VirtioBlk {
                             ok = false;
                         }
                         if ok && total_req > 0 {
-                            let mut buf = vec![0u8; total_req.min(BLK_IO_CHUNK)];
+                            let need = total_req.min(BLK_IO_CHUNK);
+                            if self.scratch.len() < need {
+                                self.scratch.resize(need, 0);
+                            }
+                            let mut buf = std::mem::take(&mut self.scratch);
                             'in_descs: for d in data_descs {
                                 let len = d.len as usize;
                                 let mut pos = 0usize;
                                 while pos < len {
-                                    let n = (len - pos).min(buf.len());
+                                    let n = (len - pos).min(need);
                                     let Some(dst) = d.addr.checked_add(pos as u64) else {
                                         ok = false;
                                         break 'in_descs;
@@ -276,12 +289,11 @@ impl VirtioDevice for VirtioBlk {
                                     written_bytes = written_bytes.saturating_add(n as u32);
                                 }
                             }
+                            self.scratch = buf;
                         }
                         status = if ok { VIRTIO_BLK_S_OK } else { VIRTIO_BLK_S_IOERR };
                     }
                     VIRTIO_BLK_T_OUT => {
-                        const MAX_BLK_REQ_BYTES: usize = 16 * 1024 * 1024;
-                        const BLK_IO_CHUNK: usize = 1024 * 1024;
                         let cap_bytes = self.capacity_sectors.saturating_mul(SECTOR_SIZE);
                         let mut total_req = 0usize;
                         let mut ok = sector.checked_mul(SECTOR_SIZE).is_some();
@@ -305,12 +317,16 @@ impl VirtioDevice for VirtioBlk {
                             ok = false;
                         }
                         if ok && total_req > 0 {
-                            let mut buf = vec![0u8; total_req.min(BLK_IO_CHUNK)];
+                            let need = total_req.min(BLK_IO_CHUNK);
+                            if self.scratch.len() < need {
+                                self.scratch.resize(need, 0);
+                            }
+                            let mut buf = std::mem::take(&mut self.scratch);
                             'out_descs: for d in data_descs {
                                 let len = d.len as usize;
                                 let mut pos = 0usize;
                                 while pos < len {
-                                    let n = (len - pos).min(buf.len());
+                                    let n = (len - pos).min(need);
                                     let Some(src) = d.addr.checked_add(pos as u64) else {
                                         ok = false;
                                         break 'out_descs;
@@ -323,6 +339,7 @@ impl VirtioDevice for VirtioBlk {
                                     pos += n;
                                 }
                             }
+                            self.scratch = buf;
                         }
                         status = if ok { VIRTIO_BLK_S_OK } else { VIRTIO_BLK_S_IOERR };
                     }
@@ -369,11 +386,53 @@ impl VirtioDevice for VirtioBlk {
                 }
             }
 
-            let _ = mem.write_bytes(status_desc.addr, &[status]);
+            if valid_status_desc {
+                let _ = mem.write_bytes(status_desc.addr, &[status]);
+            }
             q.push_used(mem, head, written_bytes);
-            signaled = true;
+            if let Some(cb) = notify_each {
+                cb();
+            } else {
+                signaled = true;
+            }
         }
         signaled
+    }
+}
+
+impl VirtioDevice for VirtioBlk {
+    fn device_id(&self) -> u32 {
+        2
+    }
+
+    fn device_features(&self) -> u64 {
+        VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_SEG_MAX | VIRTIO_BLK_F_BLK_SIZE | VIRTIO_BLK_F_FLUSH | VIRTIO_BLK_F_DISCARD
+    }
+
+    fn num_queues(&self) -> usize {
+        1
+    }
+
+    fn read_config(&self, offset: u64, size: usize) -> u64 {
+        let off = offset as usize;
+        if off >= self.config.len() {
+            return 0;
+        }
+        let mut val = 0u64;
+        for i in 0..size.min(8) {
+            if let Some(&b) = self.config.get(off + i) {
+                val |= (b as u64) << (i * 8);
+            }
+        }
+        val
+    }
+
+    fn handle_queue(&mut self, queue_idx: usize, q: &mut VirtQueue, mem: &GuestMemory) -> bool {
+        self.drain_queue(queue_idx, q, mem, None)
+    }
+
+    fn handle_queue_with_irq(&mut self, queue_idx: usize, q: &mut VirtQueue, mem: &GuestMemory, raise_irq: &dyn Fn()) -> bool {
+        self.drain_queue(queue_idx, q, mem, Some(raise_irq))
     }
 }
 
@@ -390,8 +449,10 @@ mod tests {
 
         let blk = VirtioBlk::open(&path).unwrap();
         assert_eq!(blk.read_config(0, 8), (16 << 20) / SECTOR_SIZE);
+        assert_eq!(blk.read_config(0x0c, 4), u64::from(BLK_SEG_MAX));
         assert_eq!(blk.read_config(0x14, 4), APFS_BLOCK_SIZE);
         assert_eq!(blk.read_config(0x2c, 4), APFS_BLOCK_SIZE / SECTOR_SIZE);
+        assert_ne!(blk.device_features() & VIRTIO_BLK_F_SEG_MAX, 0);
         assert_ne!(blk.device_features() & VIRTIO_BLK_F_DISCARD, 0);
         assert_ne!(blk.device_features() & VIRTIO_BLK_F_FLUSH, 0);
         let _ = std::fs::remove_file(&path);
@@ -511,6 +572,73 @@ mod tests {
             mem.read_bytes(status_gpa, &mut st).unwrap();
             assert_eq!(st[0], VIRTIO_BLK_S_IOERR, "oversized blk request type {req_type} must return IOERR");
         }
+
+        drop(blk);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn virtio_blk_skips_readonly_status_desc_and_notifies_per_request() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::hvf::RAM_BASE;
+        use crate::hvf::virtio::VRING_DESC_F_NEXT;
+
+        let path = std::env::temp_dir().join(format!("kiri-hvf-blk-status-{}.img", std::process::id()));
+        let f = File::create(&path).unwrap();
+        f.set_len(4 << 20).unwrap();
+        drop(f);
+
+        let mut blk = VirtioBlk::open(&path).unwrap();
+        let mem = GuestMemory::new_for_test(64 * 1024);
+        let desc_gpa = RAM_BASE;
+        let avail_gpa = RAM_BASE + 0x1000;
+        let used_gpa = RAM_BASE + 0x2000;
+        let hdr_gpa = RAM_BASE + 0x3000;
+        let status_gpa = RAM_BASE + 0x3100;
+
+        // Request 0: FLUSH with READ-ONLY status descriptor (missing VRING_DESC_F_WRITE).
+        // Device must NOT overwrite sentinel byte 0xaa and must report used len = 0.
+        mem.write_u32(hdr_gpa, VIRTIO_BLK_T_FLUSH).unwrap();
+        mem.write_bytes(status_gpa, &[0xaa]).unwrap();
+        mem.write_bytes(desc_gpa, &hdr_gpa.to_le_bytes()).unwrap();
+        mem.write_u32(desc_gpa + 8, 16).unwrap();
+        mem.write_u16(desc_gpa + 12, VRING_DESC_F_NEXT).unwrap();
+        mem.write_u16(desc_gpa + 14, 1).unwrap();
+        mem.write_bytes(desc_gpa + 16, &status_gpa.to_le_bytes()).unwrap();
+        mem.write_u32(desc_gpa + 24, 1).unwrap();
+        mem.write_u16(desc_gpa + 28, 0).unwrap(); // read-only!
+        mem.write_u16(desc_gpa + 30, 0).unwrap();
+
+        // Request 1: valid GET_ID with writable status descriptor.
+        let status2_gpa = RAM_BASE + 0x3200;
+        mem.write_u32(hdr_gpa + 64, VIRTIO_BLK_T_GET_ID).unwrap();
+        mem.write_bytes(status2_gpa, &[0xff]).unwrap();
+        mem.write_bytes(desc_gpa + 32, &(hdr_gpa + 64).to_le_bytes()).unwrap();
+        mem.write_u32(desc_gpa + 40, 16).unwrap();
+        mem.write_u16(desc_gpa + 44, VRING_DESC_F_NEXT).unwrap();
+        mem.write_u16(desc_gpa + 46, 3).unwrap();
+        mem.write_bytes(desc_gpa + 48, &status2_gpa.to_le_bytes()).unwrap();
+        mem.write_u32(desc_gpa + 56, 1).unwrap();
+        mem.write_u16(desc_gpa + 60, VRING_DESC_F_WRITE).unwrap();
+        mem.write_u16(desc_gpa + 62, 0).unwrap();
+
+        let mut q = VirtQueue::new_for_test(8, desc_gpa, avail_gpa, used_gpa);
+        mem.write_u16(avail_gpa + 4, 0).unwrap();
+        mem.write_u16(avail_gpa + 6, 2).unwrap();
+        mem.write_u16(avail_gpa + 2, 2).unwrap();
+
+        let irqs = AtomicUsize::new(0);
+        assert!(!blk.handle_queue_with_irq(0, &mut q, &mem, &|| {
+            irqs.fetch_add(1, Ordering::Relaxed);
+        }));
+        assert_eq!(irqs.load(Ordering::Relaxed), 2, "each completed blk request should signal IRQ");
+        let mut s1 = [0u8; 1];
+        mem.read_bytes(status_gpa, &mut s1).unwrap();
+        assert_eq!(s1[0], 0xaa, "read-only status descriptor must not be overwritten");
+        assert_eq!(mem.read_u32(used_gpa + 4 + 4), Some(0));
+        let mut s2 = [0u8; 1];
+        mem.read_bytes(status2_gpa, &mut s2).unwrap();
+        assert_eq!(s2[0], VIRTIO_BLK_S_OK);
 
         drop(blk);
         let _ = std::fs::remove_file(&path);
