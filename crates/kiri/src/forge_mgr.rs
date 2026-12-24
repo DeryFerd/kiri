@@ -978,18 +978,25 @@ fn is_official_download_url(url: &str) -> bool {
 }
 
 fn determine_verification_policy(rel_url: &str) -> io::Result<VerificationPolicy> {
+    determine_verification_policy_for(rel_url, cfg!(debug_assertions))
+}
+
+/// `dev_build` is true only in a build from a checkout (`cfg!(debug_assertions)`).
+/// The `KIRI_FORGE_ALLOW_UNSIGNED` override exists to run a locally built
+/// `kiri-forge` during development; an installed release build must never
+/// accept an unsigned worker, even with the variable set.
+fn determine_verification_policy_for(rel_url: &str, dev_build: bool) -> io::Result<VerificationPolicy> {
     if let Some(raw_pk) = configured_public_key_raw() {
         return Ok(VerificationPolicy::Ed25519(parse_ed25519_public_key(&raw_pk)?));
     }
     if let Some(req) = macos_app_signing_requirement() {
         return Ok(VerificationPolicy::MacCodesign(req));
     }
-    if rel_url.starts_with("https://")
-        && (!env_truthy("KIRI_FORGE_ALLOW_UNSIGNED") || is_official_download_url(rel_url))
-    {
+    let allow_unsigned = dev_build && env_truthy("KIRI_FORGE_ALLOW_UNSIGNED");
+    if rel_url.starts_with("https://") && (!allow_unsigned || is_official_download_url(rel_url)) {
         return Ok(VerificationPolicy::ReleaseGpgSums);
     }
-    if env_truthy("KIRI_FORGE_ALLOW_UNSIGNED") {
+    if allow_unsigned {
         return Ok(VerificationPolicy::AllowUnsigned);
     }
     Err(io::Error::new(
@@ -2586,6 +2593,50 @@ while running:
             match prev_allow {
                 Some(v) => std::env::set_var("KIRI_FORGE_ALLOW_LOOPBACK_HTTP", v),
                 None => std::env::remove_var("KIRI_FORGE_ALLOW_LOOPBACK_HTTP"),
+            }
+        }
+    }
+
+    #[test]
+    fn unsigned_override_is_honored_only_in_a_dev_build() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_key = std::env::var_os("KIRI_FORGE_PUBLIC_KEY");
+        let prev_unsigned = std::env::var_os("KIRI_FORGE_ALLOW_UNSIGNED");
+        // SAFETY: serialized under TEST_ENV_LOCK in unit tests.
+        unsafe {
+            std::env::remove_var("KIRI_FORGE_PUBLIC_KEY");
+            std::env::set_var("KIRI_FORGE_ALLOW_UNSIGNED", "1");
+        }
+        let url = "http://127.0.0.1:9/kiri-forge.tar.gz";
+
+        // A release build must refuse an unsigned download even when the
+        // override is set: the override only exists to run a local worker
+        // from a checkout, never to weaken an installed Kiri.
+        let err = determine_verification_policy_for(url, false)
+            .err()
+            .expect("a release build must refuse unsigned");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+
+        // A dev build keeps the override for loopback/custom feeds, while
+        // the official feed still goes through the pinned release key.
+        assert!(matches!(
+            determine_verification_policy_for(url, true),
+            Ok(VerificationPolicy::AllowUnsigned)
+        ));
+        assert!(matches!(
+            determine_verification_policy_for("https://download.runkiri.com/kiri-forge.tar.gz", true),
+            Ok(VerificationPolicy::ReleaseGpgSums)
+        ));
+
+        // SAFETY: serialized under TEST_ENV_LOCK in unit tests.
+        unsafe {
+            match prev_key {
+                Some(v) => std::env::set_var("KIRI_FORGE_PUBLIC_KEY", v),
+                None => std::env::remove_var("KIRI_FORGE_PUBLIC_KEY"),
+            }
+            match prev_unsigned {
+                Some(v) => std::env::set_var("KIRI_FORGE_ALLOW_UNSIGNED", v),
+                None => std::env::remove_var("KIRI_FORGE_ALLOW_UNSIGNED"),
             }
         }
     }
