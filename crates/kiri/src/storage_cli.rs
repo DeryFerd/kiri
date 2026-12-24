@@ -8,24 +8,25 @@ use serde_json::Value;
 use crate::client;
 
 const USAGE: &str = "\
-usage: kiri storage [status]   show storage location, disk usage, and reclaimable space
-       kiri storage reclaim    reclaim unused VM disk space back to the host";
+usage: kiri storage [status] [--json]   show storage location, disk usage, and reclaimable space
+       kiri storage reclaim [--json]    reclaim unused VM disk space back to the host
+       --json, with either, prints the engine's answer as one line of JSON";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Cmd {
     Help,
-    Status,
-    Reclaim,
+    Status { json: bool },
+    Reclaim { json: bool },
 }
 
 fn parse(args: &[String]) -> Result<Cmd, String> {
-    match args.first().map(String::as_str) {
-        None => Ok(Cmd::Status),
-        Some("status") if args.len() == 1 => Ok(Cmd::Status),
-        Some("reclaim") if args.len() == 1 => Ok(Cmd::Reclaim),
-        Some("-h" | "--help" | "help") if args.len() == 1 => Ok(Cmd::Help),
-        Some("reclaim") if args.len() == 2 && matches!(args[1].as_str(), "-h" | "--help") => Ok(Cmd::Help),
-        Some("status") if args.len() == 2 && matches!(args[1].as_str(), "-h" | "--help") => Ok(Cmd::Help),
+    let json = args.iter().any(|a| a == "--json");
+    let rest: Vec<&str> = args.iter().map(String::as_str).filter(|a| *a != "--json").collect();
+    match rest.as_slice() {
+        [] | ["status"] => Ok(Cmd::Status { json }),
+        ["reclaim"] => Ok(Cmd::Reclaim { json }),
+        ["-h" | "--help" | "help"] => Ok(Cmd::Help),
+        ["reclaim" | "status", "-h" | "--help"] => Ok(Cmd::Help),
         _ => Err(USAGE.into()),
     }
 }
@@ -147,12 +148,32 @@ fn format_reclaim(v: &Value, host: &str) -> String {
     }
 }
 
-pub(crate) fn reclaim_at(sock: &std::path::Path, host: &str) -> io::Result<String> {
+fn render_status(v: &Value, host: &str, json: bool) -> String {
+    if json {
+        format!("{v}\n")
+    } else {
+        format_status(v, host)
+    }
+}
+
+fn render_reclaim(v: &Value, host: &str, json: bool) -> String {
+    if json {
+        format!("{v}\n")
+    } else {
+        format_reclaim(v, host)
+    }
+}
+
+fn reclaim_response_at(sock: &std::path::Path) -> io::Result<Value> {
     let r = client::request_to(sock, "POST", "/kiri/storage/reclaim", None)?;
     if !r.ok() {
         return Err(io::Error::other(r.error()));
     }
-    Ok(format_reclaim(&r.json(), host))
+    Ok(r.json())
+}
+
+pub(crate) fn reclaim_at(sock: &std::path::Path, host: &str) -> io::Result<String> {
+    Ok(format_reclaim(&reclaim_response_at(sock)?, host))
 }
 
 pub fn run(args: &[String]) -> io::Result<()> {
@@ -164,14 +185,14 @@ pub fn run(args: &[String]) -> io::Result<()> {
     client::check_alive()?;
     match cmd {
         Cmd::Help => unreachable!(),
-        Cmd::Status => {
+        Cmd::Status { json } => {
             let v = client::get_background("/kiri/storage")?;
-            print!("{}", format_status(&v, host_label()));
+            print!("{}", render_status(&v, host_label(), json));
             Ok(())
         }
-        Cmd::Reclaim => {
-            let out = reclaim_at(&client::socket()?, host_label())?;
-            print!("{out}");
+        Cmd::Reclaim { json } => {
+            let v = reclaim_response_at(&client::socket()?)?;
+            print!("{}", render_reclaim(&v, host_label(), json));
             Ok(())
         }
     }
@@ -187,18 +208,53 @@ mod tests {
     }
 
     #[test]
-    fn parses_status_reclaim_and_help() {
-        assert_eq!(parse(&[]), Ok(Cmd::Status));
-        assert_eq!(parse(&args("status")), Ok(Cmd::Status));
-        assert_eq!(parse(&args("reclaim")), Ok(Cmd::Reclaim));
+    fn parses_status_reclaim_json_and_help() {
+        assert_eq!(parse(&[]), Ok(Cmd::Status { json: false }));
+        assert_eq!(parse(&args("status")), Ok(Cmd::Status { json: false }));
+        assert_eq!(parse(&args("reclaim")), Ok(Cmd::Reclaim { json: false }));
+        assert_eq!(parse(&args("--json")), Ok(Cmd::Status { json: true }));
+        assert_eq!(parse(&args("--json status")), Ok(Cmd::Status { json: true }));
+        assert_eq!(parse(&args("status --json")), Ok(Cmd::Status { json: true }));
+        assert_eq!(parse(&args("reclaim --json")), Ok(Cmd::Reclaim { json: true }));
+        assert_eq!(parse(&args("--json reclaim")), Ok(Cmd::Reclaim { json: true }));
         assert_eq!(parse(&args("--help")), Ok(Cmd::Help));
         assert_eq!(parse(&args("-h")), Ok(Cmd::Help));
         assert_eq!(parse(&args("help")), Ok(Cmd::Help));
         assert_eq!(parse(&args("reclaim --help")), Ok(Cmd::Help));
         assert_eq!(parse(&args("status -h")), Ok(Cmd::Help));
-        for bad in ["bogus", "status extra", "reclaim --now"] {
+        assert_eq!(parse(&args("reclaim --json --help")), Ok(Cmd::Help));
+        for bad in ["bogus", "status extra", "reclaim --now", "--json bogus"] {
             assert!(parse(&args(bad)).unwrap_err().starts_with("usage:"), "{bad}");
         }
+    }
+
+    #[test]
+    fn json_output_is_the_engines_answer_on_one_line() {
+        let status = json!({
+            "path": "/var/lib/kiri",
+            "custom": false,
+            "env": false,
+            "state": "ok",
+            "fs": "ext4",
+            "used": 4_200_000_000u64,
+            "free": 120_000_000_000u64,
+        });
+        let out = render_status(&status, "host", true);
+        assert_eq!(out, format!("{status}\n"));
+        assert_eq!(out.matches('\n').count(), 1, "one line of JSON: {out}");
+        assert_eq!(render_status(&status, "host", false), format_status(&status, "host"));
+
+        let reclaim = json!({
+            "before": 29_400_000_000u64,
+            "after": 17_300_000_000u64,
+            "reclaimed": 12_100_000_000u64,
+            "in_use": 17_300_000_000u64,
+            "elapsed_ms": 800,
+        });
+        let out = render_reclaim(&reclaim, "macOS", true);
+        assert_eq!(out, format!("{reclaim}\n"));
+        assert_eq!(out.matches('\n').count(), 1, "one line of JSON: {out}");
+        assert_eq!(render_reclaim(&reclaim, "macOS", false), format_reclaim(&reclaim, "macOS"));
     }
 
     #[test]
