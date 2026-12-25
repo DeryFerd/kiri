@@ -501,6 +501,7 @@ fn build_in(ask: &Ask, client_asked: Option<bool>, state: &Path, engine: &Arc<En
     let mut ports = Ports::new(Arc::clone(engine));
     ports.ssh_session = ask.ssh_session.clone();
     ports.state_dir = Some(state_buf);
+    ports.allow_insecure = ask.entitlements.contains("security.insecure");
 
     let _watch = ClientWatch::start(w, ports.cancel.clone(), Some(cancel_w));
     let mut out = Lines { w, broken: false };

@@ -3,6 +3,7 @@
 # Allowed check names: a check in tests/*.sh, tests/ui/<file>.js,
 # <crates|xtask>/.../<file>.rs::<test_fn>, or guest/kernel/patches/<file>.patch.
 # Every bug fix adds its check here; python3 tests/lib/check-regressions.py verifies every row.
+crates/kiri/src/daemon/buildports.rs::a_step_asking_for_insecure_is_refused_without_the_granted_entitlement	#1617	daemon run_step turned the worker insecure flag into a privileged step without checking the granted security.insecure entitlement
 bind-inotify-rename	#1073	replacing a watched file on a macOS bind mount by rename (editor safe write) delivered no IN_ATTRIB or IN_DELETE_SELF to the old inode's single-file inotify watch, leaving watchers silent forever
 crates/kiri/src/daemon/watch.rs::a_file_replaced_by_safe_write_rename_is_reported_even_at_same_size	#1073	a macOS safe-write rename replacing a file at the same byte length or before first observation must still be reported by watch.rs so the guest revalidates the dentry
 guest/kernel/patches/0017-virtiofs-inotify-replaced-file.patch	#1073	fuse_dentry_revalidate on caller_owner mounts dropped a replaced file's dentry without notifying inotify watchers on the old inode or unpinning chowned inodes

@@ -316,6 +316,10 @@ pub struct Ports {
     pub ssh_session: Option<String>,
     pub cancel: Cancel,
     pub state_dir: Option<PathBuf>,
+    /// Whether this build was granted the `security.insecure` entitlement, so a
+    /// step asking for `insecure: true` may run privileged. Set from the
+    /// build's granted entitlements (never by the worker).
+    pub allow_insecure: bool,
     next_token: AtomicU64,
     ingests: Mutex<HashMap<u64, PendingIngest>>,
     streams: Mutex<HashMap<u64, std::thread::JoinHandle<Result<(), Error>>>>,
@@ -521,6 +525,7 @@ impl Ports {
             ssh_session: None,
             cancel: Cancel::default(),
             state_dir: None,
+            allow_insecure: false,
             next_token: AtomicU64::new(1),
             ingests: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
@@ -829,6 +834,11 @@ impl Ports {
     // ---- 1. Running a step ----
 
     pub fn run(&self, step: StepRequest, output: &mut dyn FnMut(Stream, &[u8])) -> Result<StepOutcome, Error> {
+        if step.insecure && !self.allow_insecure {
+            return Err(Error::Refused(
+                "step asked for insecure (privileged) execution, but this build was not granted the security.insecure entitlement".into(),
+            ));
+        }
         let mut mount_lines = Vec::with_capacity(step.mounts.len());
         let mut mount_layers = Vec::new();
         let mut targets = String::new();
@@ -3355,6 +3365,49 @@ mod tests {
             "uncommitted .staging host blob must not be evicted when sync_build_layers returns Ok(false)"
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn insecure_step() -> StepRequest {
+        StepRequest {
+            root_layers: Vec::new(),
+            argv: vec!["true".into()],
+            env: Vec::new(),
+            user: String::new(),
+            workdir: "/".into(),
+            network: Network::None,
+            mounts: Vec::new(),
+            hostname: String::new(),
+            ulimits: Vec::new(),
+            cancel: Cancel::default(),
+            insecure: true,
+        }
+    }
+
+    /// A `run_step` from the worker that asks for `insecure: true` must be
+    /// refused by the daemon unless this build was granted `security.insecure`.
+    /// The daemon is the privileged side of the worker socket, so it must not
+    /// rely on the worker alone to have checked the entitlement.
+    #[test]
+    fn a_step_asking_for_insecure_is_refused_without_the_granted_entitlement() {
+        let root = std::env::temp_dir().join(format!("kiri-ports-insecure-{}", super::super::engine::random_hex(8)));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = super::super::engine::boot_without_vm(&root);
+        let ports = Ports::new(engine.clone());
+        let err = ports.run(insecure_step(), &mut |_, _| {}).unwrap_err();
+        match err {
+            Error::Refused(m) => assert!(m.contains("security.insecure"), "{m}"),
+            other => panic!("expected Refused, got {other:?}"),
+        }
+
+        // With the entitlement granted, the gate lets it through to the VM
+        // (which is not running in this test, so it fails there instead).
+        let mut granted = Ports::new(engine.clone());
+        granted.allow_insecure = true;
+        let err = granted.run(insecure_step(), &mut |_, _| {}).unwrap_err();
+        assert!(!matches!(err, Error::Refused(_)), "granted insecure step must not be refused: {err:?}");
+        drop(ports);
+        drop(granted);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
