@@ -1437,7 +1437,8 @@ mod disk_usage_tests {
         measured.insert("pg_data".into(), 807_700_000u64);
         let gen_before = engine.volume_sizes_snapshot(Duration::from_secs(30)).generation;
         engine.cache_volume_sizes(Some(gen_before), measured.clone());
-        assert!(root.join("volume-sizes.json").is_file(), "volume-sizes.json persisted");
+        assert!(root.join(super::super::statedb::FILE_NAME).is_file(), "state.db persisted");
+        assert!(!root.join("volume-sizes.json").exists(), "legacy volume-sizes.json is not written");
 
         engine.set_volume_sizes_cache_at(Instant::now() - Duration::from_secs(31), measured.clone());
         let after_ttl = super::volume_sizes_with_ttl(&engine, Duration::from_secs(30)).unwrap();
@@ -1457,8 +1458,7 @@ mod disk_usage_tests {
         );
 
         engine.volume_remove("new_vol", false).unwrap();
-        let saved_raw: HashMap<String, u64> =
-            serde_json::from_slice(&std::fs::read(root.join("volume-sizes.json")).unwrap()).unwrap();
+        let saved_raw = engine.db.read_volume_sizes_snapshot().unwrap();
         assert!(!saved_raw.contains_key("new_vol"));
         assert_eq!(saved_raw.get("pg_data"), Some(&807_700_000));
 

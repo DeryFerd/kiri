@@ -412,46 +412,43 @@ with tarfile.open(fileobj=out, mode="w") as t:
 subprocess.run(["docker", "load", "-q"], input=out.getvalue(), stdout=subprocess.DEVNULL, check=True)
 PY
 t layer-xattr-stays-inside "outside [], inside b'pax'" "echo v > /tmp/xattr-victim && python3 /xattr-image.py /tmp/xattr-victim && docker run --rm xattr-out:1 true && python3 -c \"import os,glob; print('outside', [x for x in os.listxattr('/tmp/xattr-victim') if x != 'security.selinux'], end=', '); print('inside', [os.getxattr(p, 'user.kiri') for p in glob.glob('/var/lib/kiri/layers/*/tmp/xattr-victim')][0])\"; docker rmi xattr-out:1 >/dev/null 2>&1; rm -f /tmp/xattr-victim"
-# A containers.json cut short (a crash, a full disk) is kept aside as
-# containers.json.corrupt-*, the records still readable are loaded, and
-# nothing is deleted because of the damaged list: no log folder and no
-# writable layer, also once another container has started and after the
-# next start, which finds a readable but shorter list (#438).
+# A damaged state.db (a crash, a full disk) is kept aside as
+# state.db.corrupt-*, docker info warns, and nothing is deleted because of
+# the damaged store: no log folder, no writable layer, and no volume, also
+# once another container has started and after the next start (#438).
 ST=/root/.local/share/kiri
 CJ="export DOCKER_HOST=unix:///root/.kiri/run/docker.sock"
 t cj-setup "ok" "docker run --name cj1 -v cjv1:/v alpine sh -c 'echo line-one; echo precious > /data' >/dev/null && docker run --name cj2 -v cjv2:/v alpine sh -c 'echo line-two; echo precious > /data' >/dev/null && echo ok"
 CJ_IDS=$($D exec "$N" sh -c "$CJ; docker inspect -f '{{.Id}}' cj1 cj2" | tr '\n' ' ')
 $D stop -t 20 "$N" >/dev/null
-# Cut inside the record of whichever of the two comes later in the file, so
-# the other one can still be read; print that one's id.
-CJ_READ=$($D run --rm -i --name "$N-edit" -e "IDS=$CJ_IDS" -v "$N"-store:/s alpine sh <<'SH'
-f=/s/containers.json
-set -- $IDS
-a=$(awk -v id="$1" '{print index($0, "{\"id\":\"" id "\"")}' $f)
-b=$(awk -v id="$2" '{print index($0, "{\"id\":\"" id "\"")}' $f)
-[ "$a" -gt 0 ] && [ "$b" -gt 0 ] || exit
-if [ "$a" -lt "$b" ]; then cut=$b read=$1; else cut=$a read=$2; fi
-truncate -s $((cut + 20)) $f && echo "$read"
-SH
-)
+$D run --rm --name "$N-edit" -v "$N"-store:/s alpine sh -c 'truncate -s 100 /s/state.db' >/dev/null
 $D start "$N" >/dev/null; up
 CJ_KEPT="n=0; for id in $CJ_IDS; do test -d $ST/containers/\$id && test -d /var/lib/kiri/containers/\$id && n=\$((n+1)); done; echo kept \$n"
-t cj-copy-kept "containers.json.corrupt-" "ls $ST"
-t cj-info-warns "containers.json.corrupt-" "docker info --format '{{json .Warnings}}'"
-t cj-readable-listed "${CJ_READ:-no id read}" "docker ps -a -q --no-trunc"
+CJ_VOLS="n=0; for v in cjv1 cjv2; do test -d /var/lib/kiri/volumes/\$v && n=\$((n+1)); done; echo volumes \$n"
+t cj-copy-kept "state.db.corrupt-" "ls $ST"
+t cj-info-warns "state.db.corrupt-" "docker info --format '{{json .Warnings}}'"
 t cj-nothing-deleted "kept 2" "$CJ_KEPT"
 t cj-nothing-deleted-after-run "kept 2" "docker run --rm alpine true; $CJ_KEPT"
-t cj-readable-logs "line-" "docker logs ${CJ_READ:-none}"
-t cj-readable-files "precious" "docker cp ${CJ_READ:-none}:/data - | tar -xO"
-# The cut container's volume is used by no listed container: neither a
-# prune nor a removal without --force takes it while the list is damaged.
+# While the store is damaged, neither a prune nor an unforced volume removal
+# deletes volumes.
 t cj-prune-refused "were not pruned" "docker volume prune -af 2>&1"
-t cj-prune-kept-volumes "volumes 2" "echo volumes \$(docker volume ls -q | grep -c '^cjv')"
-t cj-volume-rm-refused "was not removed" "docker volume rm cjv1 cjv2 2>&1"
-t cj-volume-rm-kept-volumes "volumes 2" "echo volumes \$(docker volume ls -q | grep -c '^cjv')"
+t cj-prune-kept-volumes "volumes 2" "$CJ_VOLS"
+t cj-volume-rm-refused "was not removed" "docker volume create cjv-keep >/dev/null && docker volume rm cjv-keep 2>&1"
+t cj-volume-rm-kept-volumes "cjv-keep" "docker volume ls -q"
 $D restart -t 20 "$N" >/dev/null; up
 t cj-next-start-deletes-nothing "kept 2" "docker run --rm alpine true; $CJ_KEPT"
-t cj-cleanup "done" "docker rm -f cj1 cj2 >/dev/null 2>&1; docker volume rm -f cjv1 cjv2 >/dev/null 2>&1; for id in $CJ_IDS; do rm -rf $ST/containers/\$id /var/lib/kiri/containers/\$id; done; rm -f $ST/containers.json.corrupt-*; echo done"
+t cj-cleanup "done" "docker rm -f cj1 cj2 >/dev/null 2>&1; docker volume rm -f cjv-keep cjv1 cjv2 >/dev/null 2>&1; for id in $CJ_IDS; do rm -rf $ST/containers/\$id /var/lib/kiri/containers/\$id; done; rm -rf /var/lib/kiri/volumes/cjv1 /var/lib/kiri/volumes/cjv2; rm -f $ST/state.db.corrupt-*; echo done"
+# A legacy containers.json (upgrade from v0.3.4) cut short mid-record still
+# salvages readable records into state.db, keeps containers.json.corrupt-*,
+# and preserves untouched legacy containers.json for rollback (#1608, #438).
+$D stop -t 20 "$N" >/dev/null
+$D run --rm --name "$N-edit" -v "$N"-store:/s alpine sh -c 'rm -f /s/state.db /s/containers.json.corrupt-* && printf "[{\"id\":\"0000000000000000000000000000000000000000000000000000000000000001\",\"name\":\"cj-leg-ok\",\"spec\":{\"image\":\"alpine\",\"image_id\":\"sha256:0\",\"entrypoint\":[],\"cmd\":[\"true\"],\"env\":[],\"cwd\":\"/\",\"user\":\"\",\"auto_remove\":false,\"network_mode\":\"none\",\"labels\":{},\"restart\":{\"name\":\"no\",\"max_retries\":0}},\"layers\":[],\"created_ns\":1,\"status\":\"exited\",\"exit_code\":0,\"stopped_by_user\":false,\"restart_count\":0},{\"id\":\"cut" > /s/containers.json' >/dev/null
+$D start "$N" >/dev/null; up
+t cj-legacy-salvaged "cj-leg-ok" "docker ps -a --format '{{.Names}}'"
+t cj-legacy-copy-kept "containers.json.corrupt-" "ls $ST"
+t cj-legacy-file-untouched "cut" "cat $ST/containers.json"
+t cj-legacy-cleanup "done" "docker rm -f cj-leg-ok >/dev/null 2>&1; rm -f $ST/containers.json $ST/containers.json.corrupt-*; echo done"
+$D restart -t 20 "$N" >/dev/null; up
 # An images.json cut short loses its newest image (a commit here). The
 # repair is a docker info warning naming the copy and the lost image, and
 # the lost image's unpacked layers are kept, also at the next start (#440).

@@ -7009,14 +7009,24 @@ mod tests {
         drop(engine);
 
         // Give the containers distinct creation times within the same second.
-        let records = root.join("containers.json");
-        let mut saved: Vec<Value> =
-            serde_json::from_slice(&std::fs::read(&records).unwrap()).unwrap();
-        saved.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        for (i, record) in saved.iter_mut().enumerate() {
-            record["created_ns"] = json!(1_000_000_000 + i);
+        {
+            let db = super::super::statedb::StateDb::open(&root).unwrap();
+            let mut saved: Vec<(String, Value)> = db
+                .read_containers_snapshot()
+                .unwrap()
+                .into_iter()
+                .map(|(id, b)| (id, serde_json::from_slice(&b).unwrap()))
+                .collect();
+            saved.sort_by(|a, b| a.1["name"].as_str().cmp(&b.1["name"].as_str()));
+            for (i, (_, record)) in saved.iter_mut().enumerate() {
+                record["created_ns"] = json!(1_000_000_000 + i);
+            }
+            let entries: Vec<(String, Vec<u8>)> = saved
+                .into_iter()
+                .map(|(id, r)| (id, serde_json::to_vec(&r).unwrap()))
+                .collect();
+            db.save_containers(&entries, true).unwrap();
         }
-        std::fs::write(&records, serde_json::to_vec(&saved).unwrap()).unwrap();
         let engine = super::super::engine::boot_without_vm(&root);
 
         let names = |query: &[(&str, &str)]| {
@@ -7067,23 +7077,34 @@ mod tests {
 
         // Order: fourth (ns+3) > third (ns+2) > second (ns+1) > first (ns+0),
         // and tie-a / tie-b share ns-10 so tie-breaking follows ascending ID.
-        let records = root.join("containers.json");
-        let mut saved: Vec<Value> = serde_json::from_slice(&std::fs::read(&records).unwrap()).unwrap();
         let mut tie_ids = Vec::new();
-        for record in &mut saved {
-            match record["name"].as_str().unwrap() {
-                "first" => record["created_ns"] = json!(1_000_000_000u64),
-                "second" => record["created_ns"] = json!(1_000_000_001u64),
-                "third" => record["created_ns"] = json!(1_000_000_002u64),
-                "fourth" => record["created_ns"] = json!(1_000_000_003u64),
-                "tie-a" | "tie-b" => {
-                    record["created_ns"] = json!(900_000_000u64);
-                    tie_ids.push(record["id"].as_str().unwrap().to_owned());
+        {
+            let db = super::super::statedb::StateDb::open(&root).unwrap();
+            let mut saved: Vec<(String, Value)> = db
+                .read_containers_snapshot()
+                .unwrap()
+                .into_iter()
+                .map(|(id, b)| (id, serde_json::from_slice(&b).unwrap()))
+                .collect();
+            for (_, record) in &mut saved {
+                match record["name"].as_str().unwrap() {
+                    "first" => record["created_ns"] = json!(1_000_000_000u64),
+                    "second" => record["created_ns"] = json!(1_000_000_001u64),
+                    "third" => record["created_ns"] = json!(1_000_000_002u64),
+                    "fourth" => record["created_ns"] = json!(1_000_000_003u64),
+                    "tie-a" | "tie-b" => {
+                        record["created_ns"] = json!(900_000_000u64);
+                        tie_ids.push(record["id"].as_str().unwrap().to_owned());
+                    }
+                    other => panic!("unexpected container {other}"),
                 }
-                other => panic!("unexpected container {other}"),
             }
+            let entries: Vec<(String, Vec<u8>)> = saved
+                .into_iter()
+                .map(|(id, r)| (id, serde_json::to_vec(&r).unwrap()))
+                .collect();
+            db.save_containers(&entries, true).unwrap();
         }
-        std::fs::write(&records, serde_json::to_vec(&saved).unwrap()).unwrap();
         let engine = super::super::engine::boot_without_vm(&root);
         let id_of = |name: &str| {
             created_ids

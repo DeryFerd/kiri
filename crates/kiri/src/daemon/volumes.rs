@@ -1,14 +1,17 @@
 //! Named volumes: directories on the VM's data disk, recorded in
-//! `volumes.json`. Anonymous volumes (an image's VOLUME lines, `-v /path`)
-//! are ordinary volumes with generated names that `--rm` and `rm -v` delete.
+//! `state.db` (migrated read-only from legacy `volumes.json` on first boot).
+//! Anonymous volumes (an image's VOLUME lines, `-v /path`) are ordinary volumes
+//! with generated names that `--rm` and `rm -v` delete.
 
 use std::io;
-use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::SystemTime;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
+
+use super::statedb::{KEY_VOLUMES, StateDb, legacy_fingerprint_bytes};
 
 /// Where a volume's data lives inside the VM.
 pub fn guest_path(name: &str) -> String {
@@ -42,26 +45,142 @@ pub struct Volume {
 #[derive(Debug)]
 pub struct Volumes {
     list: Vec<Volume>,
-    path: PathBuf,
+    db: Arc<StateDb>,
 }
 
 impl Volumes {
+    #[cfg(test)]
     pub fn load(root: &std::path::Path) -> io::Result<Volumes> {
-        let path = root.join("volumes.json");
-        let list = match std::fs::read(&path) {
-            Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e),
+        let db = StateDb::open(root)?;
+        Self::load_with_db(root, db)
+    }
+
+    pub fn load_with_db(root: &std::path::Path, db: Arc<StateDb>) -> io::Result<Volumes> {
+        let legacy = root.join("volumes.json");
+        let list = if db.has_pending_corrupt_db() {
+            Vec::new()
+        } else if db.is_migrated(KEY_VOLUMES)? {
+            let rows = db.load_volumes()?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (name, bytes) in rows {
+                match serde_json::from_slice::<Volume>(&bytes) {
+                    Ok(v) => out.push(v),
+                    Err(e) => {
+                        crate::diag::error!("quarantining unreadable volume record in state.db", volume = name, error = e);
+                        db.quarantine_row("volumes", &name, &bytes);
+                    }
+                }
+            }
+            // If legacy `volumes.json` changed after migration (for example,
+            // someone rolled back to v0.3.4, created volumes, and upgraded
+            // again), merge only genuinely new volumes (neither in `state.db`
+            // nor already seen at migration) so deleted volumes never return.
+            if let Ok(Some((stored_fp, seen_legacy))) = db.legacy_state(KEY_VOLUMES)
+                && let Ok(bytes) = std::fs::read(&legacy)
+                && legacy_fingerprint_bytes(Some(&bytes)) != stored_fp
+            {
+                let (from_legacy, copy_ok): (Vec<Volume>, bool) = match serde_json::from_slice(&bytes) {
+                    Ok(v) => (v, true),
+                    Err(e) => {
+                        let salvaged: Vec<Volume> = kiri_image::jsonfile::salvage(&bytes);
+                        let copy = kiri_image::jsonfile::keep_copy(&legacy, &bytes);
+                        crate::diag::error!(
+                            "legacy volumes.json unreadable during rollback merge: salvaged readable records",
+                            file = legacy.display(),
+                            recovered = salvaged.len(),
+                            copy = copy.as_ref().ok().map(|p| p.display().to_string()).unwrap_or_default(),
+                            error = e
+                        );
+                        (salvaged, copy.is_ok())
+                    }
+                };
+                let mut present: HashSet<String> = out.iter().map(|v| v.name.clone()).collect();
+                let mut all_seen: HashSet<String> = seen_legacy;
+                let mut added = 0usize;
+                for v in from_legacy {
+                    let was_seen = !all_seen.insert(v.name.clone());
+                    if !was_seen && present.insert(v.name.clone()) {
+                        out.push(v);
+                        added += 1;
+                    }
+                }
+                let seen_vec: Vec<String> = all_seen.into_iter().collect();
+                if copy_ok {
+                    let entries: Vec<(String, Vec<u8>)> = out
+                        .iter()
+                        .filter_map(|v| serde_json::to_vec(v).ok().map(|b| (v.name.clone(), b)))
+                        .collect();
+                    if added > 0 {
+                        crate::diag::info!("merged volumes created in legacy volumes.json after migration", added = added);
+                    }
+                    if let Err(e) = db.commit_legacy_merge(
+                        KEY_VOLUMES,
+                        (added > 0).then_some(entries.as_slice()),
+                        Some(&bytes),
+                        &seen_vec,
+                    ) {
+                        crate::diag::error!("persisting merged legacy volumes failed", error = e);
+                    }
+                }
+                // When `copy_ok` is false, leave the stored fingerprint
+                // unadvanced (and do not queue it into `pending_meta_bytes`)
+                // so ordinary saves cannot mask the damaged legacy file before
+                // a future boot writes a copy.
+            }
+            out
+        } else {
+            let (raw_list, legacy_bytes): (Vec<Volume>, Option<Vec<u8>>) = match std::fs::read(&legacy) {
+                Ok(b) => {
+                    let parsed = match serde_json::from_slice(&b) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let salvaged: Vec<Volume> = kiri_image::jsonfile::salvage(&b);
+                            let copy = kiri_image::jsonfile::keep_copy(&legacy, &b).ok();
+                            crate::diag::error!(
+                                "legacy volumes.json unreadable: salvaged readable records",
+                                file = legacy.display(),
+                                recovered = salvaged.len(),
+                                copy = copy.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+                                error = e
+                            );
+                            salvaged
+                        }
+                    };
+                    (parsed, Some(b))
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (Vec::new(), None),
+                Err(e) => return Err(e),
+            };
+            // Preserve first-entry-wins semantics if legacy JSON held duplicate names.
+            let mut seen = HashSet::with_capacity(raw_list.len());
+            let list: Vec<Volume> = raw_list
+                .into_iter()
+                .filter(|v| seen.insert(v.name.clone()))
+                .collect();
+            let seen_names: Vec<String> = list.iter().map(|v| v.name.clone()).collect();
+            db.remember_legacy_state(KEY_VOLUMES, legacy_bytes.as_deref(), &seen_names);
+            if db.is_writable() {
+                let entries: Vec<(String, Vec<u8>)> = list
+                    .iter()
+                    .filter_map(|v| serde_json::to_vec(v).ok().map(|b| (v.name.clone(), b)))
+                    .collect();
+                if let Err(e) = db.migrate_volumes(&entries, legacy_bytes.as_deref(), &seen_names) {
+                    crate::diag::error!("migrating volumes into state.db failed; continuing with in-memory volumes", error = e);
+                }
+            }
+            list
         };
-        Ok(Volumes { list, path })
+        Ok(Volumes { list, db })
     }
 
     fn save(&self) {
-        if let Ok(json) = serde_json::to_vec(&self.list) {
-            let tmp = self.path.with_extension("json.tmp");
-            if let Err(e) = std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, &self.path)) {
-                crate::diag::error!("saving volumes failed", error = e);
-            }
+        let entries: Vec<(String, Vec<u8>)> = self
+            .list
+            .iter()
+            .filter_map(|v| serde_json::to_vec(v).ok().map(|b| (v.name.clone(), b)))
+            .collect();
+        if let Err(e) = self.db.save_volumes(&entries) {
+            crate::diag::error!("saving volumes failed", error = e);
         }
     }
 
@@ -335,12 +454,14 @@ mod tests {
         assert_eq!(v.ensure("a", json!({}), false).unwrap_err(), "volume name is too short, names should be at least two alphanumeric characters");
         assert!(v.get("a").is_none());
         v.ensure("ab", json!({}), false).unwrap();
-        // One made before this rule keeps working.
-        let file = d.join("volumes.json");
-        let saved = std::fs::read_to_string(&file).unwrap().replace("\"ab\"", "\"a\"");
-        std::fs::write(&file, saved).unwrap();
+        drop(v);
+        // One made before this rule (in legacy volumes.json) keeps working after migration.
+        let _ = std::fs::remove_file(d.join(super::super::statedb::FILE_NAME));
+        let legacy = json!([{"name": "a", "created_ns": 1, "labels": {}, "anonymous": false}]);
+        std::fs::write(d.join("volumes.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
         let mut v = Volumes::load(&d).unwrap();
         assert_eq!(v.ensure("a", json!({}), false).unwrap().name, "a");
+        drop(v);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

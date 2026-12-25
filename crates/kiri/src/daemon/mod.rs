@@ -68,6 +68,7 @@ pub(crate) mod rofs;
 mod seccomp;
 mod seccomp_names;
 mod selinux;
+pub(crate) mod statedb;
 mod storage;
 pub mod time;
 mod top;

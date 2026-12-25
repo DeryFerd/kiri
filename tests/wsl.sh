@@ -97,11 +97,10 @@ for c in crash created; do
   if [ -n "$id" ] && $D exec $W sh -c "for i in \$(seq 20); do test -e /var/lib/kiri/containers/$id || exit 0; sleep 0.1; done; exit 1"; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); echo "  FAIL $c-rm-frees-layer: ${id:-no id} still on disk"; fi
 done
 t crash-cleanup "cr-always" "docker rm -f cr-always cr-unless-stopped cr-user"
-# A containers.json cut short (a crash, a full disk) is kept aside as
-# containers.json.corrupt-*, the records still readable are loaded, and
-# nothing is deleted because of the damaged list: no log folder and no
-# writable layer, also once another container has started and after the
-# next start, which finds a readable but shorter list (#438). The engine is
+# A damaged state.db (a crash, a full disk) is kept aside as
+# state.db.corrupt-*, docker info warns, and nothing is deleted because of
+# the damaged list: no log folder, no writable layer, and no volume, also once
+# another container has started and after the next start (#438). The engine is
 # restarted as install.sh starts it without systemd.
 ST=/var/lib/kiri-daemon/.local/share/kiri
 stop_engine() { $D exec "$W" sh -c 'pkill -TERM -x kiri; for i in $(seq 100); do pgrep -x kiri >/dev/null || break; sleep 0.2; done'; }
@@ -113,38 +112,28 @@ in_wsl() { $D exec "$W" sh -c "$1" 2>&1; }
 t cj-setup "ok" "docker run --name cj1 -v cjv1:/v alpine sh -c 'echo line-one; echo precious > /data' >/dev/null && docker run --name cj2 -v cjv2:/v alpine sh -c 'echo line-two; echo precious > /data' >/dev/null && echo ok"
 CJ_IDS=$($D exec "$W-cli" sh -c "docker -H unix:///kiri/docker.sock inspect -f '{{.Id}}' cj1 cj2" | tr '\n' ' ')
 stop_engine
-# Cut inside the record of whichever of the two comes later in the file, so
-# the other one can still be read; print that one's id.
-CJ_READ=$($D exec -i -e "IDS=$CJ_IDS" -e "f=$ST/containers.json" "$W" sh <<'SH'
-set -- $IDS
-a=$(awk -v id="$1" '{print index($0, "{\"id\":\"" id "\"")}' $f)
-b=$(awk -v id="$2" '{print index($0, "{\"id\":\"" id "\"")}' $f)
-[ "$a" -gt 0 ] && [ "$b" -gt 0 ] || exit
-if [ "$a" -lt "$b" ]; then cut=$b read=$1; else cut=$a read=$2; fi
-truncate -s $((cut + 20)) $f && echo "$read"
-SH
-)
+in_wsl "truncate -s 100 $ST/state.db" >/dev/null
 start_engine
 CJ_KEPT="n=0; for id in $CJ_IDS; do test -d $ST/containers/\$id && test -d /var/lib/kiri/containers/\$id && n=\$((n+1)); done; echo kept \$n"
 cj() { local name=$1 want=$2 got; got=$(in_wsl "$3"); if [[ "$got" == *"$want"* ]]; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); printf '  FAIL %s\n    want: %s\n    got:  %s\n' "$name" "$want" "$(echo "$got" | head -3)"; fi; }
-cj cj-copy-kept "containers.json.corrupt-" "ls $ST"
-t cj-info-warns "containers.json.corrupt-" "docker info --format '{{json .Warnings}}'"
-t cj-readable-listed "${CJ_READ:-no id read}" "docker ps -a -q --no-trunc"
+cj cj-copy-kept "state.db.corrupt-" "ls $ST"
+t cj-info-warns "state.db.corrupt-" "docker info --format '{{json .Warnings}}'"
 cj cj-nothing-deleted "kept 2" "$CJ_KEPT"
 t cj-run "ran" "docker run --rm alpine true && echo ran"
 cj cj-nothing-deleted-after-run "kept 2" "$CJ_KEPT"
-t cj-readable-logs "line-" "docker logs ${CJ_READ:-none}"
-# The cut container's volume is used by no listed container: neither a
-# prune nor a removal without --force takes it while the list is damaged.
+# While the store is damaged, neither a prune nor an unforced volume removal
+# deletes volumes.
+CJ_VOLS="n=0; for v in cjv1 cjv2; do test -d /var/lib/kiri/volumes/\$v && n=\$((n+1)); done; echo volumes \$n"
 t cj-prune-refused "were not pruned" "docker volume prune -af 2>&1"
-t cj-prune-kept-volumes "volumes 2" "echo volumes \$(docker volume ls -q | grep -c '^cjv')"
-t cj-volume-rm-refused "was not removed" "docker volume rm cjv1 cjv2 2>&1"
-t cj-volume-rm-kept-volumes "volumes 2" "echo volumes \$(docker volume ls -q | grep -c '^cjv')"
+cj cj-prune-kept-volumes "volumes 2" "$CJ_VOLS"
+t cj-volume-rm-refused "was not removed" "docker volume create cjv-keep >/dev/null && docker volume rm cjv-keep 2>&1"
+t cj-volume-rm-kept-volumes "cjv-keep" "docker volume ls -q"
 stop_engine; start_engine
 t cj-run-after-restart "ran" "docker run --rm alpine true && echo ran"
 cj cj-next-start-deletes-nothing "kept 2" "$CJ_KEPT"
-t cj-cleanup "done" "docker rm -f cj1 cj2 >/dev/null 2>&1; docker volume rm -f cjv1 cjv2 >/dev/null 2>&1; echo done"
-in_wsl "for id in $CJ_IDS; do rm -rf $ST/containers/\$id /var/lib/kiri/containers/\$id; done; rm -f $ST/containers.json.corrupt-*" >/dev/null
+t cj-cleanup "done" "docker rm -f cj1 cj2 >/dev/null 2>&1; docker volume rm -f cjv-keep cjv1 cjv2 >/dev/null 2>&1; echo done"
+in_wsl "for id in $CJ_IDS; do rm -rf $ST/containers/\$id /var/lib/kiri/containers/\$id; done; rm -rf /var/lib/kiri/volumes/cjv1 /var/lib/kiri/volumes/cjv2; rm -f $ST/state.db.corrupt-*" >/dev/null
+stop_engine; start_engine
 # Docker's insecure-registries and registry-mirrors in the engine's own
 # ~/.kiri/daemon.json (#329, #611, #118), set through `kiri registry` in the
 # distro, where kiri-win.exe runs the CLI: a plain-HTTP registry at this

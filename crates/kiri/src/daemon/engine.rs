@@ -1,9 +1,10 @@
 //! Containers, execs and images as the daemon tracks them.
 //!
-//! Container records are saved to `containers.json` on every change (except
-//! `--rm` containers, which are gone by the time anyone could ask), so `docker
-//! ps -a` survives a daemon restart. Every state change notifies one
-//! condition variable, which is what `wait` blocks on.
+//! Container records are saved to `state.db` (migrated read-only from legacy
+//! `containers.json` on first boot) on every change (except `--rm` containers,
+//! which are gone by the time anyone could ask), so `docker ps -a` survives a
+//! daemon restart. Every state change notifies one condition variable, which
+//! is what `wait` blocks on.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
@@ -1877,16 +1878,13 @@ impl<'a> From<&'a Container> for SavedRef<'a> {
     }
 }
 
-/// What `load` reads of `containers.json`.
+/// What `load` reads of `containers.json` or `state.db`.
 struct Records {
     saved: Vec<Saved>,
     damage: Damage,
-    /// The damaged file's bytes when no copy of them could be kept: the
-    /// next save keeps a copy before it replaces the file.
+    /// The damaged legacy file's bytes when no copy of them could be kept: the
+    /// next save keeps a copy before writing `state.db`.
     pending_copy: Option<Vec<u8>>,
-    /// What is in `containers.json` after the read ([`fingerprint`]): what
-    /// was read, or the recovered list written over the damaged one.
-    on_disk: Option<(usize, u64)>,
 }
 
 /// The highest interface `free_eth` will scan to (there is never more than
@@ -2049,15 +2047,6 @@ fn prospective_forwarding_network(
         .cloned()
 }
 
-/// Length and hash of a file's bytes, enough to tell whether it is the one
-/// this engine last read or wrote.
-fn fingerprint(bytes: &[u8]) -> (usize, u64) {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut h);
-    (bytes.len(), h.finish())
-}
-
 /// How to restart the engine itself on this system, for the warning: the
 /// window's Stop and Quit leave it running.
 fn restart_hint() -> String {
@@ -2101,11 +2090,36 @@ struct Damage {
     unsaved: Option<String>,
     /// Why the folder could not be listed: copies there can't be ruled out.
     unlistable: Option<String>,
+    /// Unreadable records kept in memory while `state.db` is read-only,
+    /// waiting to be exported to `state.db.corrupt-*` copies once writable:
+    /// keeps deletion protection active without blocking normal saves.
+    quarantined: Vec<String>,
+}
+
+fn sort_corrupt_copies(copies: &mut Vec<PathBuf>) {
+    copies.sort_by(|a, b| {
+        let key = |p: &PathBuf| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let (secs, seq) = name
+                .rsplit_once(".corrupt-")
+                .map(|(_, rest)| {
+                    let mut parts = rest.splitn(2, '-').map(|x| x.parse::<u64>().unwrap_or(u64::MAX));
+                    (parts.next().unwrap_or(u64::MAX), parts.next().unwrap_or(u64::MAX))
+                })
+                .unwrap_or((u64::MAX, u64::MAX));
+            (secs, seq, name.to_owned())
+        };
+        key(a).cmp(&key(b))
+    });
+    copies.dedup();
 }
 
 impl Damage {
     fn any(&self) -> bool {
-        !self.copies.is_empty() || self.unsaved.is_some() || self.unlistable.is_some()
+        !self.copies.is_empty()
+            || self.unsaved.is_some()
+            || self.unlistable.is_some()
+            || !self.quarantined.is_empty()
     }
 
     /// One message for `docker info` and for what is refused because of
@@ -2116,26 +2130,73 @@ impl Damage {
             return None;
         }
         let dir = records.parent().map(|d| d.display().to_string()).unwrap_or_default();
+        let has_state_db_copy = self.copies.iter().any(|c| {
+            c.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("state.db.corrupt-"))
+        });
         let mut m = Vec::new();
         if let Some(e) = &self.unsaved {
-            m.push(format!("The container list in {dir} is damaged and no copy of it could be kept ({e}), so changes to containers are not saved until Kiri can write to that folder."));
+            if has_state_db_copy {
+                m.push(format!("The state database in {dir} is damaged and recovery could not finish ({e}), so changes to containers are not saved until Kiri can write to that folder."));
+            } else {
+                m.push(format!("The container list in {dir} is damaged and no copy of it could be kept ({e}), so changes to containers are not saved until Kiri can write to that folder."));
+            }
         }
         let copies = self.copies.iter().map(|c| c.display().to_string()).collect::<Vec<_>>().join(", ");
         match (self.copies.len(), self.unsaved.is_some()) {
             (0, _) => {}
-            (1, false) => m.push(format!("The container list was damaged; a copy is kept at {copies}.")),
-            (_, false) => m.push(format!("The container list was damaged; copies are kept at {copies}.")),
-            (1, true) => m.push(format!("A copy of an earlier damaged list is kept at {copies}.")),
-            (_, true) => m.push(format!("Copies of earlier damaged lists are kept at {copies}.")),
+            (1, false) => {
+                if has_state_db_copy {
+                    m.push(format!("The state database (containers, volumes, and user networks) was damaged; a copy is kept at {copies}."));
+                } else {
+                    m.push(format!("The container list was damaged; a copy is kept at {copies}."));
+                }
+            }
+            (_, false) => {
+                if has_state_db_copy {
+                    m.push(format!("The state database (containers, volumes, and user networks) was damaged; copies are kept at {copies}."));
+                } else {
+                    m.push(format!("The container list was damaged; copies are kept at {copies}."));
+                }
+            }
+            (1, true) => {
+                if has_state_db_copy {
+                    m.push(format!("A copy of the damaged state database is kept at {copies}."));
+                } else {
+                    m.push(format!("A copy of an earlier damaged list is kept at {copies}."));
+                }
+            }
+            (_, true) => {
+                if has_state_db_copy {
+                    m.push(format!("Copies of damaged state databases are kept at {copies}."));
+                } else {
+                    m.push(format!("Copies of earlier damaged lists are kept at {copies}."));
+                }
+            }
+        }
+        if !self.quarantined.is_empty() {
+            m.push(format!(
+                "{} unreadable record(s) in state.db are pending export ({}).",
+                self.quarantined.len(),
+                self.quarantined.join(", ")
+            ));
         }
         if let Some(e) = &self.unlistable {
             m.push(format!("Kiri cannot list {dir} ({e}), so it cannot tell whether a damaged container list was kept there."));
         }
         if self.unsaved.is_some() || !self.copies.is_empty() {
-            m.push("Containers missing from `docker ps -a` cannot be listed again, but their volumes are still there and their files and logs are kept on disk.".into());
+            if has_state_db_copy {
+                m.push("Containers missing from `docker ps -a` cannot be listed again, and any missing volumes or user networks may need to be recreated, but volume data on disk and container files and logs are kept on disk.".into());
+            } else {
+                m.push("Containers missing from `docker ps -a` cannot be listed again, but their volumes are still there and their files and logs are kept on disk.".into());
+            }
         }
         let refuses = "Kiri deletes nothing on its own, and refuses volume, image and network prunes and removals of volumes and images without --force";
         let mut until = Vec::new();
+        if self.unsaved.is_some() && has_state_db_copy {
+            until.push("recovery finishes");
+        }
         match self.copies.len() {
             0 => {}
             1 => until.push("the copy is removed"),
@@ -2143,6 +2204,9 @@ impl Damage {
         }
         if self.unlistable.is_some() {
             until.push("that folder can be listed");
+        }
+        if !self.quarantined.is_empty() {
+            until.push("the unreadable records are exported and their copies are removed");
         }
         if until.is_empty() {
             m.push(format!("{refuses} until a copy can be kept."));
@@ -2172,62 +2236,241 @@ fn image_damage_message(damage: &io::Result<Option<kiri_image::store::IndexDamag
     Some(format!("The image list was damaged and repaired; {one} kept at {copies}. {missing} Kiri keeps every unpacked layer until {kept} removed."))
 }
 
-/// Reads `containers.json`. One that does not parse is kept as a
-/// `containers.json.corrupt-*` copy, then replaced in one rename by its
-/// complete leading records, which are what is loaded: the list file is
-/// never missing. A missing file is an empty list; copies beside it still
-/// count as damage. Only a file that cannot be read at all is an error.
-fn read_records(path: &std::path::Path) -> io::Result<Records> {
+/// Reads containers from `state.db`, or migrates legacy `containers.json`
+/// read-only once without modifying or renaming the legacy file.
+///
+/// A legacy `containers.json` that does not parse is kept as a
+/// `containers.json.corrupt-*` copy and its complete leading records are
+/// salvaged and migrated into `state.db`. Pre-existing `containers.json.corrupt-*`
+/// and `state.db.corrupt-*` copies both keep damage protection active until
+/// removed.
+fn read_records(
+    legacy_path: &std::path::Path,
+    db: &super::statedb::StateDb,
+    db_outcome: super::statedb::OpenOutcome,
+) -> io::Result<Records> {
+    use super::statedb::{KEY_CONTAINERS, OpenOutcome};
     use kiri_image::jsonfile;
-    jsonfile::remove_stale_temps(path);
+
+    jsonfile::remove_stale_temps(legacy_path);
     let mut damage = Damage::default();
     let mut pending_copy = None;
-    let mut made = None;
-    let mut on_disk = None;
-    let copies = jsonfile::kept_copies(path);
-    let saved = match std::fs::read(path) {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(saved) => {
-                on_disk = Some(fingerprint(&bytes));
-                saved
-            }
-            Err(e) => {
-                let saved: Vec<Saved> = jsonfile::salvage(&bytes);
-                match jsonfile::keep_copy(path, &bytes) {
-                    Ok(copy) => {
-                        crate::diag::error!("container records unreadable: kept a copy and loaded what could be read",
-                            file = path.display(), copy = copy.display(), recovered = saved.len(), error = e);
-                        let written = serde_json::to_vec(&saved).map_err(io::Error::other)
-                            .and_then(|json| jsonfile::replace(path, &json, jsonfile::Durable::Now).map(|()| json));
-                        match written {
-                            Ok(json) => on_disk = Some(fingerprint(&json)),
-                            // Still the damaged bytes, which the copy holds.
-                            Err(err) => {
-                                on_disk = Some(fingerprint(&bytes));
-                                crate::diag::error!("the recovered container records were not written; the next save writes them", file = path.display(), error = err);
-                            }
-                        }
-                        made = Some(copy);
-                    }
-                    Err(err) => {
-                        crate::diag::error!("container records unreadable, and no copy could be kept: loaded what could be read; the list is not saved until a copy is kept",
-                            file = path.display(), recovered = saved.len(), error = e, copy_error = err);
-                        damage.unsaved = Some(err.to_string());
-                        pending_copy = Some(bytes);
-                    }
-                }
-                saved
-            }
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(e),
-    };
-    match copies {
-        Ok(copies) => damage.copies = copies,
+    let mut made = Vec::new();
+
+    match jsonfile::kept_copies(legacy_path) {
+        Ok(copies) => damage.copies.extend(copies),
         Err(e) => damage.unlistable = Some(e.to_string()),
     }
+    match jsonfile::kept_copies(db.path()) {
+        Ok(copies) => damage.copies.extend(copies),
+        Err(e) => {
+            if damage.unlistable.is_none() {
+                damage.unlistable = Some(e.to_string());
+            }
+        }
+    }
+
+    match db_outcome {
+        OpenOutcome::Clean => {}
+        OpenOutcome::DeferredReadOnly(_) => {}
+        OpenOutcome::RecoveredCorrupt { copy, error } => {
+            crate::diag::error!(
+                "state.db unreadable: kept a copy and created a fresh recovery database",
+                file = db.path().display(),
+                copy = copy.display(),
+                error = error
+            );
+            if !damage.copies.contains(&copy) {
+                made.push(copy);
+            }
+        }
+        OpenOutcome::CorruptUnsaved { error, copy_error, copy } => {
+            crate::diag::error!(
+                "state.db unreadable and recovery could not finish: saves are blocked until recovery completes",
+                file = db.path().display(),
+                error = error,
+                copy_error = copy_error
+            );
+            if let Some(c) = copy
+                && !damage.copies.contains(&c)
+            {
+                made.push(c);
+            }
+            damage.unsaved = Some(copy_error);
+        }
+    }
+
+    let saved = if db.has_pending_corrupt_db() {
+        Vec::new()
+    } else if db.is_migrated(KEY_CONTAINERS)? {
+        let rows = db.load_containers()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, bytes) in rows {
+            match serde_json::from_slice::<Saved>(&bytes) {
+                Ok(s) => out.push(s),
+                Err(e) => {
+                    crate::diag::error!("quarantining unreadable container record in state.db", id = id, error = e);
+                    db.quarantine_row("containers", &id, &bytes);
+                }
+            }
+        }
+        // If legacy `containers.json` changed after migration (for example,
+        // someone rolled back to v0.3.4, created containers, and upgraded
+        // again), merge only genuinely new containers (neither in `state.db`
+        // nor already seen at migration) so deleted containers never return,
+        // and disambiguate any container name clash with existing records.
+        if let Ok(Some((stored_fp, seen_legacy))) = db.legacy_state(KEY_CONTAINERS)
+            && let Ok(bytes) = std::fs::read(legacy_path)
+            && super::statedb::legacy_fingerprint_bytes(Some(&bytes)) != stored_fp
+        {
+            let from_legacy: Vec<Saved> = match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    let salvaged: Vec<Saved> = jsonfile::salvage(&bytes);
+                    match jsonfile::keep_copy(legacy_path, &bytes) {
+                        Ok(copy) => {
+                            crate::diag::error!(
+                                "legacy containers.json unreadable during rollback merge: kept a copy and salvaged readable records",
+                                file = legacy_path.display(),
+                                copy = copy.display(),
+                                recovered = salvaged.len(),
+                                error = e
+                            );
+                            made.push(copy);
+                        }
+                        Err(err) => {
+                            crate::diag::error!(
+                                "legacy containers.json unreadable during rollback merge, and no copy could be kept",
+                                file = legacy_path.display(),
+                                recovered = salvaged.len(),
+                                error = e,
+                                copy_error = err
+                            );
+                            damage.unsaved = Some(err.to_string());
+                            pending_copy = Some(bytes.clone());
+                        }
+                    }
+                    salvaged
+                }
+            };
+            let mut present_ids: HashSet<String> = out.iter().map(|s| s.id.clone()).collect();
+            let mut present_names: HashSet<String> = out.iter().map(|s| s.name.clone()).collect();
+            let mut all_seen = seen_legacy;
+            let mut added = 0usize;
+            for mut s in from_legacy {
+                let was_seen = !all_seen.insert(s.id.clone());
+                if !was_seen && present_ids.insert(s.id.clone()) {
+                    if !present_names.insert(s.name.clone()) {
+                        let orig = s.name.clone();
+                        let short: String = s.id.chars().take(8).collect();
+                        let mut candidate = format!("{orig}-legacy-{short}");
+                        let mut n = 2u32;
+                        while !present_names.insert(candidate.clone()) {
+                            candidate = format!("{orig}-legacy-{short}-{n}");
+                            n += 1;
+                        }
+                        crate::diag::warn!(
+                            "renamed merged legacy container to avoid duplicate name",
+                            id = short,
+                            from = orig,
+                            to = candidate
+                        );
+                        s.name = candidate;
+                    }
+                    out.push(s);
+                    added += 1;
+                }
+            }
+            let seen_vec: Vec<String> = all_seen.into_iter().collect();
+            if pending_copy.is_none() {
+                let entries: Vec<(String, Vec<u8>)> = out
+                    .iter()
+                    .filter_map(|s| serde_json::to_vec(s).ok().map(|b| (s.id.clone(), b)))
+                    .collect();
+                if added > 0 {
+                    crate::diag::info!("merged containers created in legacy containers.json after migration", added = added);
+                }
+                if let Err(err) = db.commit_legacy_merge(
+                    KEY_CONTAINERS,
+                    (added > 0).then_some(entries.as_slice()),
+                    Some(&bytes),
+                    &seen_vec,
+                ) {
+                    crate::diag::error!("persisting merged legacy containers failed", error = err);
+                }
+            } else {
+                // Keep damage protection across restarts if `keep_copy` failed:
+                // only commit the merged fingerprint/IDs once `keep_damaged_copy()`
+                // succeeds on a later save.
+                db.remember_legacy_state(KEY_CONTAINERS, Some(&bytes), &seen_vec);
+            }
+        }
+        out
+    } else {
+        let mut salvaged_from_corrupt = false;
+        let (saved, legacy_bytes): (Vec<Saved>, Option<Vec<u8>>) = match std::fs::read(legacy_path) {
+            Ok(bytes) => {
+                let parsed = match serde_json::from_slice(&bytes) {
+                    Ok(saved) => saved,
+                    Err(e) => {
+                        salvaged_from_corrupt = true;
+                        let saved: Vec<Saved> = jsonfile::salvage(&bytes);
+                        match jsonfile::keep_copy(legacy_path, &bytes) {
+                            Ok(copy) => {
+                                crate::diag::error!(
+                                    "container records unreadable: kept a copy and loaded what could be read",
+                                    file = legacy_path.display(),
+                                    copy = copy.display(),
+                                    recovered = saved.len(),
+                                    error = e
+                                );
+                                made.push(copy);
+                            }
+                            Err(err) => {
+                                crate::diag::error!(
+                                    "container records unreadable, and no copy could be kept: loaded what could be read; the list is not saved until a copy is kept",
+                                    file = legacy_path.display(),
+                                    recovered = saved.len(),
+                                    error = e,
+                                    copy_error = err
+                                );
+                                damage.unsaved = Some(err.to_string());
+                                pending_copy = Some(bytes.clone());
+                            }
+                        }
+                        saved
+                    }
+                };
+                (parsed, Some(bytes))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (Vec::new(), None),
+            Err(e) => return Err(e),
+        };
+        let seen_ids: Vec<String> = saved.iter().map(|s| s.id.clone()).collect();
+        db.remember_legacy_state(KEY_CONTAINERS, legacy_bytes.as_deref(), &seen_ids);
+        if db.is_writable() && pending_copy.is_none() {
+            let entries: Vec<(String, Vec<u8>)> = saved
+                .iter()
+                .filter_map(|s| serde_json::to_vec(s).ok().map(|b| (s.id.clone(), b)))
+                .collect();
+            if let Err(err) = db.migrate_containers(&entries, legacy_bytes.as_deref(), &seen_ids) {
+                crate::diag::error!(
+                    "migrating container records into state.db failed; continuing with in-memory records",
+                    file = db.path().display(),
+                    salvaged = salvaged_from_corrupt,
+                    error = err
+                );
+            }
+        }
+        saved
+    };
+
+    let (recovered_copies, pending_unreadable, _) = db.take_damage_state();
+    made.extend(recovered_copies);
+    damage.quarantined = pending_unreadable;
     damage.copies.extend(made);
-    Ok(Records { saved, damage, pending_copy, on_disk })
+    sort_corrupt_copies(&mut damage.copies);
+    Ok(Records { saved, damage, pending_copy })
 }
 
 /// A container's healthcheck while it has one: its `State.Health`, and
@@ -3146,27 +3389,27 @@ pub struct Engine {
     /// Layer digests currently being streamed over `COPY_PORT` (`LAYER_UNPACK`),
     /// preventing duplicate concurrent unpacks of the same digest (#1480).
     inflight_stream_digests: Mutex<std::collections::HashSet<String>>,
+    pub(crate) db: Arc<super::statedb::StateDb>,
     records: PathBuf,
-    /// Serialises writes of `containers.json`. Taken before the engine's
-    /// state lock, never while holding it.
+    /// Serialises writes of container records to `state.db`. Taken before the
+    /// engine's state lock, never while holding it.
     saving: Mutex<()>,
-    /// Wakes the thread that syncs `containers.json` to disk after a save
+    /// Wakes the thread that syncs `state.db` to disk after a save
     /// (`start_syncer`); none once `shutdown` has stopped it.
     syncer: Mutex<Option<Sender<()>>>,
-    /// Syncs of `containers.json` the syncer thread has made.
+    /// Handle of `kiri-sync`, joined on shutdown/detach/drop so `StateDb`
+    /// releases its lock cleanly before another `Engine::boot` on the same dir.
+    syncer_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Syncs of `state.db` the syncer thread has made.
     syncer_syncs: Arc<std::sync::atomic::AtomicU64>,
     /// Why the container list may be missing containers, found by `load`
     /// (or by a save that kept a copy later): what `docker info` warns
     /// about. While any of it holds nothing is deleted for not being in the
     /// list (see [`Damage`]).
     records_damage: Mutex<Damage>,
-    /// Length and hash of what is on disk as `containers.json` as far as
-    /// this engine knows (what it read at start, then what it wrote), kept
-    /// only while the list may be damaged: a save then keeps a file it did
-    /// not write as a copy before replacing it (`keep_foreign_copy`).
-    on_disk: Mutex<Option<(usize, u64)>>,
-    /// The damaged list's bytes while no copy of them could be kept: `save`
-    /// keeps them aside first, and replaces nothing until it could.
+    /// The damaged legacy `containers.json`'s bytes while no copy of them
+    /// could be kept: `save` keeps them aside first, and writes nothing until
+    /// it could.
     pending_copy: Mutex<Option<Vec<u8>>>,
     /// Monotonic counter incremented when a native build `Ports` releases its
     /// pinned blobs, so `prune_blobs` never deletes newly cached step layers
@@ -3294,7 +3537,7 @@ pub struct Engine {
 }
 
 struct VolumeSizesCache {
-    path: PathBuf,
+    db: Arc<super::statedb::StateDb>,
     generation: u64,
     measured_at: Option<std::time::Instant>,
     sizes: HashMap<String, u64>,
@@ -3309,27 +3552,59 @@ pub(super) struct VolumeSizesSnapshot {
 }
 
 impl VolumeSizesCache {
-    fn load(root: &std::path::Path, current: &[super::volumes::Volume]) -> VolumeSizesCache {
-        let path = root.join("volume-sizes.json");
-        let mut sizes: HashMap<String, u64> = match std::fs::read(&path) {
-            Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
-            Err(_) => HashMap::new(),
+    fn load_with_db(
+        root: &std::path::Path,
+        db: Arc<super::statedb::StateDb>,
+        current: &[super::volumes::Volume],
+    ) -> VolumeSizesCache {
+        let mut sizes: HashMap<String, u64> = if db.has_pending_corrupt_db() {
+            HashMap::new()
+        } else {
+            match db.is_migrated(super::statedb::KEY_VOLUME_SIZES) {
+                Ok(true) => db.load_volume_sizes().unwrap_or_default(),
+                Ok(false) => {
+                    let legacy = root.join("volume-sizes.json");
+                    let mut map: HashMap<String, u64> = match std::fs::read(&legacy) {
+                        Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
+                        Err(_) => HashMap::new(),
+                    };
+                    map.retain(|k, _| current.iter().any(|v| v.name == *k && v.options.is_empty()));
+                    if db.is_writable()
+                        && let Err(e) = db.migrate_volume_sizes(&map)
+                    {
+                        crate::diag::error!("migrating volume sizes failed", error = e);
+                    }
+                    map
+                }
+                Err(e) => {
+                    crate::diag::error!("reading volume sizes migration state failed", error = e);
+                    HashMap::new()
+                }
+            }
         };
+        let before = sizes.len();
         sizes.retain(|k, _| current.iter().any(|v| v.name == *k && v.options.is_empty()));
-        VolumeSizesCache {
-            path,
+        let cache = VolumeSizesCache {
+            db,
             generation: 0,
             measured_at: None,
             sizes,
             dirty: HashSet::new(),
+        };
+        if cache.sizes.len() != before && cache.db.is_writable() && cache.save() {
+            let _ = cache.db.sync();
         }
+        cache
     }
 
-    fn save(&self) {
-        if let Ok(json) = serde_json::to_vec(&self.sizes) {
-            let tmp = self.path.with_extension("json.tmp");
-            if let Err(e) = std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, &self.path)) {
+    /// Saves cached volume sizes to `state.db`. Returns `true` when a
+    /// non-durable commit was made and the caller should wake `kiri-sync`.
+    fn save(&self) -> bool {
+        match self.db.save_volume_sizes(&self.sizes) {
+            Ok(needs_syncer) => needs_syncer,
+            Err(e) => {
                 crate::diag::error!("saving volume sizes failed", error = e);
+                false
             }
         }
     }
@@ -3418,11 +3693,24 @@ impl Engine {
     /// Boots the guest, loads saved containers and restarts the ones whose
     /// restart policy says so.
     pub fn boot(store: Store) -> io::Result<Arc<Engine>> {
+        Self::boot_inner(store, stopped_marker().is_some_and(|f| f.exists()))
+    }
+
+    /// Boots an engine in tests with `stopped = true` BEFORE loading container
+    /// records so `unless-stopped`/`always` fixtures can never boot a real VM
+    /// or touch a real guest disk.
+    #[cfg(test)]
+    pub(super) fn boot_stopped(store: Store) -> io::Result<Arc<Engine>> {
+        Self::boot_inner(store, true)
+    }
+
+    fn boot_inner(store: Store, start_stopped: bool) -> io::Result<Arc<Engine>> {
         let records = store.root().join("containers.json");
         let ceiling = memory_ceiling();
-        let networks = Mutex::new(Networks::load(store.root())?);
-        let loaded_volumes = super::volumes::Volumes::load(store.root())?;
-        let volume_sizes_cache = Mutex::new(VolumeSizesCache::load(store.root(), loaded_volumes.all()));
+        let (db, db_outcome) = super::statedb::StateDb::open_for_boot(store.root())?;
+        let networks = Mutex::new(Networks::load_with_db(store.root(), db.clone())?);
+        let loaded_volumes = super::volumes::Volumes::load_with_db(store.root(), db.clone())?;
+        let volume_sizes_cache = Mutex::new(VolumeSizesCache::load_with_db(store.root(), db.clone(), loaded_volumes.all()));
         let volumes = Mutex::new(loaded_volumes);
         let plugins = crate::plugins::Plugins::load(store.root().join("plugins"));
         let meta = Arc::new(super::meta::Meta::open(store.root())?);
@@ -3456,7 +3744,7 @@ impl Engine {
             last_activity: std::sync::atomic::AtomicU64::new(now_secs()),
             awake_holds: std::sync::atomic::AtomicUsize::new(0),
             sleeping: std::sync::atomic::AtomicBool::new(false),
-            stopped: std::sync::atomic::AtomicBool::new(stopped_marker().is_some_and(|f| f.exists())),
+            stopped: std::sync::atomic::AtomicBool::new(start_stopped),
             networks,
             store,
             state: Mutex::default(),
@@ -3464,12 +3752,13 @@ impl Engine {
             layers: Mutex::new(()),
             active_stream_unpacks: std::sync::atomic::AtomicUsize::new(0),
             inflight_stream_digests: Mutex::default(),
+            db,
             records,
             saving: Mutex::new(()),
             records_damage: Mutex::new(Damage::default()),
             pending_copy: Mutex::new(None),
-            on_disk: Mutex::new(None),
             syncer: Mutex::new(None),
+            syncer_thread: Mutex::new(None),
             syncer_syncs: Arc::default(),
             forge_epoch: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -3546,7 +3835,7 @@ impl Engine {
         }));
         engine.plugins.set_bridge(Arc::new(crate::plugins::api::DaemonBridge(Arc::downgrade(&engine))));
         engine.start_syncer();
-        engine.load()?;
+        engine.load(db_outcome)?;
         *engine.retained_layers_known.lock().unwrap_or_else(|e| e.into_inner()) =
             engine.retained_layers().map(|v| v.into_iter().collect());
         engine.start_balloon();
@@ -3586,8 +3875,27 @@ impl Engine {
         });
     }
 
+    /// Pulls any `state.db.corrupt-*` copies produced by deferred recovery or
+    /// unreadable-row export into `records_damage` atomically under one
+    /// `StateDb` lock so concurrent flushes cannot create a gap in deletion
+    /// protection.
+    fn sync_recovered_damage(&self) {
+        let no_pending_legacy = self.pending_copy.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        let mut damage = self.records_damage.lock().unwrap_or_else(|e| e.into_inner());
+        let (recovered, pending_unreadable, pending_corrupt_db) = self.db.take_damage_state();
+        if !recovered.is_empty() {
+            damage.copies.extend(recovered);
+            sort_corrupt_copies(&mut damage.copies);
+            if !pending_corrupt_db && no_pending_legacy {
+                damage.unsaved = None;
+            }
+        }
+        damage.quarantined = pending_unreadable;
+    }
+
     /// Why the container list may be missing containers, for `docker info`.
     pub fn records_damage(&self) -> Vec<String> {
+        self.sync_recovered_damage();
         self.records_damage.lock().unwrap_or_else(|e| e.into_inner()).message(&self.records).into_iter().collect()
     }
 
@@ -3730,6 +4038,7 @@ impl Engine {
 
     /// Whether nothing is deleted for not being in the container list.
     fn keeps_everything(&self) -> bool {
+        self.sync_recovered_damage();
         self.records_damage.lock().unwrap_or_else(|e| e.into_inner()).any()
     }
 
@@ -3740,6 +4049,7 @@ impl Engine {
     /// the text is true for the request it answers; the rest is the
     /// `docker info` message. A forced removal is the person's call.
     pub fn refusal(&self, what: &str) -> Option<String> {
+        self.sync_recovered_damage();
         let m = self.records_damage.lock().unwrap_or_else(|e| e.into_inner()).message(&self.records)?;
         Some(format!("{what}. {m}"))
     }
@@ -4781,11 +5091,12 @@ impl Engine {
     /// exited, without the exits. Ends when the containers have started, when
     /// Start took them, or when Kiri is stopped (then Start starts them).
     fn retry_held(&self) {
-        let Some(me) = self.me.get().and_then(Weak::upgrade) else { return };
+        let Some(me) = self.me.get().cloned() else { return };
         std::thread::spawn(move || {
             let mut delay = Duration::from_secs(10);
             loop {
                 std::thread::sleep(delay);
+                let Some(me) = me.upgrade() else { return };
                 let none = me.held_restarts.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
                 if none || me.is_stopped() || SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
                     return;
@@ -5017,7 +5328,11 @@ impl Engine {
         c.measured_at = Some(std::time::Instant::now());
         c.sizes = next;
         c.dirty.clear();
-        c.save();
+        let needs_sync = c.save();
+        drop(c);
+        if needs_sync {
+            self.wake_syncer();
+        }
     }
 
     /// Initializes a newly created local volume's persisted size to `0` (unless
@@ -5028,9 +5343,15 @@ impl Engine {
         c.generation = c.generation.wrapping_add(1);
         c.measured_at = None;
         c.dirty.remove(&v.name);
-        if v.options.is_empty() {
+        let needs_sync = if v.options.is_empty() {
             c.sizes.entry(v.name.clone()).or_insert(0);
-            c.save();
+            c.save()
+        } else {
+            false
+        };
+        drop(c);
+        if needs_sync {
+            self.wake_syncer();
         }
     }
 
@@ -5040,8 +5361,10 @@ impl Engine {
         c.generation = c.generation.wrapping_add(1);
         c.measured_at = None;
         c.dirty.remove(name);
-        if c.sizes.remove(name).is_some() {
-            c.save();
+        let needs_sync = if c.sizes.remove(name).is_some() { c.save() } else { false };
+        drop(c);
+        if needs_sync {
+            self.wake_syncer();
         }
     }
 
@@ -5085,7 +5408,11 @@ impl Engine {
         c.measured_at = Some(at);
         c.sizes = next;
         c.dirty.clear();
-        c.save();
+        let needs_sync = c.save();
+        drop(c);
+        if needs_sync {
+            self.wake_syncer();
+        }
     }
 
     #[cfg(test)]
@@ -5181,12 +5508,11 @@ impl Engine {
 
     /// Restores saved containers. Ones that were running when the daemon
     /// stopped are recorded as exited, as Docker does without live restore.
-    fn load(&self) -> io::Result<()> {
-        let records = read_records(&self.records)?;
+    fn load(&self, db_outcome: super::statedb::OpenOutcome) -> io::Result<()> {
+        let records = read_records(&self.records, &self.db, db_outcome)?;
         let keep_everything = records.damage.any();
         *self.records_damage.lock().unwrap_or_else(|e| e.into_inner()) = records.damage;
         *self.pending_copy.lock().unwrap_or_else(|e| e.into_inner()) = records.pending_copy;
-        *self.on_disk.lock().unwrap_or_else(|e| e.into_inner()) = records.on_disk.filter(|_| keep_everything);
         let saved = records.saved;
         let now = SystemTime::now();
         let mut restart = Vec::new();
@@ -5288,7 +5614,7 @@ impl Engine {
         Ok(())
     }
 
-    /// Writes `containers.json`. `--rm` containers are left out.
+    /// Writes container records to `state.db`. `--rm` containers are left out.
     fn save(&self) {
         // Taken before the snapshot, so saves land in the order their
         // snapshots were taken: two saves racing could otherwise write an
@@ -5297,31 +5623,33 @@ impl Engine {
         if !self.keep_damaged_copy() {
             return;
         }
-        let watching = self.keeps_everything();
-        if watching && !self.keep_foreign_copy() {
-            return;
-        }
-        let json = {
+        let entries: Vec<(String, Vec<u8>)> = {
             let st = self.lock();
-            let saved: Vec<SavedRef<'_>> = st
-                .containers
+            st.containers
                 .values()
                 .filter(|c| !c.spec.auto_remove && c.spec.owner.is_none())
-                .map(|c| SavedRef::from_container(c, st.health.get(&c.id).map(|h| &h.health)))
-                .collect();
-            serde_json::to_vec(&saved)
+                .filter_map(|c| {
+                    let saved = SavedRef::from_container(c, st.health.get(&c.id).map(|h| &h.health));
+                    serde_json::to_vec(&saved).ok().map(|b| (c.id.clone(), b))
+                })
+                .collect()
         };
-        let Ok(json) = json else { return };
-        if let Err(e) = kiri_image::jsonfile::replace(&self.records, &json, kiri_image::jsonfile::Durable::Later) {
-            crate::diag::error!("saving containers failed", error = e);
-            return;
+        let has_syncer = self.syncer.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        let needs_syncer = match self.db.save_containers(&entries, !has_syncer) {
+            Ok(needs) => needs,
+            Err(e) => {
+                crate::diag::error!("saving containers failed", error = e);
+                return;
+            }
+        };
+        if needs_syncer {
+            self.wake_syncer();
         }
-        if watching {
-            *self.on_disk.lock().unwrap_or_else(|e| e.into_inner()) = Some(fingerprint(&json));
-        }
-        // The file is complete and current now; making it durable (an fsync,
-        // about 5 ms on a Mac's disk) is left to the syncer, so container
-        // starts and stops never wait for the disk.
+    }
+
+    /// Wakes `kiri-sync` after a `Durability::None` commit, or flushes inline
+    /// if the syncer thread is not running.
+    fn wake_syncer(&self) {
         let syncer = self.syncer.lock().unwrap_or_else(|e| e.into_inner());
         if syncer.as_ref().is_none_or(|tx| tx.send(()).is_err()) {
             drop(syncer);
@@ -5329,11 +5657,30 @@ impl Engine {
         }
     }
 
-    /// Before a save replaces a damaged list no copy of which could be kept
-    /// at the start, keeps it now. False while it still cannot: the save
-    /// then writes nothing, as replacing the file would lose the list.
+    /// Before a save writes after a damaged legacy `containers.json` or
+    /// damaged `state.db` whose copy could not be kept at boot, keeps that
+    /// copy now. False while it still cannot: the save then writes nothing.
     /// Called with the save lock held.
     fn keep_damaged_copy(&self) -> bool {
+        self.sync_recovered_damage();
+        if self.db.has_pending_corrupt_db() {
+            match self.db.retry_corrupt_recovery() {
+                Ok(Some(copy)) => {
+                    crate::diag::warn!("kept a copy of the damaged state.db", copy = copy.display());
+                    self.sync_recovered_damage();
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.records_damage.lock().unwrap_or_else(|e| e.into_inner()).unsaved = Some(e.to_string());
+                    crate::diag::error!(
+                        "container records not saved: the damaged state.db could not be kept aside",
+                        file = self.db.path().display(),
+                        error = e
+                    );
+                    return false;
+                }
+            }
+        }
         let mut pending = self.pending_copy.lock().unwrap_or_else(|e| e.into_inner());
         let Some(bytes) = pending.as_ref() else { return true };
         match kiri_image::jsonfile::keep_copy(&self.records, bytes) {
@@ -5342,7 +5689,7 @@ impl Engine {
                 let mut damage = self.records_damage.lock().unwrap_or_else(|e| e.into_inner());
                 damage.unsaved = None;
                 damage.copies.push(copy);
-                *self.on_disk.lock().unwrap_or_else(|e| e.into_inner()) = Some(fingerprint(bytes));
+                sort_corrupt_copies(&mut damage.copies);
                 *pending = None;
                 true
             }
@@ -5354,49 +5701,33 @@ impl Engine {
         }
     }
 
-    /// While the list may be damaged, a `containers.json` this engine did
-    /// not write (a person put a list back while it ran) is kept as a copy
-    /// before the save replaces it, so its content is never lost and the
-    /// next start still keeps everything. Called with the save lock held.
-    /// False when it could not be kept: the save then writes nothing.
-    fn keep_foreign_copy(&self) -> bool {
-        let Ok(bytes) = std::fs::read(&self.records) else { return true };
-        let on_disk = self.on_disk.lock().unwrap_or_else(|e| e.into_inner());
-        if *on_disk == Some(fingerprint(&bytes)) {
-            return true;
-        }
-        match kiri_image::jsonfile::keep_copy(&self.records, &bytes) {
-            Ok(copy) => {
-                crate::diag::warn!("the container list was changed outside Kiri: kept it as a copy before saving", copy = copy.display());
-                self.records_damage.lock().unwrap_or_else(|e| e.into_inner()).copies.push(copy);
-                true
-            }
-            Err(e) => {
-                crate::diag::error!("container records not saved: the list was changed outside Kiri and no copy of it could be kept", file = self.records.display(), error = e);
-                false
-            }
-        }
-    }
-
-    /// Syncs `containers.json` to disk.
+    /// Syncs `state.db` to disk.
     fn sync_records(&self) {
-        if let Err(e) = kiri_image::jsonfile::sync(&self.records) {
+        if let Err(e) = self.db.sync() {
             crate::diag::error!("syncing containers to disk failed", error = e);
         }
     }
 
-    /// The thread that syncs `containers.json` after saves. It waits for a
-    /// quiet moment, `SYNC_QUIET` with no save, but no longer than
-    /// `SYNC_AT_MOST` while saves keep coming: on a Mac's disk a save made
-    /// while a sync runs waits for it, so syncing between saves of a burst
-    /// would slow every one of them. One sync covers every save made before
-    /// it starts. It ends when `shutdown` drops the sender (or the engine
-    /// goes), and `shutdown` then syncs one last time itself.
+    /// Stops and joins the background syncer thread so it releases `StateDb`.
+    fn stop_syncer(&self) {
+        self.syncer.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(h) = self.syncer_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = h.join();
+        }
+    }
+
+    /// The thread that syncs `state.db` after saves. It waits for a quiet
+    /// moment, `SYNC_QUIET` with no save, but no longer than `SYNC_AT_MOST`
+    /// while saves keep coming: on a Mac's disk a save made while a sync runs
+    /// waits for it, so syncing between saves of a burst would slow every one
+    /// of them. One sync covers every save made before it starts. It ends when
+    /// `shutdown` drops the sender (or the engine goes), and `shutdown` then
+    /// syncs one last time itself.
     fn start_syncer(&self) {
         const SYNC_QUIET: Duration = Duration::from_millis(100);
         const SYNC_AT_MOST: Duration = Duration::from_secs(1);
         let (tx, rx) = mpsc::channel::<()>();
-        let path = self.records.clone();
+        let db = self.db.clone();
         let syncs = self.syncer_syncs.clone();
         let spawned = std::thread::Builder::new().name("kiri-sync".into()).spawn(move || {
             while rx.recv().is_ok() {
@@ -5407,15 +5738,19 @@ impl Engine {
                         break;
                     }
                 }
-                if let Err(e) = kiri_image::jsonfile::sync(&path) {
-                    crate::diag::error!("syncing containers to disk failed", error = e);
+                match db.sync() {
+                    Ok(true) => {
+                        syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Ok(false) => {}
+                    Err(e) => crate::diag::error!("syncing containers to disk failed", error = e),
                 }
-                syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         });
         // Without the thread, save() syncs on the caller's thread.
-        if spawned.is_ok() {
+        if let Ok(handle) = spawned {
             *self.syncer.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+            *self.syncer_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
         }
     }
 
@@ -10864,11 +11199,12 @@ impl Engine {
                 crate::diag::warn!("the VM did not power off in 10 s; stopped it");
             }
         }
-        // The syncer stops; the last saves are synced here, and any save
-        // after this syncs on its own thread.
-        self.syncer.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // Stop the syncer, flush all pending writes, and mark `state.db`
+        // permanently closed so late saves after shutdown cannot reopen it.
+        self.stop_syncer();
         let _one_writer = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         self.sync_records();
+        self.db.close();
     }
 
     /// Node-mode clean daemon stop (`systemctl stop`/`restart`, design.md K12,
@@ -10908,9 +11244,17 @@ impl Engine {
                 k.close();
             }
         }
-        self.syncer.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.stop_syncer();
         let _one_writer = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         self.sync_records();
+        self.db.close();
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.stop_syncer();
+        self.db.close();
     }
 }
 
@@ -13428,7 +13772,13 @@ mod vm_recovery_tests {
         let mut expected = vec![ids["always-live"].clone(), ids["unless-live"].clone()];
         expected.sort();
         assert_eq!(wanted, expected);
-        let saved: Vec<Saved> = serde_json::from_slice(&std::fs::read(&engine.records).unwrap()).unwrap();
+        let saved: Vec<Saved> = engine
+            .db
+            .read_containers_snapshot()
+            .unwrap()
+            .into_iter()
+            .map(|(_, b)| serde_json::from_slice(&b).unwrap())
+            .collect();
         let live = saved.iter().find(|c| c.name == "always-live").unwrap();
         assert_eq!(live.status, Status::Exited);
         assert_eq!(live.exit_code, 255);
@@ -13960,11 +14310,24 @@ mod start_exit_tests {
 }
 
 /// An engine that never boots a VM, for tests outside this file.
+/// Retries briefly on `Database already open` so tests that drop an `Engine`
+/// and immediately reboot on the same directory never flake if a background
+/// thread (`kiri-sleeper`/`kiri-clock`) briefly holds an upgraded `Arc`.
 #[cfg(test)]
 pub fn boot_without_vm(root: &std::path::Path) -> Arc<Engine> {
-    let engine = Engine::boot(Store::open(root).unwrap()).unwrap();
-    engine.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
-    engine
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match Engine::boot_stopped(Store::open(root).unwrap()) {
+            Ok(engine) => return engine,
+            Err(e)
+                if e.to_string().contains("Database already open")
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("boot_without_vm failed: {e}"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -14027,10 +14390,19 @@ mod records_tests {
     }
 
     fn boot(root: &Path) -> Arc<Engine> {
-        let engine = Engine::boot(Store::open(root).unwrap()).unwrap();
-        // Nothing here may boot a real VM.
-        engine.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
-        engine
+        // Set `stopped = true` before loading records so `unless-stopped` or
+        // `always` fixtures can never attempt to boot a real VM or touch a
+        // real guest disk.
+        Engine::boot_stopped(Store::open(root).unwrap()).unwrap()
+    }
+
+    /// Deterministically flushes and closes `state.db` before dropping `Engine`
+    /// so tests that immediately reboot on the same directory never race a
+    /// background thread (`kiri-sleeper`/`kiri-clock`) briefly holding an `Arc`.
+    fn close_and_drop(engine: Arc<Engine>) {
+        engine.stop_syncer();
+        engine.db.close();
+        drop(engine);
     }
 
     fn listed(engine: &Engine) -> Vec<String> {
@@ -14039,9 +14411,10 @@ mod records_tests {
         ids
     }
 
-    /// A store with three stopped containers, each with a log folder, and a
-    /// log folder no record names. Returns the root, the ids in the file's
-    /// order and the good file's bytes.
+    /// A store with three stopped containers in legacy `containers.json`
+    /// format (no `state.db` yet), each with a log folder, and a log folder no
+    /// record names. Returns the root, the ids in the file's order and the
+    /// good legacy `containers.json` bytes.
     fn fixture(name: &str) -> (PathBuf, Vec<String>, Vec<u8>) {
         let root = std::env::temp_dir().join(format!("kiri-records-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -14056,9 +14429,17 @@ mod records_tests {
             engine.lock().containers.get_mut(&id).unwrap().status = Status::Exited;
         }
         engine.save();
-        drop(engine);
-        let bytes = std::fs::read(root.join("containers.json")).unwrap();
-        let saved: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+        let saved: Vec<serde_json::Value> = engine
+            .db
+            .read_containers_snapshot()
+            .unwrap()
+            .into_iter()
+            .map(|(_, b)| serde_json::from_slice(&b).unwrap())
+            .collect();
+        close_and_drop(engine);
+        let _ = std::fs::remove_file(root.join(super::super::statedb::FILE_NAME));
+        let bytes = serde_json::to_vec(&saved).unwrap();
+        std::fs::write(root.join("containers.json"), &bytes).unwrap();
         let ids: Vec<String> = saved.iter().map(|s| s["id"].as_str().unwrap().to_owned()).collect();
         for id in ids.iter().map(String::as_str).chain(["orphan"]) {
             let d = super::super::logfile::dir(&root, id);
@@ -14100,9 +14481,14 @@ mod records_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    fn names_on_disk(root: &Path) -> Vec<String> {
-        let saved: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(root.join("containers.json")).unwrap()).unwrap();
-        let mut names: Vec<String> = saved.iter().map(|s| s["name"].as_str().unwrap().to_owned()).collect();
+    fn names_on_disk(engine: &Engine) -> Vec<String> {
+        let mut names: Vec<String> = engine
+            .db
+            .read_containers_snapshot()
+            .unwrap()
+            .into_iter()
+            .map(|(_, b)| serde_json::from_slice::<serde_json::Value>(&b).unwrap()["name"].as_str().unwrap().to_owned())
+            .collect();
         names.sort();
         names
     }
@@ -14153,10 +14539,10 @@ mod records_tests {
         }
     }
 
-    /// Damage, start, a person moves another list
-    /// onto containers.json while the engine runs, a save happens, the
-    /// engine starts again. The person's file is kept as a copy, everything
-    /// is still kept, and nothing is swept.
+    /// Legacy `containers.json` is never overwritten or renamed by saves (so a
+    /// person putting a file there never loses it), and a damaged `state.db` is
+    /// copied aside as `state.db.corrupt-*`, keeping everything on disk across
+    /// restarts until the copy is removed.
     #[test]
     fn a_list_put_back_while_the_engine_runs_is_kept_as_a_copy() {
         let (root, ids, good) = fixture("putback");
@@ -14165,23 +14551,27 @@ mod records_tests {
         let engine = boot(&root);
         assert!(engine.keeps_everything());
         assert_eq!(kiri_image::jsonfile::kept_copies(&file).unwrap().len(), 1);
-        // Put back by hand: written beside it, moved over it.
+        // Put back by hand: legacy containers.json is never touched by saves.
         let theirs = root.join("theirs.json");
         std::fs::write(&theirs, &good).unwrap();
         std::fs::rename(&theirs, &file).unwrap();
         engine.save();
-        let copies = kiri_image::jsonfile::kept_copies(&file).unwrap();
-        assert_eq!(copies.len(), 2, "the file put back is kept as a copy");
-        assert!(copies.iter().any(|c| std::fs::read(c).unwrap() == good), "with its content");
-        // A save of the engine's own file keeps nothing more.
-        engine.save();
-        assert_eq!(kiri_image::jsonfile::kept_copies(&file).unwrap().len(), 2);
-        drop(engine);
+        assert_eq!(std::fs::read(&file).unwrap(), good, "legacy file put back by hand is never overwritten");
+        close_and_drop(engine);
+
+        // Corrupting state.db itself keeps a `state.db.corrupt-*` copy and
+        // preserves every log folder across restarts.
+        let db_file = root.join(super::super::statedb::FILE_NAME);
+        let orig_db = std::fs::read(&db_file).unwrap();
+        std::fs::write(&db_file, &orig_db[..orig_db.len().min(64)]).unwrap();
         let engine = boot(&root);
         assert!(engine.keeps_everything());
+        let db_copies = kiri_image::jsonfile::kept_copies(&db_file).unwrap();
+        assert_eq!(db_copies.len(), 1, "damaged state.db kept aside");
+        assert!(engine.records_damage().iter().any(|w| w.contains("state.db.corrupt-")), "{:?}", engine.records_damage());
         assert!(logs_kept(&root, &ids), "nothing swept at the next start");
         assert_eq!(engine.guest_keeps(), None);
-        drop(engine);
+        close_and_drop(engine);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -14194,11 +14584,12 @@ mod records_tests {
         let mut want = ids.clone();
         want.sort();
         assert_eq!(keep, want);
-        drop(engine);
+        close_and_drop(engine);
+        let _ = std::fs::remove_file(root.join(super::super::statedb::FILE_NAME));
         std::fs::write(root.join("containers.json"), &good[..good.len() / 2]).unwrap();
         let engine = boot(&root);
         assert_eq!(engine.guest_keeps(), None, "a damaged list: the guest keeps every folder and layer");
-        drop(engine);
+        close_and_drop(engine);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -14250,13 +14641,14 @@ mod records_tests {
         // (b) a good list, but no way to look for copies: damage.
         let engine = boot(&root);
         assert!(engine.keeps_everything(), "an unlistable folder counts as damage");
-        drop(engine);
-        // (a) a damaged list moved aside at this very start.
+        close_and_drop(engine);
+        // (a) a damaged legacy list moved aside at this very start.
+        let _ = std::fs::remove_file(root.join(super::super::statedb::FILE_NAME));
         std::fs::write(&file, &good[..10]).unwrap();
         let engine = boot(&root);
         assert!(engine.keeps_everything());
         assert!(engine.records_damage().iter().any(|w| w.contains("containers.json.corrupt-")), "{:?}", engine.records_damage());
-        drop(engine);
+        close_and_drop(engine);
         mode(0o755);
         assert!(logs_kept(&root, &ids));
         let _ = std::fs::remove_dir_all(root);
@@ -14293,14 +14685,14 @@ mod records_tests {
         let copies = kiri_image::jsonfile::kept_copies(&file).unwrap();
         assert_eq!(copies.len(), 1);
         assert_eq!(std::fs::read(&copies[0]).unwrap(), damaged, "the copy holds the damaged list");
-        assert_eq!(names_on_disk(&root), ["renamed"], "then the list is written");
+        assert_eq!(names_on_disk(&engine), ["renamed"], "then the list is written");
         assert!(engine.records_damage().iter().any(|w| w.contains(&*copies[0].to_string_lossy())));
         assert!(logs_kept(&root, &ids));
         drop(engine);
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// The list on disk is current as soon as save returns, with the sync
+    /// The list in `state.db` is current as soon as save returns, with the sync
     /// left to the syncer thread, and also once that thread is gone (as
     /// after shutdown, which is not called here: it ends every engine in
     /// the process).
@@ -14308,18 +14700,14 @@ mod records_tests {
     fn saves_are_current_at_once_with_or_without_the_syncer() {
         let (root, ids, _) = fixture("syncer");
         let engine = boot(&root);
-        let names = || -> Vec<String> {
-            let saved: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(root.join("containers.json")).unwrap()).unwrap();
-            saved.iter().map(|s| s["name"].as_str().unwrap().to_owned()).collect()
-        };
         assert!(engine.syncer.lock().unwrap().is_some(), "the syncer runs");
         engine.lock().containers.get_mut(&ids[0]).unwrap().name = "renamed".into();
         engine.save();
-        assert!(names().contains(&"renamed".to_owned()));
-        engine.syncer.lock().unwrap().take();
+        assert!(names_on_disk(&engine).contains(&"renamed".to_owned()));
+        engine.stop_syncer();
         engine.lock().containers.get_mut(&ids[0]).unwrap().name = "after".into();
         engine.save();
-        assert!(names().contains(&"after".to_owned()));
+        assert!(names_on_disk(&engine).contains(&"after".to_owned()));
         drop(engine);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -14329,6 +14717,7 @@ mod records_tests {
         let (root, ids, good) = fixture("damaged");
         let ends = record_ends(&good);
         let file = root.join("containers.json");
+        let db_file = root.join(super::super::statedb::FILE_NAME);
         // (bytes, how many records can still be read)
         let cases: Vec<(Vec<u8>, usize)> = vec![
             (Vec::new(), 0),
@@ -14341,6 +14730,7 @@ mod records_tests {
             (b"\0\0\0garbage".to_vec(), 0),
         ];
         for (bytes, recovered) in cases {
+            let _ = std::fs::remove_file(&db_file);
             std::fs::write(&file, &bytes).unwrap();
             let engine = boot(&root);
             let copies = kiri_image::jsonfile::kept_copies(&file).unwrap();
@@ -14353,25 +14743,1048 @@ mod records_tests {
             let damage = engine.records_damage();
             assert!(damage.iter().any(|w| w.contains(&*copies[0].to_string_lossy())), "{damage:?}");
             assert!(logs_kept(&root, &ids), "no log folder is deleted");
-            // What was recovered is written back, readable.
-            let rewritten: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-            assert_eq!(rewritten.len(), recovered);
-            drop(engine);
+            // What was recovered is persisted in `state.db`, readable.
+            let persisted = engine.db.read_containers_snapshot().unwrap();
+            assert_eq!(persisted.len(), recovered);
+            close_and_drop(engine);
 
-            // The next start reads a good, shorter list: still nothing goes,
+            // The next start reads the recovered `state.db`: still nothing goes,
             // since the copy says containers may be missing from it.
             let engine = boot(&root);
             assert!(engine.keeps_everything());
             assert!(logs_kept(&root, &ids), "no log folder is deleted at the next clean start");
-            drop(engine);
+            close_and_drop(engine);
             std::fs::remove_file(&copies[0]).unwrap();
         }
         // With the copies removed, the engine tidies up again.
+        let _ = std::fs::remove_file(&db_file);
         std::fs::write(&file, &good).unwrap();
         let engine = boot(&root);
         assert!(!engine.keeps_everything());
         assert!(!super::super::logfile::dir(&root, "orphan").exists());
-        drop(engine);
+        close_and_drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Full upgrade migration at scale: 200 containers, 200 volumes, 200 cached
+    /// volume sizes (plus 10 stale entries), 100 user networks (IPv4, IPv6,
+    /// internal, no-ICC), and 50 images migrate cleanly into `state.db` without
+    /// modifying or renaming any legacy `.json` file, and subsequent live
+    /// mutations survive restart with zero `.json` writes.
+    #[test]
+    fn migrates_hundreds_of_containers_volumes_networks_sizes_and_images_without_touching_legacy_json() {
+        let root = std::env::temp_dir().join(format!("kiri-migrate-scale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Seed 50 images in the image store (`images.json`).
+        let store = Store::open(&root).unwrap();
+        for i in 0..50usize {
+            let img = Image {
+                mirror: None,
+                name: format!("mig/img-{i:03}:v1"),
+                digest: format!("sha256:{i:064x}"),
+                index_digest: None,
+                config_digest: format!("sha256:{:064x}", 1000 + i),
+                layers: Vec::new(),
+                size: (i as u64 + 1) * 1024,
+                platform: "linux/arm64".into(),
+                created: "2026-12-24T00:00:00Z".into(),
+                pulled_at: 1_700_000_000 + i as u64,
+                config: Default::default(),
+            };
+            store.put_image(img).unwrap();
+        }
+        drop(store);
+
+        // 2. Build realistic legacy v0.3.4 JSON state files directly on disk.
+        let mut legacy_networks = Vec::with_capacity(100);
+        for i in 0..100usize {
+            let third = (i + 1) as u8;
+            let subnet = [10, 200, third, 0];
+            let gateway = [10, 200, third, 1];
+            let v6 = (i % 3 == 0).then(|| serde_json::json!({
+                "subnet": [0xfd, 0x00, 0x12, 0x34, 0, 0, 0, third, 0, 0, 0, 0, 0, 0, 0, 0],
+                "prefix": 64,
+                "gateway": [0xfd, 0x00, 0x12, 0x34, 0, 0, 0, third, 0, 0, 0, 0, 0, 0, 0, 1],
+                "user_subnet": true,
+            }));
+            let mut options = serde_json::Map::new();
+            if i % 5 == 0 {
+                options.insert("com.docker.network.bridge.enable_icc".into(), serde_json::json!("false"));
+            }
+            legacy_networks.push(serde_json::json!({
+                "id": format!("{:064x}", 10_000 + i),
+                "name": format!("mig-net-{i:03}"),
+                "driver": "bridge",
+                "bridge": format!("kiri-m{i:03}"),
+                "subnet": subnet,
+                "prefix": 24,
+                "gateway": gateway,
+                "user_subnet": true,
+                "created_ns": 1_700_000_000_000_000_000u64 + i as u64,
+                "labels": {"wave": format!("net-{i}")},
+                "options": options,
+                "internal": i % 4 == 0,
+                "v6": v6,
+            }));
+        }
+        let networks_bytes = serde_json::to_vec(&legacy_networks).unwrap();
+        std::fs::write(root.join("networks.json"), &networks_bytes).unwrap();
+
+        let mut legacy_volumes = Vec::with_capacity(200);
+        let mut legacy_sizes = HashMap::new();
+        for i in 0..200usize {
+            let name = format!("mig-vol-{i:03}");
+            let mut options = serde_json::Map::new();
+            if i >= 180 {
+                options.insert("type".into(), serde_json::json!("tmpfs"));
+                options.insert("device".into(), serde_json::json!("tmpfs"));
+            } else {
+                legacy_sizes.insert(name.clone(), (i as u64 + 1) * 65_536);
+            }
+            legacy_volumes.push(serde_json::json!({
+                "name": name,
+                "created_ns": 1_700_000_000_000_000_000u64 + i as u64,
+                "labels": {"idx": format!("{i}")},
+                "anonymous": i % 7 == 0,
+                "options": options,
+            }));
+        }
+        // Add 10 stale size entries whose volumes no longer exist.
+        for i in 0..10usize {
+            legacy_sizes.insert(format!("ghost-vol-{i}"), 999_999);
+        }
+        let volumes_bytes = serde_json::to_vec(&legacy_volumes).unwrap();
+        let sizes_bytes = serde_json::to_vec(&legacy_sizes).unwrap();
+        std::fs::write(root.join("volumes.json"), &volumes_bytes).unwrap();
+        std::fs::write(root.join("volume-sizes.json"), &sizes_bytes).unwrap();
+
+        let mut legacy_containers = Vec::with_capacity(200);
+        for i in 0..200usize {
+            let id = format!("{:064x}", 50_000 + i);
+            let net_name = format!("mig-net-{:03}", i % 100);
+            let vol_name = format!("mig-vol-{:03}", i % 180);
+            let status = match i % 3 {
+                0 => "created",
+                1 => "exited",
+                _ => "running",
+            };
+            legacy_containers.push(serde_json::json!({
+                "id": id,
+                "name": format!("mig-ctr-{i:03}"),
+                "spec": {
+                    "image": format!("mig/img-{:03}:v1", i % 50),
+                    "image_id": format!("sha256:{:064x}", 1000 + (i % 50)),
+                    "entrypoint": [],
+                    "cmd": ["sleep", "60"],
+                    "env": [format!("IDX={i}")],
+                    "cwd": "/",
+                    "user": "",
+                    "auto_remove": false,
+                    "network_mode": net_name,
+                    "labels": {"group": format!("g{}", i % 10)},
+                    "volumes": [vol_name],
+                    "mounts": [format!("/var/lib/kiri/volumes/{vol_name}/_data\t/data\t")],
+                    "restart": {"name": if i % 10 == 0 && status != "running" { "unless-stopped" } else { "no" }, "max_retries": 0}
+                },
+                "layers": [],
+                "created_ns": 1_700_000_000_000_000_000u64 + i as u64,
+                "status": status,
+                "started_ns": if status == "created" { serde_json::Value::Null } else { serde_json::json!(1_700_000_001_000_000_000u64) },
+                "finished_ns": if status == "exited" { serde_json::json!(1_700_000_002_000_000_000u64) } else { serde_json::Value::Null },
+                "exit_code": if status == "exited" { (i % 17) as i32 } else { 0 },
+                "stopped_by_user": status == "exited",
+                "restart_count": (i % 4) as u32,
+            }));
+            let log_dir = super::super::logfile::dir(&root, &format!("{:064x}", 50_000 + i));
+            std::fs::create_dir_all(&log_dir).unwrap();
+            std::fs::write(log_dir.join("log"), format!("log-{i}\n")).unwrap();
+        }
+        let containers_bytes = serde_json::to_vec(&legacy_containers).unwrap();
+        std::fs::write(root.join("containers.json"), &containers_bytes).unwrap();
+
+        // 3. Boot on the new `redb` engine -> migrates everything atomically.
+        let engine = boot(&root);
+        assert_eq!(engine.boot_attempts.load(std::sync::atomic::Ordering::SeqCst), 0, "tests must never boot a real VM");
+        assert!(root.join(super::super::statedb::FILE_NAME).is_file(), "state.db created");
+        assert!(!engine.keeps_everything(), "clean migration has no damage");
+        assert_eq!(engine.lock().containers.len(), 200, "all 200 containers migrated");
+        assert_eq!(engine.volumes.lock().unwrap().all().len(), 200, "all 200 volumes migrated");
+        assert_eq!(engine.lock_networks().all().len(), 103, "100 user networks + 3 builtins");
+        assert_eq!(engine.store.images().unwrap().len(), 50, "all 50 images preserved");
+
+        let persisted_sizes = engine.db.read_volume_sizes_snapshot().unwrap();
+        assert_eq!(persisted_sizes.len(), 180, "180 local volume sizes migrated and 10 stale entries pruned");
+        for i in 0..180usize {
+            assert_eq!(persisted_sizes.get(&format!("mig-vol-{i:03}")), Some(&((i as u64 + 1) * 65_536)));
+        }
+        for i in 0..10usize {
+            assert!(!persisted_sizes.contains_key(&format!("ghost-vol-{i}")));
+        }
+
+        // Verify ALL 200 containers, ALL 200 volumes, ALL 100 user networks, and ALL 50 images.
+        {
+            let st = engine.lock();
+            for i in 0..200usize {
+                let id = format!("{:064x}", 50_000 + i);
+                let c = st.containers.get(&id).unwrap_or_else(|| panic!("missing container {i}"));
+                assert_eq!(c.name, format!("mig-ctr-{i:03}"));
+                assert_eq!(c.spec.image, format!("mig/img-{:03}:v1", i % 50));
+                assert_eq!(c.spec.network_mode, format!("mig-net-{:03}", i % 100));
+                assert_eq!(c.spec.env, vec![format!("IDX={i}")]);
+                assert_eq!(c.spec.volumes, vec![format!("mig-vol-{:03}", i % 180)]);
+                assert_eq!(c.restart_count, (i % 4) as u32);
+                match i % 3 {
+                    0 => assert_eq!(c.status, Status::Created),
+                    1 => {
+                        assert_eq!(c.status, Status::Exited);
+                        assert_eq!(c.exit_code, (i % 17) as i32);
+                    }
+                    _ => {
+                        assert_eq!(c.status, Status::Exited);
+                        assert_eq!(c.exit_code, 255);
+                    }
+                }
+            }
+        }
+        {
+            let vols = engine.volumes.lock().unwrap();
+            for i in 0..200usize {
+                let v = vols.get(&format!("mig-vol-{i:03}")).unwrap_or_else(|| panic!("missing vol {i}"));
+                assert_eq!(v.anonymous, i % 7 == 0);
+                assert_eq!(v.labels.get("idx").and_then(serde_json::Value::as_str), Some(format!("{i}").as_str()));
+                assert_eq!(!v.options.is_empty(), i >= 180);
+            }
+        }
+        {
+            let nets = engine.lock_networks();
+            for i in 0..100usize {
+                let n = nets.find(&format!("mig-net-{i:03}")).unwrap_or_else(|| panic!("missing net {i}"));
+                assert_eq!(n.internal, i % 4 == 0);
+                assert_eq!(n.icc_disabled(), i % 5 == 0);
+                assert_eq!(n.v6.is_some(), i % 3 == 0);
+                assert_eq!(n.labels.get("wave").and_then(serde_json::Value::as_str), Some(format!("net-{i}").as_str()));
+            }
+        }
+        {
+            let imgs = engine.store.images().unwrap();
+            let img_names: HashSet<&str> = imgs.iter().map(|i| i.name.as_str()).collect();
+            for i in 0..50usize {
+                assert!(img_names.contains(format!("mig/img-{i:03}:v1").as_str()), "missing image {i}");
+            }
+        }
+
+        // Legacy `.json` files must be byte-for-byte untouched for instant rollback to v0.3.4.
+        assert_eq!(std::fs::read(root.join("containers.json")).unwrap(), containers_bytes);
+        assert_eq!(std::fs::read(root.join("volumes.json")).unwrap(), volumes_bytes);
+        assert_eq!(std::fs::read(root.join("volume-sizes.json")).unwrap(), sizes_bytes);
+        assert_eq!(std::fs::read(root.join("networks.json")).unwrap(), networks_bytes);
+
+        // 4. Perform live post-migration mutations (50 containers, 30 volumes, 10 networks) + 50 no-op saves.
+        for i in 0..50usize {
+            let spec: Spec = serde_json::from_value(serde_json::json!({
+                "image": "mig/img-000:v1", "image_id": format!("sha256:{:064x}", 1000),
+                "entrypoint": [], "cmd": ["true"], "env": [], "cwd": "/", "user": "",
+                "auto_remove": false, "network_mode": "none", "labels": {"post": format!("{i}")},
+                "restart": {"name": "no", "max_retries": 0}
+            })).unwrap();
+            engine.create(Some(format!("post-ctr-{i:03}")), spec, &image()).unwrap();
+        }
+        for i in 0..30usize {
+            engine.volume_ensure(&format!("post-vol-{i:03}"), serde_json::json!({"post": true}), false).unwrap();
+        }
+        for i in 0..10usize {
+            engine
+                .lock_networks()
+                .create(&format!("post-net-{i:03}"), super::super::network::Settings::default())
+                .unwrap();
+        }
+        for _ in 0..50 {
+            engine.save();
+        }
+        // Still zero mutations to any legacy `.json` file and no `.tmp` files left around.
+        assert_eq!(std::fs::read(root.join("containers.json")).unwrap(), containers_bytes);
+        assert_eq!(std::fs::read(root.join("volumes.json")).unwrap(), volumes_bytes);
+        assert_eq!(std::fs::read(root.join("volume-sizes.json")).unwrap(), sizes_bytes);
+        assert_eq!(std::fs::read(root.join("networks.json")).unwrap(), networks_bytes);
+        let tmps: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(tmps.is_empty(), "no .tmp files created: {tmps:?}");
+        close_and_drop(engine);
+
+        // 5. Restart engine -> loads all 250 containers, 230 volumes, 113 networks, 50 images from state.db.
+        let reloaded = boot(&root);
+        assert_eq!(reloaded.lock().containers.len(), 250);
+        assert_eq!(reloaded.volumes.lock().unwrap().all().len(), 230);
+        assert_eq!(reloaded.lock_networks().all().len(), 113);
+        let reloaded_imgs = reloaded.store.images().unwrap();
+        assert_eq!(reloaded_imgs.len(), 50);
+        for i in 0..200usize {
+            let id = format!("{:064x}", 50_000 + i);
+            assert_eq!(reloaded.lock().containers[&id].name, format!("mig-ctr-{i:03}"));
+        }
+        for i in 0..50usize {
+            let id = reloaded.resolve(&format!("post-ctr-{i:03}")).unwrap();
+            assert_eq!(reloaded.lock().containers[&id].spec.labels.get("post").and_then(serde_json::Value::as_str), Some(format!("{i}").as_str()));
+        }
+        for i in 0..30usize {
+            assert_eq!(reloaded.volumes.lock().unwrap().get(&format!("post-vol-{i:03}")).unwrap().labels["post"], true);
+        }
+        for i in 0..10usize {
+            assert!(reloaded.lock_networks().find(&format!("post-net-{i:03}")).is_some());
+        }
+        close_and_drop(reloaded);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Truncated legacy `volumes.json`, `networks.json`, `containers.json`, and
+    /// corrupt `volume-sizes.json` never fail boot: readable leading records
+    /// are salvaged into `state.db`, corrupt copies are kept, and damage
+    /// protection stays active.
+    #[test]
+    fn corrupt_legacy_volumes_networks_and_sizes_salvage_without_failing_boot() {
+        let root = std::env::temp_dir().join(format!("kiri-migrate-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let vols: Vec<_> = (0..50usize)
+            .map(|i| serde_json::json!({"name": format!("svol-{i:02}"), "created_ns": i as u64, "labels": {}, "anonymous": false}))
+            .collect();
+        let vol_bytes = serde_json::to_vec(&vols).unwrap();
+        let cut_vols = &vol_bytes[..vol_bytes.len() / 2];
+        std::fs::write(root.join("volumes.json"), cut_vols).unwrap();
+
+        let nets: Vec<_> = (0..20usize)
+            .map(|i| {
+                let b = (i + 1) as u8;
+                serde_json::json!({
+                    "id": format!("{:064x}", 80_000 + i),
+                    "name": format!("snet-{i:02}"),
+                    "driver": "bridge",
+                    "bridge": format!("kiri-s{i:02}"),
+                    "subnet": [10, 201, b, 0],
+                    "prefix": 24,
+                    "gateway": [10, 201, b, 1],
+                    "user_subnet": true,
+                    "created_ns": i as u64,
+                })
+            })
+            .collect();
+        let net_bytes = serde_json::to_vec(&nets).unwrap();
+        let cut_nets = &net_bytes[..net_bytes.len() / 2];
+        std::fs::write(root.join("networks.json"), cut_nets).unwrap();
+
+        std::fs::write(root.join("volume-sizes.json"), b"{corrupt json").unwrap();
+        // Also verify the exact synthetic JSON format used in tests/linux-host.sh parses cleanly.
+        std::fs::write(
+            root.join("containers.json"),
+            br#"[{"id":"0000000000000000000000000000000000000000000000000000000000000001","name":"cj-leg-ok","spec":{"image":"alpine","image_id":"sha256:0","entrypoint":[],"cmd":["true"],"env":[],"cwd":"/","user":"","auto_remove":false,"network_mode":"none","labels":{},"restart":{"name":"no","max_retries":0}},"layers":[],"created_ns":1,"status":"exited","exit_code":0,"stopped_by_user":false,"restart_count":0},{"id":"broken"#,
+        )
+        .unwrap();
+
+        let engine = boot(&root);
+        assert!(engine.keeps_everything(), "damaged containers.json activates delete protection");
+        assert!(engine.resolve("cj-leg-ok").is_ok(), "leading legacy container salvaged");
+        let vol_count = engine.volumes.lock().unwrap().all().len();
+        let net_count = engine.lock_networks().all().len() - 3;
+        assert!(vol_count > 10 && vol_count < 50, "salvaged partial volumes: {vol_count}");
+        assert!(net_count > 3 && net_count < 20, "salvaged partial networks: {net_count}");
+        // Original legacy files untouched.
+        assert_eq!(std::fs::read(root.join("volumes.json")).unwrap(), cut_vols);
+        assert_eq!(std::fs::read(root.join("networks.json")).unwrap(), cut_nets);
+        close_and_drop(engine);
+
+        // Next restart reads salvaged data cleanly from state.db.
+        let reloaded = boot(&root);
+        assert_eq!(reloaded.volumes.lock().unwrap().all().len(), vol_count);
+        assert_eq!(reloaded.lock_networks().all().len() - 3, net_count);
+        assert!(reloaded.resolve("cj-leg-ok").is_ok());
+        close_and_drop(reloaded);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Corrupting `state.db` on a `0o500` read-only directory still boots cleanly
+    /// in safe mode without overwriting the corrupt `state.db` and without
+    /// resurrecting stale legacy containers, volumes, networks, or volume sizes.
+    /// Once writable, even a volume save (before any container save) copies the
+    /// corrupt `state.db` aside, swaps in a fresh marked database, keeps damage
+    /// protection active, and persists cleanly across restart.
+    #[cfg(unix)]
+    #[test]
+    fn corrupt_state_db_in_readonly_dir_defers_recovery_and_never_resurrects_legacy_json() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, ids, good) = fixture("corrupt-db-ro");
+        std::fs::write(
+            root.join("volumes.json"),
+            serde_json::to_vec(&vec![serde_json::json!({"name": "legacy-vol", "created_ns": 1, "labels": {}, "anonymous": false})]).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("volume-sizes.json"),
+            serde_json::to_vec(&HashMap::from([("legacy-vol", 4096u64)])).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("networks.json"),
+            serde_json::to_vec(&vec![serde_json::json!({
+                "id": format!("{:064x}", 999),
+                "name": "legacy-net",
+                "driver": "bridge",
+                "bridge": "kiri-leg0",
+                "subnet": [10, 210, 1, 0],
+                "prefix": 24,
+                "gateway": [10, 210, 1, 1],
+                "user_subnet": true,
+                "created_ns": 1,
+            })])
+            .unwrap(),
+        )
+        .unwrap();
+
+        let engine = boot(&root);
+        assert_eq!(engine.lock().containers.len(), 3);
+        assert_eq!(engine.volumes.lock().unwrap().all().len(), 1);
+        assert!(engine.lock_networks().find("legacy-net").is_some());
+        close_and_drop(engine);
+
+        // Corrupt state.db while all 4 legacy `.json` files still sit beside it.
+        let db_file = root.join(super::super::statedb::FILE_NAME);
+        let bad = b"corrupted state.db bytes";
+        std::fs::write(&db_file, bad).unwrap();
+        assert_eq!(std::fs::read(root.join("containers.json")).unwrap(), good);
+
+        let mode = |m: u32| std::fs::set_permissions(&root, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o500);
+        if std::fs::write(root.join("probe"), b"").is_ok() {
+            mode(0o755);
+            eprintln!("skipped: permissions do not apply to this user");
+            return;
+        }
+
+        let engine = boot(&root);
+        assert!(engine.keeps_everything());
+        assert!(engine.lock().containers.is_empty(), "must not resurrect stale legacy containers.json");
+        assert!(engine.volumes.lock().unwrap().all().is_empty(), "must not resurrect stale legacy volumes.json");
+        assert!(engine.lock_networks().find("legacy-net").is_none(), "must not resurrect stale legacy networks.json");
+        assert!(engine.volume_sizes_cache.lock().unwrap().sizes.is_empty(), "must not resurrect stale legacy volume-sizes.json");
+        engine.save();
+        assert_eq!(std::fs::read(&db_file).unwrap(), bad, "corrupt state.db untouched while read-only");
+
+        mode(0o755);
+        // Trigger recovery from a VOLUME save first (before any container save).
+        engine.volume_ensure("fresh-vol-after-corrupt", serde_json::json!({}), false).unwrap();
+        let copies = kiri_image::jsonfile::kept_copies(&db_file).unwrap();
+        assert_eq!(copies.len(), 1, "corrupt state.db copied aside by volume save");
+        assert_eq!(std::fs::read(&copies[0]).unwrap(), bad);
+        assert!(engine.keeps_everything());
+        assert!(engine.records_damage().iter().any(|w| w.contains("state.db.corrupt-")));
+
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["true"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        })).unwrap();
+        engine.create(Some("fresh-after-corrupt".into()), spec, &image()).unwrap();
+        assert_eq!(kiri_image::jsonfile::kept_copies(&db_file).unwrap().len(), 1, "still only one corrupt copy");
+        assert!(ids.iter().all(|id| super::super::logfile::dir(&root, id).join("log").exists()), "all prior container log dirs preserved");
+        close_and_drop(engine);
+
+        let reloaded = boot(&root);
+        assert!(reloaded.keeps_everything());
+        assert!(reloaded.resolve("fresh-after-corrupt").is_ok());
+        assert_eq!(reloaded.lock().containers.len(), 1, "stale legacy containers still not resurrected");
+        assert_eq!(reloaded.volumes.lock().unwrap().all().len(), 1, "only fresh volume present, legacy volume not resurrected");
+        assert!(reloaded.volumes.lock().unwrap().get("fresh-vol-after-corrupt").is_some());
+        assert!(reloaded.lock_networks().find("legacy-net").is_none(), "stale legacy network still not resurrected");
+        close_and_drop(reloaded);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// On a `DeferredReadOnly` boot (missing `state.db` in a `0o500` dir),
+    /// restoring write permission and saving volumes first followed by
+    /// containers must mark BOTH tables migrated atomically with their rows so
+    /// restarting never re-imports stale legacy JSON over newer data.
+    #[cfg(unix)]
+    #[test]
+    fn deferred_readonly_boot_marks_each_table_migrated_independently() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, _, _) = fixture("deferred-cross-table");
+        std::fs::write(
+            root.join("volumes.json"),
+            serde_json::to_vec(&vec![serde_json::json!({"name": "old-vol", "created_ns": 1, "labels": {}, "anonymous": false})]).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("networks.json"),
+            serde_json::to_vec(&vec![serde_json::json!({
+                "id": format!("{:064x}", 777),
+                "name": "old-net",
+                "driver": "bridge",
+                "bridge": "kiri-old0",
+                "subnet": [10, 211, 1, 0],
+                "prefix": 24,
+                "gateway": [10, 211, 1, 1],
+                "user_subnet": true,
+                "created_ns": 1,
+            })])
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mode = |m: u32| std::fs::set_permissions(&root, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o500);
+        if std::fs::write(root.join("probe"), b"").is_ok() {
+            mode(0o755);
+            eprintln!("skipped: permissions do not apply to this user");
+            return;
+        }
+
+        let engine = boot(&root);
+        assert!(!engine.db.is_open(), "state.db deferred on 0o500 boot");
+        assert_eq!(engine.lock().containers.len(), 3);
+        assert_eq!(engine.volumes.lock().unwrap().all().len(), 1);
+        assert!(engine.lock_networks().find("old-net").is_some());
+
+        mode(0o755);
+        engine.volume_ensure("new-vol", serde_json::json!({}), false).unwrap();
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["true"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        })).unwrap();
+        engine.create(Some("new-ctr".into()), spec, &image()).unwrap();
+        close_and_drop(engine);
+
+        let reloaded = boot(&root);
+        assert_eq!(reloaded.lock().containers.len(), 4, "3 legacy + 1 new container survived restart");
+        assert!(reloaded.resolve("new-ctr").is_ok());
+        assert_eq!(reloaded.volumes.lock().unwrap().all().len(), 2, "old-vol + new-vol survived restart");
+        assert!(reloaded.volumes.lock().unwrap().get("new-vol").is_some());
+        assert!(reloaded.lock_networks().find("old-net").is_some(), "unmodified legacy network still imported");
+        close_and_drop(reloaded);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Unreadable JSON rows inside `state.db` (`containers`, `volumes`, or
+    /// `networks`) are exported to `0o600` `state.db.corrupt-*` copies and
+    /// removed from live tables so subsequent saves never silently lose them,
+    /// damage protection stays active across restarts, and removing the copies
+    /// + restarting clears damage protection cleanly.
+    #[test]
+    fn unreadable_state_db_rows_are_quarantined_and_preserve_damage_protection() {
+        let (root, ids, _) = fixture("quarantine");
+        let db_file = root.join(super::super::statedb::FILE_NAME);
+        let engine = boot(&root);
+        engine.volume_ensure("good-vol", serde_json::json!({}), false).unwrap();
+        engine.lock_networks().create("good-net", super::super::network::Settings::default()).unwrap();
+        engine.db.inject_raw_row_for_test("containers", "bad-ctr-id", b"{corrupt container").unwrap();
+        engine.db.inject_raw_row_for_test("volumes", "bad-vol", b"{corrupt volume").unwrap();
+        engine.db.inject_raw_row_for_test("networks", "bad-net", b"{corrupt network").unwrap();
+        close_and_drop(engine);
+        let orphan = super::super::logfile::dir(&root, "orphan");
+        std::fs::create_dir_all(&orphan).unwrap();
+        std::fs::write(orphan.join("log"), "line-one\n").unwrap();
+
+        let engine = boot(&root);
+        assert!(engine.keeps_everything(), "exported corrupt rows must activate delete protection");
+        assert_eq!(engine.lock().containers.len(), 3, "healthy containers still load");
+        assert!(engine.volumes.lock().unwrap().get("good-vol").is_some(), "healthy volume still loads");
+        assert!(engine.lock_networks().find("good-net").is_some(), "healthy network still loads");
+        let copies = kiri_image::jsonfile::kept_copies(&db_file).unwrap();
+        assert_eq!(copies.len(), 3, "all 3 bad rows exported as state.db.corrupt-* copies: {copies:?}");
+        let msg = engine.records_damage().join(" ");
+        assert!(msg.contains("state.db.corrupt-"), "warning names corrupt copies: {msg}");
+        assert!(!msg.contains("changes to containers are not saved"), "normal saves are not blocked: {msg}");
+
+        // Normal saves continue working and do NOT delete exported copies.
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["true"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        })).unwrap();
+        engine.create(Some("after-quarantine".into()), spec, &image()).unwrap();
+        assert!(logs_kept(&root, &ids), "orphan log dir preserved while corrupt copies exist");
+        close_and_drop(engine);
+
+        // Restart still sees corrupt copies and keeps delete protection active.
+        let reloaded = boot(&root);
+        assert!(reloaded.keeps_everything(), "delete protection survives restart");
+        assert!(reloaded.resolve("after-quarantine").is_ok());
+        close_and_drop(reloaded);
+
+        // Removing the corrupt copies and restarting clears damage protection cleanly.
+        for c in copies {
+            std::fs::remove_file(c).unwrap();
+        }
+        let clean = boot(&root);
+        assert!(!clean.keeps_everything(), "removing copies clears damage protection");
+        close_and_drop(clean);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An unreadable volume row loaded during a read-only (`0o400`) boot is
+    /// exported to a `state.db.corrupt-*` copy when permissions are restored,
+    /// BEFORE a new volume created with the same name can overwrite it.
+    #[cfg(unix)]
+    #[test]
+    fn readonly_unreadable_volume_is_exported_before_same_name_create() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, _, _) = fixture("ro-quarantine-same-name");
+        let db_file = root.join(super::super::statedb::FILE_NAME);
+        let engine = boot(&root);
+        engine.db.inject_raw_row_for_test("volumes", "clash-vol", b"{corrupt clash volume").unwrap();
+        close_and_drop(engine);
+
+        std::fs::set_permissions(&db_file, std::fs::Permissions::from_mode(0o400)).unwrap();
+        if std::fs::OpenOptions::new().read(true).write(true).open(&db_file).is_ok() {
+            std::fs::set_permissions(&db_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let _ = std::fs::remove_dir_all(root);
+            eprintln!("skipped: permissions do not apply to this user");
+            return;
+        }
+
+        let engine = boot(&root);
+        assert!(engine.keeps_everything(), "read-only unreadable row activates damage protection");
+
+        // Restore 0o600 and create a volume with the EXACT same name!
+        std::fs::set_permissions(&db_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        engine.volume_ensure("clash-vol", serde_json::json!({"fresh": true}), false).unwrap();
+        let copies = kiri_image::jsonfile::kept_copies(&db_file).unwrap();
+        assert_eq!(copies.len(), 1, "damaged bytes must be exported before same-name insert");
+        assert!(
+            std::fs::read_to_string(&copies[0]).unwrap().contains("{corrupt clash volume"),
+            "exported copy must hold the original unreadable bytes"
+        );
+        assert!(engine.keeps_everything());
+        close_and_drop(engine);
+
+        // After restart: new volume is present AND damage protection stays active.
+        let reloaded = boot(&root);
+        assert!(reloaded.keeps_everything());
+        assert_eq!(reloaded.volumes.lock().unwrap().get("clash-vol").unwrap().labels["fresh"], true);
+        close_and_drop(reloaded);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Upgrading to `state.db`, deleting an object, rolling back to v0.3.4
+    /// (which adds new records including a container with a clashing name), and
+    /// upgrading again:
+    /// - merges genuinely new legacy records,
+    /// - NEVER resurrects objects deleted after upgrade,
+    /// - disambiguates duplicate container names cleanly, and
+    /// - persists the updated fingerprint atomically (even after a read-only boot).
+    #[test]
+    fn rollback_to_legacy_json_and_reupgrade_merges_without_losing_data() {
+        let (root, ids, good) = fixture("rollback-merge");
+        std::fs::write(
+            root.join("volumes.json"),
+            serde_json::to_vec(&vec![
+                serde_json::json!({"name": "v-orig", "created_ns": 1, "labels": {}, "anonymous": false}),
+                serde_json::json!({"name": "v-deleted", "created_ns": 2, "labels": {}, "anonymous": false}),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("networks.json"),
+            serde_json::to_vec(&vec![
+                serde_json::json!({
+                    "id": format!("{:064x}", 301),
+                    "name": "n-orig",
+                    "driver": "bridge",
+                    "bridge": "kiri-o1",
+                    "subnet": [10, 212, 1, 0],
+                    "prefix": 24,
+                    "gateway": [10, 212, 1, 1],
+                    "user_subnet": true,
+                    "created_ns": 1,
+                }),
+                serde_json::json!({
+                    "id": format!("{:064x}", 303),
+                    "name": "n-deleted",
+                    "driver": "bridge",
+                    "bridge": "kiri-o3",
+                    "subnet": [10, 212, 3, 0],
+                    "prefix": 24,
+                    "gateway": [10, 212, 3, 1],
+                    "user_subnet": true,
+                    "created_ns": 1,
+                }),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+
+        // First upgrade to v0.3.5: delete one migrated container (`ids[2]`),
+        // one migrated volume (`v-deleted`), one migrated network (`n-deleted`),
+        // and create new v0.3.5 objects (including `proj-db-1`).
+        let engine = boot(&root);
+        engine.lock().containers.remove(&ids[2]);
+        engine.save();
+        assert!(engine.volumes.lock().unwrap().forget("v-deleted"));
+        let _ = engine.lock_networks().remove("n-deleted");
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["true"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        })).unwrap();
+        engine.create(Some("proj-db-1".into()), spec, &image()).unwrap();
+        engine.volume_ensure("vol-035", serde_json::json!({}), false).unwrap();
+        engine.lock_networks().create("net-035", super::super::network::Settings::default()).unwrap();
+        close_and_drop(engine);
+
+        // Simulate downgrade to v0.3.4 adding new entries to legacy `.json`
+        // (including a container ALSO named `proj-db-1` with a different ID),
+        // while the deleted entries still sit in the legacy files.
+        let mut legacy_ctrs: Vec<serde_json::Value> = serde_json::from_slice(&good).unwrap();
+        let mut extra_ctr = legacy_ctrs[0].clone();
+        extra_ctr["id"] = serde_json::json!(format!("{:064x}", 99_999));
+        extra_ctr["name"] = serde_json::json!("ctr-034-rollback");
+        legacy_ctrs.push(extra_ctr);
+        let mut clash_ctr = legacy_ctrs[0].clone();
+        clash_ctr["id"] = serde_json::json!(format!("{:064x}", 99_998));
+        clash_ctr["name"] = serde_json::json!("proj-db-1");
+        legacy_ctrs.push(clash_ctr);
+        // Also include a non-ASCII UTF-8 container ID whose byte offset 8 splits
+        // a multi-byte character to prove duplicate-name disambiguation never panics.
+        let mut utf8_clash = legacy_ctrs[0].clone();
+        utf8_clash["id"] = serde_json::json!("1234567é123456789");
+        utf8_clash["name"] = serde_json::json!("proj-db-1");
+        legacy_ctrs.push(utf8_clash);
+        std::fs::write(root.join("containers.json"), serde_json::to_vec(&legacy_ctrs).unwrap()).unwrap();
+
+        std::fs::write(
+            root.join("volumes.json"),
+            serde_json::to_vec(&vec![
+                serde_json::json!({"name": "v-orig", "created_ns": 1, "labels": {}, "anonymous": false}),
+                serde_json::json!({"name": "v-deleted", "created_ns": 2, "labels": {}, "anonymous": false}),
+                serde_json::json!({"name": "vol-034-rollback", "created_ns": 3, "labels": {}, "anonymous": false}),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("networks.json"),
+            serde_json::to_vec(&vec![
+                serde_json::json!({
+                    "id": format!("{:064x}", 301),
+                    "name": "n-orig",
+                    "driver": "bridge",
+                    "bridge": "kiri-o1",
+                    "subnet": [10, 212, 1, 0],
+                    "prefix": 24,
+                    "gateway": [10, 212, 1, 1],
+                    "user_subnet": true,
+                    "created_ns": 1,
+                }),
+                serde_json::json!({
+                    "id": format!("{:064x}", 303),
+                    "name": "n-deleted",
+                    "driver": "bridge",
+                    "bridge": "kiri-o3",
+                    "subnet": [10, 212, 3, 0],
+                    "prefix": 24,
+                    "gateway": [10, 212, 3, 1],
+                    "user_subnet": true,
+                    "created_ns": 1,
+                }),
+                serde_json::json!({
+                    "id": format!("{:064x}", 302),
+                    "name": "net-034-rollback",
+                    "driver": "bridge",
+                    "bridge": "kiri-o2",
+                    "subnet": [10, 212, 2, 0],
+                    "prefix": 24,
+                    "gateway": [10, 212, 2, 1],
+                    "user_subnet": true,
+                    "created_ns": 2,
+                }),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Re-upgrade to v0.3.5: merges ONLY genuinely new entries, never
+        // resurrects deleted entries, and disambiguates duplicate names!
+        let reloaded = boot(&root);
+        assert!(reloaded.resolve("proj-db-1").is_ok(), "v0.3.5 container kept");
+        assert!(reloaded.resolve("ctr-034-rollback").is_ok(), "v0.3.4 rollback container merged");
+        assert!(!reloaded.lock().containers.contains_key(&ids[2]), "deleted container must NOT be resurrected");
+        // Verify zero duplicate container names exist after merging clashing `proj-db-1`!
+        let names: Vec<String> = reloaded.lock().containers.values().map(|c| c.name.clone()).collect();
+        let unique_names: HashSet<&String> = names.iter().collect();
+        assert_eq!(names.len(), unique_names.len(), "no duplicate container names allowed: {names:?}");
+        assert!(names.iter().any(|n| n.starts_with("proj-db-1-legacy-")), "clashing legacy container renamed: {names:?}");
+
+        assert!(reloaded.volumes.lock().unwrap().get("vol-035").is_some(), "v0.3.5 volume kept");
+        assert!(reloaded.volumes.lock().unwrap().get("vol-034-rollback").is_some(), "v0.3.4 rollback volume merged");
+        assert!(reloaded.volumes.lock().unwrap().get("v-deleted").is_none(), "deleted volume must NOT be resurrected");
+
+        assert!(reloaded.lock_networks().find("net-035").is_some(), "v0.3.5 network kept");
+        assert!(reloaded.lock_networks().find("net-034-rollback").is_some(), "v0.3.4 rollback network merged");
+        assert!(reloaded.lock_networks().find("n-deleted").is_none(), "deleted network must NOT be resurrected");
+        close_and_drop(reloaded);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// On a read-only (`0o400`) boot where rollback merges new containers and
+    /// networks in memory, restoring `0o600` and saving a DIFFERENT table
+    /// (volumes) must NOT commit and clear containers'/networks' rollback
+    /// metadata without their rows: after restart, the merged containers and
+    /// networks must still be present (not permanently lost or swept).
+    #[cfg(unix)]
+    #[test]
+    fn readonly_rollback_merge_is_not_lost_when_another_table_saves_first() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, _, good) = fixture("ro-rollback-cross-table");
+        let db_file = root.join(super::super::statedb::FILE_NAME);
+        std::fs::write(
+            root.join("networks.json"),
+            serde_json::to_vec(&vec![serde_json::json!({
+                "id": format!("{:064x}", 501),
+                "name": "n-base",
+                "driver": "bridge",
+                "bridge": "kiri-b1",
+                "subnet": [10, 214, 1, 0],
+                "prefix": 24,
+                "gateway": [10, 214, 1, 1],
+                "user_subnet": true,
+                "created_ns": 1,
+            })])
+            .unwrap(),
+        )
+        .unwrap();
+        let engine = boot(&root);
+        close_and_drop(engine);
+
+        // Simulate rollback adding one new container and one new network.
+        let mut legacy_ctrs: Vec<serde_json::Value> = serde_json::from_slice(&good).unwrap();
+        let mut extra = legacy_ctrs[0].clone();
+        extra["id"] = serde_json::json!(format!("{:064x}", 88_888));
+        extra["name"] = serde_json::json!("ro-merged-ctr");
+        legacy_ctrs.push(extra);
+        std::fs::write(root.join("containers.json"), serde_json::to_vec(&legacy_ctrs).unwrap()).unwrap();
+        std::fs::write(
+            root.join("networks.json"),
+            serde_json::to_vec(&vec![
+                serde_json::json!({
+                    "id": format!("{:064x}", 501),
+                    "name": "n-base",
+                    "driver": "bridge",
+                    "bridge": "kiri-b1",
+                    "subnet": [10, 214, 1, 0],
+                    "prefix": 24,
+                    "gateway": [10, 214, 1, 1],
+                    "user_subnet": true,
+                    "created_ns": 1,
+                }),
+                serde_json::json!({
+                    "id": format!("{:064x}", 502),
+                    "name": "ro-merged-net",
+                    "driver": "bridge",
+                    "bridge": "kiri-b2",
+                    "subnet": [10, 214, 2, 0],
+                    "prefix": 24,
+                    "gateway": [10, 214, 2, 1],
+                    "user_subnet": true,
+                    "created_ns": 2,
+                }),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Boot read-only (0o400): both merged entries appear in memory.
+        std::fs::set_permissions(&db_file, std::fs::Permissions::from_mode(0o400)).unwrap();
+        if std::fs::OpenOptions::new().read(true).write(true).open(&db_file).is_ok() {
+            std::fs::set_permissions(&db_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let _ = std::fs::remove_dir_all(root);
+            eprintln!("skipped: permissions do not apply to this user");
+            return;
+        }
+        let engine = boot(&root);
+        assert!(engine.resolve("ro-merged-ctr").is_ok());
+        assert!(engine.lock_networks().find("ro-merged-net").is_some());
+
+        // Restore 0o600 and save ONLY a volume (different table!).
+        std::fs::set_permissions(&db_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        engine.volume_ensure("unrelated-vol", serde_json::json!({}), false).unwrap();
+        close_and_drop(engine);
+
+        // Restart writable: containers and networks still merge cleanly!
+        let reloaded = boot(&root);
+        assert!(reloaded.resolve("ro-merged-ctr").is_ok(), "merged container must survive unrelated volume save");
+        assert!(reloaded.lock_networks().find("ro-merged-net").is_some(), "merged network must survive unrelated volume save");
+        assert!(reloaded.volumes.lock().unwrap().get("unrelated-vol").is_some());
+        close_and_drop(reloaded);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// If `StateDb` dropped its handle after an I/O error (`io_reset = true`)
+    /// and reopening fails, `read_records` must return `Err` rather than
+    /// short-circuiting `is_migrated` and falling back to stale legacy
+    /// `containers.json`.
+    #[cfg(unix)]
+    #[test]
+    fn failed_reopen_after_io_error_refuses_stale_legacy_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, _, _) = fixture("io-reset-no-fallback");
+        let db_file = root.join(super::super::statedb::FILE_NAME);
+        let engine = boot(&root);
+        close_and_drop(engine);
+
+        let db = super::super::statedb::StateDb::open(&root).unwrap();
+        // Force `io_reset = true` and make state.db unreadable (0o000) so reopen fails.
+        db.force_io_reset_for_test();
+        std::fs::set_permissions(&db_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&db_file).is_ok() {
+            std::fs::set_permissions(&db_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            db.close();
+            let _ = std::fs::remove_dir_all(root);
+            eprintln!("skipped: permissions do not apply to this user");
+            return;
+        }
+
+        let res = read_records(&root.join("containers.json"), &db, super::super::statedb::OpenOutcome::Clean);
+        assert!(res.is_err(), "failed reopen after io_reset must return Err, never load stale containers.json");
+
+        std::fs::set_permissions(&db_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        db.close();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// If `containers.json` is truncated during a rollback merge while the
+    /// state directory is `0o500` (so `keep_copy` fails while `state.db` is
+    /// writable), boot must NOT advance the stored fingerprint: on restart
+    /// (without saving), damage protection must remain active and preserve the
+    /// lost container's log directory.
+    #[cfg(unix)]
+    #[test]
+    fn truncated_rollback_containers_json_preserves_damage_protection_when_copy_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, _, good) = fixture("rollback-truncated-ro-dir");
+        let engine = boot(&root);
+        close_and_drop(engine);
+
+        // Simulate rollback to v0.3.4 leaving a truncated containers.json that
+        // cuts off a newly created container (`lost-id`) whose log folder exists.
+        let lost_id = format!("{:064x}", 77_777);
+        let lost_log_dir = super::super::logfile::dir(&root, &lost_id);
+        std::fs::create_dir_all(&lost_log_dir).unwrap();
+        std::fs::write(lost_log_dir.join("log"), "precious rollback log\n").unwrap();
+
+        let mut legacy_ctrs: Vec<serde_json::Value> = serde_json::from_slice(&good).unwrap();
+        let mut extra = legacy_ctrs[0].clone();
+        extra["id"] = serde_json::json!(lost_id);
+        extra["name"] = serde_json::json!("lost-rollback-ctr");
+        legacy_ctrs.push(extra);
+        let full = serde_json::to_vec(&legacy_ctrs).unwrap();
+        let truncated = &full[..full.len() - 25];
+        std::fs::write(root.join("containers.json"), truncated).unwrap();
+
+        // Make the state directory 0o500 while state.db itself remains 0o600
+        // writable: keep_copy fails, state.db is writable.
+        let mode = |m: u32| std::fs::set_permissions(&root, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o500);
+        if std::fs::write(root.join("probe"), b"").is_ok() {
+            mode(0o755);
+            let _ = std::fs::remove_dir_all(root);
+            eprintln!("skipped: permissions do not apply to this user");
+            return;
+        }
+
+        let engine = boot(&root);
+        assert!(engine.keeps_everything(), "first boot with failed copy must keep damage protection");
+        assert!(lost_log_dir.join("log").exists(), "lost container log preserved on first boot");
+        // Restart WITHOUT saving while directory becomes writable again.
+        close_and_drop(engine);
+        mode(0o755);
+
+        let reloaded = boot(&root);
+        assert!(reloaded.keeps_everything(), "fingerprint must not have advanced; restart still detects truncated legacy file");
+        assert_eq!(
+            kiri_image::jsonfile::kept_copies(&root.join("containers.json")).unwrap().len(),
+            1,
+            "restart writes the corrupt copy once directory is writable"
+        );
+        assert!(lost_log_dir.join("log").exists(), "lost container log must survive restart");
+        close_and_drop(reloaded);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Legacy `volumes.json` and `networks.json` with duplicate names preserve
+    /// first-entry-wins semantics during migration.
+    #[test]
+    fn duplicate_legacy_names_keep_first_entry_on_migration() {
+        let root = std::env::temp_dir().join(format!("kiri-dup-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("volumes.json"),
+            serde_json::to_vec(&vec![
+                serde_json::json!({"name": "dup-v", "created_ns": 100, "labels": {"winner": "first"}, "anonymous": false}),
+                serde_json::json!({"name": "dup-v", "created_ns": 200, "labels": {"winner": "second"}, "anonymous": false}),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("networks.json"),
+            serde_json::to_vec(&vec![
+                serde_json::json!({
+                    "id": format!("{:064x}", 401),
+                    "name": "dup-n",
+                    "driver": "bridge",
+                    "bridge": "kiri-d1",
+                    "subnet": [10, 213, 1, 0],
+                    "prefix": 24,
+                    "gateway": [10, 213, 1, 1],
+                    "user_subnet": true,
+                    "created_ns": 100,
+                    "labels": {"winner": "first"},
+                }),
+                serde_json::json!({
+                    "id": format!("{:064x}", 402),
+                    "name": "dup-n",
+                    "driver": "bridge",
+                    "bridge": "kiri-d2",
+                    "subnet": [10, 213, 2, 0],
+                    "prefix": 24,
+                    "gateway": [10, 213, 2, 1],
+                    "user_subnet": true,
+                    "created_ns": 200,
+                    "labels": {"winner": "second"},
+                }),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+
+        let engine = boot(&root);
+        assert_eq!(
+            engine.volumes.lock().unwrap().get("dup-v").unwrap().labels["winner"],
+            "first"
+        );
+        assert_eq!(
+            engine.lock_networks().find("dup-n").unwrap().labels["winner"],
+            "first"
+        );
+        close_and_drop(engine);
+
+        let reloaded = boot(&root);
+        assert_eq!(
+            reloaded.volumes.lock().unwrap().get("dup-v").unwrap().labels["winner"],
+            "first"
+        );
+        assert_eq!(
+            reloaded.lock_networks().find("dup-n").unwrap().labels["winner"],
+            "first"
+        );
+        close_and_drop(reloaded);
         let _ = std::fs::remove_dir_all(root);
     }
 }
@@ -14459,17 +15872,21 @@ mod save_speed_tests {
         let before = quiet(0);
         let (threads, each) = (8, 100);
         let t = std::time::Instant::now();
+        let first_id = engine.lock().containers.keys().next().unwrap().clone();
         let (inline, saved): (Vec<u64>, Vec<Vec<std::time::Instant>>) = std::thread::scope(|s| {
             let saving: Vec<_> = (0..threads)
-                .map(|_| {
-                    s.spawn(|| {
-                        let start = kiri_image::jsonfile::syncs_here();
-                        let saved = (0..each).map(|_| {
-                            engine.save();
+                .map(|t_idx| {
+                    let id = first_id.clone();
+                    let eng = &engine;
+                    s.spawn(move || {
+                        let start = super::super::statedb::syncs_here();
+                        let saved = (0..each).map(|step| {
+                            eng.lock().containers.get_mut(&id).unwrap().exit_code = (t_idx * each + step) as i32;
+                            eng.save();
                             std::time::Instant::now()
                         });
                         let saved = saved.collect();
-                        (kiri_image::jsonfile::syncs_here() - start, saved)
+                        (super::super::statedb::syncs_here() - start, saved)
                     })
                 })
                 .collect();
@@ -14896,7 +16313,7 @@ mod start_wait_tests {
             c.spec.restart = orig_restart.clone();
         }
         engine.save();
-        let saved_bytes = std::fs::read(dir.join("containers.json")).unwrap();
+        let saved_snapshot = engine.db.read_containers_snapshot().unwrap();
         engine.set_status(&id, Status::Running);
         let (_, events) = engine.subscribe();
 
@@ -14912,19 +16329,19 @@ mod start_wait_tests {
         assert_eq!(engine.with(&id, |c| (c.spec.limits, c.spec.restart.clone())).unwrap(), (orig_limits, orig_restart.clone()));
         assert!(events.try_iter().all(|e| e["Action"] != "update"), "failed update must not emit an update event");
 
-        // `containers.json` on disk is byte-for-byte untouched and reloads with the original limits.
-        assert_eq!(std::fs::read(dir.join("containers.json")).unwrap(), saved_bytes);
+        // Persisted state in `state.db` is untouched and reloads with the original limits.
+        assert_eq!(engine.db.read_containers_snapshot().unwrap(), saved_snapshot);
+        drop(engine);
         let reloaded = boot_without_vm(&dir);
         assert_eq!(reloaded.with(&id, |c| (c.spec.limits, c.spec.restart.clone())).unwrap(), (orig_limits, orig_restart));
-        drop(reloaded);
 
         // Once stopped, `update` needs no guest call and persists cleanly.
-        engine.set_status(&id, Status::Exited);
-        engine.update(&id, new_limits, Some(new_restart.clone())).unwrap();
-        let reloaded = boot_without_vm(&dir);
-        assert_eq!(reloaded.with(&id, |c| (c.spec.limits, c.spec.restart.clone())).unwrap(), (new_limits, new_restart));
+        reloaded.set_status(&id, Status::Exited);
+        reloaded.update(&id, new_limits, Some(new_restart.clone())).unwrap();
         drop(reloaded);
-        drop(engine);
+        let reloaded2 = boot_without_vm(&dir);
+        assert_eq!(reloaded2.with(&id, |c| (c.spec.limits, c.spec.restart.clone())).unwrap(), (new_limits, new_restart));
+        drop(reloaded2);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -15404,7 +16821,13 @@ mod leave_first_network_tests {
         assert!(!s.left_all_networks);
         let sent: Vec<_> = events.try_iter().filter(|e| e["Type"] == "network").map(|e| (e["Action"].as_str().unwrap().to_owned(), e["Actor"]["Attributes"]["name"].as_str().unwrap().to_owned())).collect();
         assert_eq!(sent, [("disconnect".to_owned(), "bridge".to_owned())]);
-        let saved: Vec<Saved> = serde_json::from_slice(&std::fs::read(&engine.records).unwrap()).unwrap();
+        let saved: Vec<Saved> = engine
+            .db
+            .read_containers_snapshot()
+            .unwrap()
+            .into_iter()
+            .map(|(_, b)| serde_json::from_slice(&b).unwrap())
+            .collect();
         assert_eq!(saved.iter().find(|c| c.id == id).unwrap().spec.network_mode, "probe-net");
         // It is no longer on bridge.
         assert!(matches!(engine.disconnect("bridge", &id), Err(Error::NotFound(_))));
@@ -16665,12 +18088,16 @@ mod layer_gc_tests {
         engine.save();
         drop(store_pin);
         drop(_create_pin);
+        engine.stop_syncer();
+        engine.db.close();
         drop(engine);
 
         std::fs::write(root.join("containers.json.corrupt-1-0"), b"[").unwrap();
         let engine_dmg = boot_without_vm(&root);
         assert_eq!(engine_dmg.prune_blobs_inner(Some(&forge_dir), fake_cache), (0, 0));
         assert!(engine_dmg.store.has_blob(&orphan2, orphan2_size));
+        engine_dmg.stop_syncer();
+        engine_dmg.db.close();
         drop(engine_dmg);
         let _ = std::fs::remove_file(root.join("containers.json.corrupt-1-0"));
 
@@ -16678,6 +18105,8 @@ mod layer_gc_tests {
         let engine_img_dmg = boot_without_vm(&root);
         assert_eq!(engine_img_dmg.prune_blobs_inner(Some(&forge_dir), fake_cache), (0, 0));
         assert!(engine_img_dmg.store.has_blob(&orphan2, orphan2_size));
+        engine_img_dmg.stop_syncer();
+        engine_img_dmg.db.close();
         drop(engine_img_dmg);
         let _ = std::fs::remove_file(root.join("images.json.corrupt-1-0"));
 
@@ -16690,6 +18119,8 @@ mod layer_gc_tests {
         assert!(!engine.store.has_blob(&orphan2, orphan2_size));
         assert!(engine.store.has_blob(&kept_layer, kept_size));
 
+        engine.stop_syncer();
+        engine.db.close();
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }

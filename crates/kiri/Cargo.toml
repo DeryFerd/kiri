@@ -49,6 +49,10 @@ libc = "0.2"
 
 [target.'cfg(unix)'.dependencies]
 kiri-vmm = { path = "../kiri-vmm" }
+# Single-file copy-on-write embedded KV store for daemon state (`state.db`:
+# containers, volumes, volume sizes, user networks). Avoids per-save temp+rename
+# churn on separate `.json` files.
+redb = "5.0.1"
 # containerd's gRPC API and the CRI on the daemon's cri.sock
 # (daemon/containerd): tonic's HTTP/2 server on a current-thread tokio
 # runtime of its own. No TLS, no client.
