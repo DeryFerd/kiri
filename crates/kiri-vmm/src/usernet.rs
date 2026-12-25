@@ -23,6 +23,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::DnsResolver;
+use crate::qos::with_fast_cores;
 
 const ETH_HLEN: usize = 14;
 const ETH_P_IPV4: u16 = 0x0800;
@@ -705,7 +706,7 @@ struct DnsPool {
 }
 
 impl DnsPool {
-    fn spawn(resolver: DnsResolver, host: Weak<NetHost>) -> io::Result<Self> {
+    fn spawn(resolver: DnsResolver, host: Weak<NetHost>, fast_cores: bool) -> io::Result<Self> {
         let pool = Self {
             queue: Arc::new((Mutex::new(DnsQueue { jobs: VecDeque::new(), stop: false }), Condvar::new())),
         };
@@ -713,7 +714,7 @@ impl DnsPool {
             let q = Arc::clone(&pool.queue);
             let res = resolver.clone();
             let h = Weak::clone(&host);
-            thread::Builder::new().name(format!("kiri-dns-nat-{idx}")).spawn(move || {
+            thread::Builder::new().name(format!("kiri-dns-nat-{idx}")).spawn(with_fast_cores(fast_cores, move || {
                 loop {
                     let job = {
                         let mut g = q.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -767,7 +768,7 @@ impl DnsPool {
                         }
                     }
                 }
-            })?;
+            }))?;
         }
         Ok(pool)
     }
@@ -2270,6 +2271,16 @@ impl NetHost {
         router_port: Option<fn(u16) -> bool>,
         dns_resolver: Option<DnsResolver>,
     ) -> io::Result<(Arc<Self>, OwnedFd)> {
+        Self::new_with_dns_qos(guest_mac, host_loopback, router_port, dns_resolver, false)
+    }
+
+    pub fn new_with_dns_qos(
+        guest_mac: [u8; 6],
+        host_loopback: bool,
+        router_port: Option<fn(u16) -> bool>,
+        dns_resolver: Option<DnsResolver>,
+        fast_cores: bool,
+    ) -> io::Result<(Arc<Self>, OwnedFd)> {
         let (wake_r, wake_w) = make_wake_pipe()?;
         let host = Arc::new(Self {
             state: Arc::new(Mutex::new(NetState {
@@ -2288,7 +2299,7 @@ impl NetHost {
             stop: Arc::new(AtomicBool::new(false)),
         });
         if let Some(resolver) = dns_resolver {
-            let pool = Arc::new(DnsPool::spawn(resolver, Arc::downgrade(&host))?);
+            let pool = Arc::new(DnsPool::spawn(resolver, Arc::downgrade(&host), fast_cores)?);
             host.state().dns_pool = Some(pool);
         }
         Ok((host, wake_r))
@@ -2486,7 +2497,7 @@ impl SocketNat {
         let mac = parse_mac(mac)?;
         let (link, vm_end) = SocketLink::pair()?;
         let (host, wake_r) = NetHost::new_with_dns(mac, host_loopback, router_port, dns_resolver)?;
-        let worker = spawn_net_worker(Arc::clone(&host), wake_r, link)?;
+        let worker = spawn_net_worker(Arc::clone(&host), wake_r, link, false)?;
         Ok((SocketNat { host, worker: Some(worker) }, vm_end))
     }
 }
@@ -2719,8 +2730,13 @@ fn process_tcp_poll_event(
     (produced, dropped)
 }
 
-pub fn spawn_net_worker(host: Arc<NetHost>, wake_r: OwnedFd, mut link: impl GuestLink) -> io::Result<JoinHandle<()>> {
-    thread::Builder::new().name("kiri-net-io".into()).spawn(move || {
+pub fn spawn_net_worker(
+    host: Arc<NetHost>,
+    wake_r: OwnedFd,
+    mut link: impl GuestLink,
+    fast_cores: bool,
+) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new().name("kiri-net-io".into()).spawn(with_fast_cores(fast_cores, move || {
         let mut pollfds: Vec<libc::pollfd> = Vec::new();
         let mut tags: Vec<PollTag> = Vec::new();
         let mut pkt_buf = vec![0u8; 65536];
@@ -2956,7 +2972,7 @@ pub fn spawn_net_worker(host: Arc<NetHost>, wake_r: OwnedFd, mut link: impl Gues
                 link.deliver(&host);
             }
         }
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -3010,6 +3026,77 @@ mod tests {
         assert_eq!(&reply[20..22], &2u16.to_be_bytes());
         assert_eq!(&reply[22..28], &GW_MAC);
         assert_eq!(&reply[28..32], &GW_IP);
+        // Virtualization.framework's SocketNat leaves its worker at the ordinary class.
+        {
+            use std::os::unix::thread::JoinHandleExt;
+            let tid = nat.worker.as_ref().unwrap().as_pthread_t();
+            assert_eq!(crate::qos::class_of(tid), crate::qos::ORDINARY);
+        }
+        drop(nat);
+    }
+
+    /// `spawn_net_worker` runs at the QoS class configured by `fast_cores`.
+    #[test]
+    fn the_worker_asks_for_the_fast_cores() {
+        use std::sync::mpsc;
+        use crate::qos::{FAST, ORDINARY, class_here};
+
+        struct ClassLink(mpsc::Sender<u32>);
+        impl GuestLink for ClassLink {
+            fn deliver(&mut self, host: &NetHost) {
+                let _ = host.pop_rx();
+                let _ = self.0.send(class_here());
+            }
+        }
+
+        for (fast_cores, class) in [(true, FAST), (false, ORDINARY)] {
+            let (host, wake_r) = NetHost::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x77], false, None).unwrap();
+            let (tx, rx) = mpsc::channel();
+            let worker = spawn_net_worker(Arc::clone(&host), wake_r, ClassLink(tx), fast_cores).unwrap();
+            host.from_guest(&arp_request_for_gateway([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x77]));
+            host.wake();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(class), "fast_cores {fast_cores}");
+            host.shutdown();
+            let _ = worker.join();
+        }
+    }
+
+    /// `DnsPool` workers (`kiri-dns-nat-*`) run at the QoS class configured by `fast_cores`.
+    #[test]
+    fn dns_pool_workers_run_at_the_class_they_were_given() {
+        use std::sync::mpsc;
+        use crate::qos::{FAST, ORDINARY, class_here};
+
+        for (fast_cores, class) in [(true, FAST), (false, ORDINARY)] {
+            let (tx, rx) = mpsc::channel();
+            let resolver = DnsResolver(Arc::new(move |query, _, _| {
+                let _ = tx.send(class_here());
+                Some(query.to_vec())
+            }));
+            let (host, _wake_r) = NetHost::new_with_dns_qos(
+                [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x78],
+                false,
+                None,
+                Some(resolver),
+                fast_cores,
+            )
+            .unwrap();
+            let dns_query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1];
+            let frame = build_udp_frame(GW_MAC, GUEST_IP, 53000, GW_IP, 53, &dns_query);
+            host.from_guest(&frame);
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(class), "fast_cores {fast_cores}");
+            host.shutdown();
+        }
+        // Virtualization.framework's SocketNat leaves its DNS pool workers at the ordinary class.
+        let (tx, rx) = mpsc::channel();
+        let resolver = DnsResolver(Arc::new(move |query, _, _| {
+            let _ = tx.send(class_here());
+            Some(query.to_vec())
+        }));
+        let (nat, _vm) = SocketNat::start_with_dns("aa:bb:cc:dd:ee:79", false, None, Some(resolver)).unwrap();
+        let dns_query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1];
+        nat.host.from_guest(&build_udp_frame(GW_MAC, GUEST_IP, 53001, GW_IP, 53, &dns_query));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(ORDINARY));
         drop(nat);
     }
 

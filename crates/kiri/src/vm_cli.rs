@@ -16,7 +16,7 @@ use crate::daemon::engine;
 
 const USAGE: &str = "\
 usage: kiri vm [status]                                VM settings and running state
-       kiri vm set [--vmm auto|hvf|vz] [--shared-nat on|off] [--userspace-nat on|off] [--nested-virtualization on|off]
+       kiri vm set [--vmm auto|hvf|vz] [--shared-nat on|off] [--userspace-nat on|off] [--nested-virtualization on|off] [--fast-cores on|off]
                                                        configure macOS VM settings in vm.json";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -28,6 +28,7 @@ enum Cmd {
         shared_nat: Option<bool>,
         userspace_nat: Option<bool>,
         nested_virtualization: Option<bool>,
+        fast_cores: Option<bool>,
     },
 }
 
@@ -51,6 +52,7 @@ fn parse(args: &[String]) -> Result<Cmd, String> {
             let mut shared_nat = None;
             let mut userspace_nat = None;
             let mut nested_virtualization = None;
+            let mut fast_cores = None;
             let mut it = args[1..].iter().map(String::as_str);
             while let Some(a) = it.next() {
                 let (flag, inline) = a.split_once('=').map_or((a, None), |(f, v)| (f, Some(v)));
@@ -59,14 +61,20 @@ fn parse(args: &[String]) -> Result<Cmd, String> {
                     "--shared-nat" => shared_nat = Some(parse_on_off(flag, inline.or_else(|| it.next()))?),
                     "--userspace-nat" => userspace_nat = Some(parse_on_off(flag, inline.or_else(|| it.next()))?),
                     "--nested-virtualization" => nested_virtualization = Some(parse_on_off(flag, inline.or_else(|| it.next()))?),
+                    "--fast-cores" => fast_cores = Some(parse_on_off(flag, inline.or_else(|| it.next()))?),
                     "-h" | "--help" => return Ok(Cmd::Help),
                     _ => return Err(USAGE.into()),
                 }
             }
-            if vmm.is_none() && shared_nat.is_none() && userspace_nat.is_none() && nested_virtualization.is_none() {
+            if vmm.is_none()
+                && shared_nat.is_none()
+                && userspace_nat.is_none()
+                && nested_virtualization.is_none()
+                && fast_cores.is_none()
+            {
                 return Err(USAGE.into());
             }
-            Ok(Cmd::Set { vmm, shared_nat, userspace_nat, nested_virtualization })
+            Ok(Cmd::Set { vmm, shared_nat, userspace_nat, nested_virtualization, fast_cores })
         }
         _ => Err(USAGE.into()),
     }
@@ -94,6 +102,7 @@ fn save_vm_settings(
     shared_nat: Option<bool>,
     userspace_nat: Option<bool>,
     nested_virtualization: Option<bool>,
+    fast_cores: Option<bool>,
 ) -> io::Result<Value> {
     let mut cfg = read_vm_json(path)?;
     if let Some(backend) = vmm {
@@ -108,6 +117,9 @@ fn save_vm_settings(
     if let Some(enabled) = nested_virtualization {
         cfg["nested_virtualization"] = json!(enabled);
     }
+    if let Some(enabled) = fast_cores {
+        cfg["fast_cores"] = json!(enabled);
+    }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -118,14 +130,14 @@ fn save_vm_settings(
 
 #[cfg(test)]
 fn save_shared_nat(path: &Path, enabled: bool) -> io::Result<Value> {
-    save_vm_settings(path, None, Some(enabled), None, None)
+    save_vm_settings(path, None, Some(enabled), None, None, None)
 }
 
 /// Saves `shared_nat` in `~/.kiri/vm.json` while preserving other keys (`cpus`,
-/// `memory_mib`, `disk_gb`, `nested_virtualization`, `vmm`). Used by Settings -> Network.
+/// `memory_mib`, `disk_gb`, `nested_virtualization`, `vmm`, `fast_cores`). Used by Settings -> Network.
 pub(crate) fn set_shared_nat(enabled: bool) -> io::Result<()> {
     let path = engine::resources_path().ok_or_else(|| io::Error::other("HOME is not set"))?;
-    save_vm_settings(&path, None, Some(enabled), None, None).map(|_| ())
+    save_vm_settings(&path, None, Some(enabled), None, None, None).map(|_| ())
 }
 
 fn on_off(b: bool) -> &'static str {
@@ -134,6 +146,7 @@ fn on_off(b: bool) -> &'static str {
 
 /// `vmm` is `(vm.json, KIRI_VMM, hvf_supported)`.
 /// `userspace` is `userspace_nat` as `(vm.json, KIRI_USERSPACE_NAT)`.
+/// `fast_cores` is `(vm.json, KIRI_FAST_CORES)`.
 #[allow(clippy::too_many_arguments)]
 fn format_status(
     vmm: (Option<&str>, Option<&str>, bool),
@@ -144,6 +157,7 @@ fn format_status(
     env_nested: Option<bool>,
     nested_supported: bool,
     nested_reason: &str,
+    fast_cores: (Option<bool>, Option<bool>),
     path: &Path,
     info: Option<&Value>,
 ) -> String {
@@ -226,6 +240,24 @@ fn format_status(
     }
     out.push('\n');
 
+    let (configured_fast_cores, shell_env_fast_cores) = fast_cores;
+    let env_fast_cores = if let Some(info) = info {
+        info["KiriFastCoresEnv"].as_bool()
+    } else {
+        shell_env_fast_cores
+    };
+    let effective_fast_cores = env_fast_cores.or(configured_fast_cores).unwrap_or(true);
+    out.push_str(&format!("fast cores: {}", on_off(effective_fast_cores)));
+    match (env_fast_cores.is_some(), configured_fast_cores.is_none(), effective_vmm == "hvf") {
+        (true, _, true) => out.push_str(" (set by KIRI_FAST_CORES)"),
+        (true, _, false) => out.push_str(" (set by KIRI_FAST_CORES, only with VM backend hvf)"),
+        (false, true, true) => out.push_str(" (default)"),
+        (false, true, false) => out.push_str(" (default, only with VM backend hvf)"),
+        (false, false, true) => {}
+        (false, false, false) => out.push_str(" (only with VM backend hvf)"),
+    }
+    out.push('\n');
+
     if let Some(info) = info {
         if info["KiriVmAwake"] == true {
             let mode = info["KiriVmUplink"]["mode"].as_str().unwrap_or("");
@@ -242,6 +274,10 @@ fn format_status(
                 "host egress over vsock (shared NAT off)"
             };
             out.push_str(&format!("running VM: {detail}"));
+            let running_fast_cores = running_hvf.then(|| info["KiriFastCores"].as_bool()).flatten();
+            if running_fast_cores == Some(false) {
+                out.push_str(", fast cores off");
+            }
             let daemon_vmm_env = info["KiriVmBackendEnv"].as_str().and_then(engine::parse_vmm_setting);
             let next_vmm = daemon_vmm_env.or(raw_vmm);
             let next_nested_supported = if daemon_vmm_env == Some("hvf") && hvf_supported {
@@ -273,6 +309,15 @@ fn format_status(
                     ));
                 }
             }
+            if let Some(running_fast_cores) = running_fast_cores
+                && !want_vmm_change
+                && running_fast_cores != effective_fast_cores
+            {
+                out.push_str(&format!(
+                    " - restart Kiri to apply fast cores {}",
+                    on_off(effective_fast_cores)
+                ));
+            }
             out.push('\n');
         } else {
             out.push_str("running VM: asleep (applies on next start)\n");
@@ -295,6 +340,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
     let env_nat = engine::shared_nat_env();
     let env_userspace = engine::userspace_nat_env();
     let env_nested = engine::nested_virtualization_env();
+    let env_fast_cores = engine::fast_cores_env();
     match cmd {
         Cmd::Help => unreachable!(),
         Cmd::Status => {
@@ -306,6 +352,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
             let configured_nat = cfg.as_ref().and_then(|v| v["shared_nat"].as_bool());
             let configured_userspace = cfg.as_ref().and_then(|v| v["userspace_nat"].as_bool());
             let configured_nested = cfg.as_ref().and_then(|v| v["nested_virtualization"].as_bool());
+            let configured_fast_cores = cfg.as_ref().and_then(|v| v["fast_cores"].as_bool());
             print!(
                 "{}",
                 format_status(
@@ -317,13 +364,14 @@ pub fn run(args: &[String]) -> io::Result<()> {
                     env_nested,
                     nested_supported,
                     nested_reason,
+                    (configured_fast_cores, env_fast_cores),
                     &path,
                     info.as_ref(),
                 )
             );
             Ok(())
         }
-        Cmd::Set { vmm, shared_nat, userspace_nat, nested_virtualization } => {
+        Cmd::Set { vmm, shared_nat, userspace_nat, nested_virtualization, fast_cores } => {
             if vmm.is_some() && !cfg!(target_os = "macos") {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "VM backend is only configurable on macOS"));
             }
@@ -348,13 +396,16 @@ pub fn run(args: &[String]) -> io::Result<()> {
                     "nested virtualization is only configurable on macOS; Linux uses /dev/kvm directly",
                 ));
             }
+            if fast_cores.is_some() && !cfg!(target_os = "macos") {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "fast cores is only configurable on macOS"));
+            }
             if nested_virtualization == Some(true) && cfg!(target_os = "macos") && !nested_supported {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     format!("nested virtualization is not supported on this Mac ({nested_reason})"),
                 ));
             }
-            let saved = save_vm_settings(&path, vmm, shared_nat, userspace_nat, nested_virtualization)?;
+            let saved = save_vm_settings(&path, vmm, shared_nat, userspace_nat, nested_virtualization, fast_cores)?;
             print!(
                 "{}",
                 format_status(
@@ -366,6 +417,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
                     env_nested,
                     nested_supported,
                     nested_reason,
+                    (saved["fast_cores"].as_bool(), env_fast_cores),
                     &path,
                     info.as_ref(),
                 )
@@ -389,6 +441,15 @@ pub fn run(args: &[String]) -> io::Result<()> {
             if let Some(nv) = nested_virtualization && env_nested.is_some_and(|v| v != nv) {
                 eprintln!("kiri: note: KIRI_NESTED_VIRTUALIZATION is set in this environment and takes precedence over vm.json");
             }
+            if let Some(fc) = fast_cores {
+                if info.is_some() {
+                    if info.as_ref().and_then(|i| i["KiriFastCoresEnv"].as_bool()).is_some_and(|e| e != fc) {
+                        eprintln!("kiri: note: KIRI_FAST_CORES is set in the daemon environment and takes precedence over vm.json");
+                    }
+                } else if env_fast_cores.is_some_and(|e| e != fc) {
+                    eprintln!("kiri: note: KIRI_FAST_CORES is set in this environment and takes precedence over vm.json");
+                }
+            }
             Ok(())
         }
     }
@@ -410,26 +471,34 @@ mod tests {
         assert_eq!(parse(&args("--help")), Ok(Cmd::Help));
         assert_eq!(parse(&args("-h")), Ok(Cmd::Help));
         assert_eq!(parse(&args("help")), Ok(Cmd::Help));
-        assert_eq!(parse(&args("set --vmm hvf")), Ok(Cmd::Set { vmm: Some("hvf"), shared_nat: None, userspace_nat: None, nested_virtualization: None }));
-        assert_eq!(parse(&args("set --vmm=vz")), Ok(Cmd::Set { vmm: Some("vz"), shared_nat: None, userspace_nat: None, nested_virtualization: None }));
-        assert_eq!(parse(&args("set --vmm auto")), Ok(Cmd::Set { vmm: Some("auto"), shared_nat: None, userspace_nat: None, nested_virtualization: None }));
-        assert_eq!(parse(&args("set --shared-nat off")), Ok(Cmd::Set { vmm: None, shared_nat: Some(false), userspace_nat: None, nested_virtualization: None }));
-        assert_eq!(parse(&args("set --shared-nat on")), Ok(Cmd::Set { vmm: None, shared_nat: Some(true), userspace_nat: None, nested_virtualization: None }));
-        assert_eq!(parse(&args("set --shared-nat=false")), Ok(Cmd::Set { vmm: None, shared_nat: Some(false), userspace_nat: None, nested_virtualization: None }));
-        assert_eq!(parse(&args("set --shared-nat=1")), Ok(Cmd::Set { vmm: None, shared_nat: Some(true), userspace_nat: None, nested_virtualization: None }));
-        assert_eq!(parse(&args("set --nested-virtualization on")), Ok(Cmd::Set { vmm: None, shared_nat: None, userspace_nat: None, nested_virtualization: Some(true) }));
-        assert_eq!(parse(&args("set --nested-virtualization=off")), Ok(Cmd::Set { vmm: None, shared_nat: None, userspace_nat: None, nested_virtualization: Some(false) }));
+        assert_eq!(parse(&args("set --vmm hvf")), Ok(Cmd::Set { vmm: Some("hvf"), shared_nat: None, userspace_nat: None, nested_virtualization: None, fast_cores: None }));
+        assert_eq!(parse(&args("set --vmm=vz")), Ok(Cmd::Set { vmm: Some("vz"), shared_nat: None, userspace_nat: None, nested_virtualization: None, fast_cores: None }));
+        assert_eq!(parse(&args("set --vmm auto")), Ok(Cmd::Set { vmm: Some("auto"), shared_nat: None, userspace_nat: None, nested_virtualization: None, fast_cores: None }));
+        assert_eq!(parse(&args("set --shared-nat off")), Ok(Cmd::Set { vmm: None, shared_nat: Some(false), userspace_nat: None, nested_virtualization: None, fast_cores: None }));
+        assert_eq!(parse(&args("set --shared-nat on")), Ok(Cmd::Set { vmm: None, shared_nat: Some(true), userspace_nat: None, nested_virtualization: None, fast_cores: None }));
+        assert_eq!(parse(&args("set --shared-nat=false")), Ok(Cmd::Set { vmm: None, shared_nat: Some(false), userspace_nat: None, nested_virtualization: None, fast_cores: None }));
+        assert_eq!(parse(&args("set --shared-nat=1")), Ok(Cmd::Set { vmm: None, shared_nat: Some(true), userspace_nat: None, nested_virtualization: None, fast_cores: None }));
+        assert_eq!(parse(&args("set --nested-virtualization on")), Ok(Cmd::Set { vmm: None, shared_nat: None, userspace_nat: None, nested_virtualization: Some(true), fast_cores: None }));
+        assert_eq!(parse(&args("set --nested-virtualization=off")), Ok(Cmd::Set { vmm: None, shared_nat: None, userspace_nat: None, nested_virtualization: Some(false), fast_cores: None }));
         assert_eq!(
             parse(&args("set --shared-nat off --nested-virtualization on")),
-            Ok(Cmd::Set { vmm: None, shared_nat: Some(false), userspace_nat: None, nested_virtualization: Some(true) })
+            Ok(Cmd::Set { vmm: None, shared_nat: Some(false), userspace_nat: None, nested_virtualization: Some(true), fast_cores: None })
         );
         assert_eq!(
             parse(&args("set --userspace-nat on")),
-            Ok(Cmd::Set { vmm: None, shared_nat: None, userspace_nat: Some(true), nested_virtualization: None })
+            Ok(Cmd::Set { vmm: None, shared_nat: None, userspace_nat: Some(true), nested_virtualization: None, fast_cores: None })
         );
         assert_eq!(
             parse(&args("set --userspace-nat=off")),
-            Ok(Cmd::Set { vmm: None, shared_nat: None, userspace_nat: Some(false), nested_virtualization: None })
+            Ok(Cmd::Set { vmm: None, shared_nat: None, userspace_nat: Some(false), nested_virtualization: None, fast_cores: None })
+        );
+        assert_eq!(
+            parse(&args("set --fast-cores off")),
+            Ok(Cmd::Set { vmm: None, shared_nat: None, userspace_nat: None, nested_virtualization: None, fast_cores: Some(false) })
+        );
+        assert_eq!(
+            parse(&args("set --fast-cores=on")),
+            Ok(Cmd::Set { vmm: None, shared_nat: None, userspace_nat: None, nested_virtualization: None, fast_cores: Some(true) })
         );
         assert_eq!(parse(&args("set --help")), Ok(Cmd::Help));
     }
@@ -442,6 +511,8 @@ mod tests {
         assert_eq!(parse(&args("set --shared-nat maybe")), Err("--shared-nat: expected on or off, got maybe".into()));
         assert_eq!(parse(&args("set --nested-virtualization")), Err("--nested-virtualization needs on or off".into()));
         assert_eq!(parse(&args("set --nested-virtualization maybe")), Err("--nested-virtualization: expected on or off, got maybe".into()));
+        assert_eq!(parse(&args("set --fast-cores")), Err("--fast-cores needs on or off".into()));
+        assert_eq!(parse(&args("set --fast-cores maybe")), Err("--fast-cores: expected on or off, got maybe".into()));
         for bad in ["set", "set --nat off", "status extra", "bogus"] {
             assert!(parse(&args(bad)).unwrap_err().starts_with("usage:"), "{bad}");
         }
@@ -480,10 +551,15 @@ mod tests {
             read_vm_json(&path).unwrap(),
             json!({"cpus": 4, "memory_mib": 8192, "disk_gb": 128, "shared_nat": true})
         );
-        save_vm_settings(&path, Some("hvf"), None, None, None).unwrap();
+        save_vm_settings(&path, Some("hvf"), None, None, None, None).unwrap();
         assert_eq!(
             read_vm_json(&path).unwrap(),
             json!({"cpus": 4, "memory_mib": 8192, "disk_gb": 128, "shared_nat": true, "vmm": "hvf"})
+        );
+        save_vm_settings(&path, None, None, None, None, Some(false)).unwrap();
+        assert_eq!(
+            read_vm_json(&path).unwrap(),
+            json!({"cpus": 4, "memory_mib": 8192, "disk_gb": 128, "shared_nat": true, "vmm": "hvf", "fast_cores": false})
         );
 
         let _ = std::fs::remove_dir_all(dir);
@@ -495,16 +571,18 @@ mod tests {
         let reason = "requires Apple M3 or newer and macOS 15 or newer";
         // Default on HVF-capable Mac picks hvf and reports effective NAT modes
         // consistently with the engine (shared NAT off, userspace NAT on).
-        let def = format_status((None, None, true), None, None, (None, None), None, None, true, reason, path, None);
+        let def = format_status((None, None, true), None, None, (None, None), None, None, true, reason, (None, None), path, None);
         assert!(def.contains("VM backend: hvf (default)\n"), "{def}");
         assert!(def.contains("shared NAT: off (unused with hvf)\n"), "{def}");
         assert!(def.contains("userspace NAT: on (required by hvf) - the VM's network card skips shared NAT\n"), "{def}");
         assert!(def.contains("nested virtualization: off (default)"), "{def}");
+        assert!(def.contains("fast cores: on (default)\n"), "{def}");
 
-        let def_no_hvf = format_status((None, None, false), None, None, (None, None), None, None, false, reason, path, None);
+        let def_no_hvf = format_status((None, None, false), None, None, (None, None), None, None, false, reason, (None, None), path, None);
         assert!(def_no_hvf.contains("VM backend: vz (default)\n"), "{def_no_hvf}");
         assert!(def_no_hvf.contains("shared NAT: on (default)\n"), "{def_no_hvf}");
         assert!(def_no_hvf.contains("userspace NAT: off (default)\n"), "{def_no_hvf}");
+        assert!(def_no_hvf.contains("fast cores: on (default, only with VM backend hvf)\n"), "{def_no_hvf}");
 
         // Default / auto with nested virtualization enabled selects vz automatically.
         let off = format_status(
@@ -516,6 +594,7 @@ mod tests {
             None,
             true,
             reason,
+            (None, None),
             path,
             Some(&json!({"KiriVmAwake": true, "KiriVmUplink": {"mode": "dhcp"}, "KiriNestedVirtualization": false})),
         );
@@ -533,6 +612,7 @@ mod tests {
             None,
             true,
             reason,
+            (None, None),
             path,
             Some(&json!({"KiriVmAwake": true, "KiriVmUplink": {"mode": "host-egress"}, "KiriNestedVirtualization": true})),
         );
@@ -549,6 +629,7 @@ mod tests {
             None,
             true,
             reason,
+            (None, None),
             path,
             Some(&json!({"KiriVmAwake": true, "KiriVmUplink": {"mode": "dhcp"}})),
         );
@@ -563,6 +644,7 @@ mod tests {
             None,
             true,
             reason,
+            (None, None),
             path,
             Some(&json!({"KiriVmAwake": true, "KiriVmUplink": {"mode": "dhcp", "nat": "userspace"}})),
         );
@@ -580,11 +662,100 @@ mod tests {
             None,
             true,
             reason,
+            (None, None),
             path,
-            Some(&json!({"KiriVmAwake": true, "KiriVmBackend": "hvf", "KiriVmUplink": {"mode": "dhcp", "nat": "userspace"}, "KiriNestedVirtualization": false})),
+            Some(&json!({"KiriVmAwake": true, "KiriVmBackend": "hvf", "KiriFastCores": true, "KiriVmUplink": {"mode": "dhcp", "nat": "userspace"}, "KiriNestedVirtualization": false})),
         );
         assert!(running_hvf.contains("running VM: userspace NAT (Hypervisor.framework)\n"), "{running_hvf}");
         assert!(!running_hvf.contains("restart Kiri"), "{running_hvf}");
+
+        // Fast cores turned off in vm.json while running HVF with fast cores on asks to restart.
+        let fast_cores_off = format_status(
+            (None, None, true),
+            None,
+            None,
+            (None, None),
+            None,
+            None,
+            true,
+            reason,
+            (Some(false), None),
+            path,
+            Some(&json!({"KiriVmAwake": true, "KiriVmBackend": "hvf", "KiriFastCores": true, "KiriVmUplink": {"mode": "dhcp", "nat": "userspace"}})),
+        );
+        assert!(fast_cores_off.contains("fast cores: off\n"), "{fast_cores_off}");
+        assert!(fast_cores_off.contains("restart Kiri to apply fast cores off"), "{fast_cores_off}");
+
+        // Running HVF with fast cores off matches vm.json off without asking to restart,
+        // and reports "fast cores off" in running VM state.
+        let fast_cores_off_aligned = format_status(
+            (None, None, true),
+            None,
+            None,
+            (None, None),
+            None,
+            None,
+            true,
+            reason,
+            (Some(false), None),
+            path,
+            Some(&json!({"KiriVmAwake": true, "KiriVmBackend": "hvf", "KiriFastCores": false, "KiriVmUplink": {"mode": "dhcp", "nat": "userspace"}})),
+        );
+        assert!(fast_cores_off_aligned.contains("running VM: userspace NAT (Hypervisor.framework), fast cores off\n"), "{fast_cores_off_aligned}");
+        assert!(!fast_cores_off_aligned.contains("restart Kiri"), "{fast_cores_off_aligned}");
+
+        // When the daemon's own KIRI_FAST_CORES=off env overrides vm.json default (on),
+        // both header and running VM reflect it without falsely advising a restart.
+        let daemon_fast_cores_env = format_status(
+            (None, None, true),
+            None,
+            None,
+            (None, None),
+            None,
+            None,
+            true,
+            reason,
+            (None, None),
+            path,
+            Some(&json!({"KiriVmAwake": true, "KiriVmBackend": "hvf", "KiriFastCores": false, "KiriFastCoresEnv": false, "KiriVmUplink": {"mode": "dhcp", "nat": "userspace"}})),
+        );
+        assert!(daemon_fast_cores_env.contains("fast cores: off (set by KIRI_FAST_CORES)\n"), "{daemon_fast_cores_env}");
+        assert!(daemon_fast_cores_env.contains("running VM: userspace NAT (Hypervisor.framework), fast cores off\n"), "{daemon_fast_cores_env}");
+        assert!(!daemon_fast_cores_env.contains("restart Kiri"), "{daemon_fast_cores_env}");
+
+        // A shell-only KIRI_FAST_CORES=off while the daemon runs without it does not
+        // contradict the daemon or emit a false restart hint.
+        let shell_only_fast_cores_env = format_status(
+            (None, None, true),
+            None,
+            None,
+            (None, None),
+            None,
+            None,
+            true,
+            reason,
+            (None, Some(false)),
+            path,
+            Some(&json!({"KiriVmAwake": true, "KiriVmBackend": "hvf", "KiriFastCores": true, "KiriVmUplink": {"mode": "dhcp", "nat": "userspace"}})),
+        );
+        assert!(shell_only_fast_cores_env.contains("fast cores: on (default)\n"), "{shell_only_fast_cores_env}");
+        assert!(!shell_only_fast_cores_env.contains("restart Kiri"), "{shell_only_fast_cores_env}");
+
+        // Older daemon without KiriFastCores does not falsely advise restarting.
+        let older_daemon = format_status(
+            (None, None, true),
+            None,
+            None,
+            (None, None),
+            None,
+            None,
+            true,
+            reason,
+            (Some(false), None),
+            path,
+            Some(&json!({"KiriVmAwake": true, "KiriVmBackend": "hvf", "KiriVmUplink": {"mode": "dhcp", "nat": "userspace"}})),
+        );
+        assert!(!older_daemon.contains("restart Kiri"), "{older_daemon}");
 
         // Enabling nested virtualization while awake on HVF under auto asks to
         // restart so auto switches to vz for /dev/kvm.
@@ -597,6 +768,7 @@ mod tests {
             None,
             true,
             reason,
+            (None, None),
             path,
             Some(&json!({"KiriVmAwake": true, "KiriVmBackend": "hvf", "KiriVmUplink": {"mode": "dhcp", "nat": "userspace"}, "KiriNestedVirtualization": false})),
         );
@@ -613,13 +785,15 @@ mod tests {
             None,
             true,
             reason,
+            (None, None),
             path,
             Some(&json!({"KiriVmAwake": true, "KiriVmBackend": "vz", "KiriVmUplink": {"mode": "dhcp"}})),
         );
         assert!(switch_to_hvf.contains("VM backend: hvf\n"), "{switch_to_hvf}");
         assert!(switch_to_hvf.contains("restart Kiri to apply VM backend hvf"), "{switch_to_hvf}");
 
-        // Switching back HVF -> VZ in vm.json while HVF is awake asks to restart.
+        // Switching back HVF -> VZ in vm.json while HVF is awake (even with fast cores off)
+        // places ", fast cores off" before the restart hint and omits a redundant fast cores hint.
         let switch_to_vz = format_status(
             (Some("vz"), None, true),
             None,
@@ -629,11 +803,17 @@ mod tests {
             None,
             true,
             reason,
+            (Some(false), None),
             path,
-            Some(&json!({"KiriVmAwake": true, "KiriVmBackend": "hvf", "KiriVmUplink": {"mode": "dhcp", "nat": "userspace"}})),
+            Some(&json!({"KiriVmAwake": true, "KiriVmBackend": "hvf", "KiriFastCores": false, "KiriVmUplink": {"mode": "dhcp", "nat": "userspace"}})),
         );
         assert!(switch_to_vz.contains("VM backend: vz\n"), "{switch_to_vz}");
-        assert!(switch_to_vz.contains("restart Kiri to apply VM backend vz"), "{switch_to_vz}");
+        assert!(switch_to_vz.contains("fast cores: off (only with VM backend hvf)\n"), "{switch_to_vz}");
+        assert!(
+            switch_to_vz.contains("running VM: userspace NAT (Hypervisor.framework), fast cores off - restart Kiri to apply VM backend vz\n"),
+            "{switch_to_vz}"
+        );
+        assert!(!switch_to_vz.contains("apply fast cores"), "{switch_to_vz}");
 
         // Under auto without nested virt, an awake HVF VM matches the effective
         // backend and does not ask to restart.
@@ -646,6 +826,7 @@ mod tests {
             None,
             true,
             reason,
+            (None, None),
             path,
             Some(&json!({"KiriVmAwake": true, "KiriVmBackend": "hvf", "KiriVmUplink": {"mode": "dhcp", "nat": "userspace"}})),
         );
@@ -663,6 +844,7 @@ mod tests {
             None,
             true,
             reason,
+            (None, None),
             path,
             Some(&json!({"KiriVmAwake": true, "KiriVmBackend": "hvf", "KiriVmBackendEnv": "hvf", "KiriVmUplink": {"mode": "dhcp", "nat": "userspace"}, "KiriNestedVirtualization": false})),
         );
@@ -679,30 +861,33 @@ mod tests {
             None,
             true,
             reason,
+            (None, None),
             path,
             Some(&json!({"KiriVmAwake": true, "KiriVmBackend": "vz", "KiriVmBackendEnv": "vz", "KiriVmUplink": {"mode": "dhcp"}})),
         );
         assert!(!daemon_env_vz.contains("restart Kiri"), "{daemon_env_vz}");
 
-        let env_auto = format_status((Some("vz"), Some("auto"), true), None, None, (None, None), None, None, true, reason, path, None);
+        let env_auto = format_status((Some("vz"), Some("auto"), true), None, None, (None, None), None, None, true, reason, (None, None), path, None);
         assert!(env_auto.contains("VM backend: hvf (auto, set by KIRI_VMM)\n"), "{env_auto}");
 
-        let env_auto_nested = format_status((Some("hvf"), Some("auto"), true), None, None, (None, None), Some(true), None, true, reason, path, None);
+        let env_auto_nested = format_status((Some("hvf"), Some("auto"), true), None, None, (None, None), Some(true), None, true, reason, (None, None), path, None);
         assert!(env_auto_nested.contains("VM backend: vz (auto, nested virtualization, set by KIRI_VMM)\n"), "{env_auto_nested}");
 
-        let unsupported = format_status((Some("hvf"), None, false), None, None, (None, None), None, None, false, reason, path, None);
+        let unsupported = format_status((Some("hvf"), None, false), None, None, (None, None), None, None, false, reason, (None, None), path, None);
         assert!(unsupported.contains("VM backend: vz - hvf unsupported on this Mac"), "{unsupported}");
         assert!(unsupported.contains("unsupported on this Mac (requires Apple M3 or newer and macOS 15 or newer)"), "{unsupported}");
 
-        let overridden = format_status((Some("vz"), Some("hvf"), true), Some(true), Some(false), (None, None), Some(false), Some(true), true, reason, path, None);
+        let overridden = format_status((Some("vz"), Some("hvf"), true), Some(true), Some(false), (None, None), Some(false), Some(true), true, reason, (Some(true), Some(false)), path, None);
         assert!(overridden.contains("VM backend: hvf (set by KIRI_VMM)\n"), "{overridden}");
         assert!(overridden.contains("shared NAT: off (unused with hvf)\n"), "{overridden}");
         assert!(overridden.contains("userspace NAT: on (required by hvf)"), "{overridden}");
         assert!(overridden.contains("nested virtualization: on (set by KIRI_NESTED_VIRTUALIZATION)"), "{overridden}");
+        assert!(overridden.contains("fast cores: off (set by KIRI_FAST_CORES)\n"), "{overridden}");
 
-        let overridden_vz = format_status((Some("hvf"), Some("vz"), true), Some(true), Some(false), (None, None), Some(false), Some(true), true, reason, path, None);
+        let overridden_vz = format_status((Some("hvf"), Some("vz"), true), Some(true), Some(false), (None, None), Some(false), Some(true), true, reason, (Some(true), Some(false)), path, None);
         assert!(overridden_vz.contains("VM backend: vz (set by KIRI_VMM)\n"), "{overridden_vz}");
         assert!(overridden_vz.contains("shared NAT: off (set by KIRI_SHARED_NAT)"), "{overridden_vz}");
         assert!(overridden_vz.contains("nested virtualization: on (set by KIRI_NESTED_VIRTUALIZATION)"), "{overridden_vz}");
+        assert!(overridden_vz.contains("fast cores: off (set by KIRI_FAST_CORES, only with VM backend hvf)\n"), "{overridden_vz}");
     }
 }

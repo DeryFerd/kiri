@@ -1130,3 +1130,6 @@ ij-legacy-salvaged	#1608	upgrading from a truncated legacy images.json on a Linu
 ij-legacy-info-warns	#1608	upgrading from a truncated legacy images.json on a Linux host must keep images.json.corrupt-* and warn in docker info
 ij-legacy-file-untouched	#1608	upgrading from legacy images.json must never modify or overwrite the original file
 ij-legacy-warning-gone	#1608	restoring clean images.db and removing legacy corrupt copies clears the docker info warning
+crates/kiri-vmm/src/qos.rs::only_the_thread_that_asks_is_raised	#1609	HVF fast_cores QoS elevation must apply only to VM threads that ask for it without raising spawned child threads
+crates/kiri-vmm/src/hvf/virtio.rs::pooled_workers_run_at_the_class_they_were_given	#1609	HVF shared-folder pooled virtio workers (kiri-fs-io-*) must run at the configured fast_cores QoS class
+crates/kiri-vmm/src/usernet.rs::dns_pool_workers_run_at_the_class_they_were_given	#1609	HVF userspace NAT DNS pool workers (kiri-dns-nat-*) must run at the configured fast_cores QoS class

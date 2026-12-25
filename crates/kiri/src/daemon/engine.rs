@@ -813,6 +813,35 @@ pub fn nested_virtualization_unsupported_reason() -> &'static str {
     kiri_vmm::nested_virtualization_unsupported_reason()
 }
 
+/// Configured `fast_cores` from `vm.json`, if present (#1609).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn vm_fast_cores_config() -> Option<bool> {
+    resources()["fast_cores"].as_bool()
+}
+
+/// Explicit `KIRI_FAST_CORES` override from the environment, if valid.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn fast_cores_env() -> Option<bool> {
+    std::env::var("KIRI_FAST_CORES").ok().and_then(|v| parse_bool_env(&v))
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn fast_cores_for(env: Option<&str>, configured: Option<bool>) -> bool {
+    env.and_then(parse_bool_env).or(configured).unwrap_or(true)
+}
+
+/// Whether the macOS Hypervisor.framework VM asks macOS to schedule its vCPU
+/// and device I/O threads on the performance cores (`KIRI_FAST_CORES`, else
+/// `vm.json`'s `fast_cores`, else `true`) (#1609).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn fast_cores() -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let env = std::env::var("KIRI_FAST_CORES").ok();
+    fast_cores_for(env.as_deref(), vm_fast_cores_config())
+}
+
 /// The most swap Settings → Resources offers, in MiB.
 pub const MAX_SWAP_MIB: u64 = 16 << 10;
 
@@ -3464,6 +3493,8 @@ pub struct Engine {
     shared_nat: std::sync::atomic::AtomicBool,
     /// Whether the running macOS VM booted with Kiri's native Hypervisor.framework backend.
     running_hvf: std::sync::atomic::AtomicBool,
+    /// Whether the running macOS Hypervisor.framework VM asked macOS for the performance cores.
+    fast_cores: std::sync::atomic::AtomicBool,
     /// Whether the running macOS VM booted with nested virtualization (`/dev/kvm`).
     nested_virtualization: std::sync::atomic::AtomicBool,
     /// Whether the running macOS VM dynamically adjusts its memory balloon
@@ -3789,6 +3820,7 @@ impl Engine {
             swap_mib: std::sync::atomic::AtomicU64::new(vm_swap_mib()),
             shared_nat: std::sync::atomic::AtomicBool::new(shared_nat()),
             running_hvf: std::sync::atomic::AtomicBool::new(kiri_vmm::hvf_active()),
+            fast_cores: std::sync::atomic::AtomicBool::new(false),
             nested_virtualization: std::sync::atomic::AtomicBool::new(false),
             balloon_enabled: std::sync::atomic::AtomicBool::new(balloon_enabled()),
             memory_min: std::sync::atomic::AtomicU64::new(memory_min_bytes(ceiling)),
@@ -4137,12 +4169,14 @@ impl Engine {
         let (ceiling, cpus, disk_cfg, shared_nat_cfg, balloon, swap) = (memory_ceiling(), vm_cpus(), vm_disk_gb_config(), shared_nat(), balloon_enabled(), vm_swap_mib());
         // Kiri's userspace NAT (and the native HVF backend) replaces shared NAT (InternetSharing).
         let (shared_nat, userspace_nat) = effective_nat_modes(shared_nat_cfg, userspace_nat(), active_hvf);
+        let fast_cores = active_hvf && fast_cores();
         let memory_min = memory_min_bytes(ceiling);
         self.ceiling.store(ceiling, std::sync::atomic::Ordering::Relaxed);
         self.cpus.store(cpus, std::sync::atomic::Ordering::Relaxed);
         self.swap_mib.store(swap, std::sync::atomic::Ordering::Relaxed);
         self.shared_nat.store(shared_nat, std::sync::atomic::Ordering::Relaxed);
         self.running_hvf.store(active_hvf, std::sync::atomic::Ordering::Relaxed);
+        self.fast_cores.store(fast_cores, std::sync::atomic::Ordering::Relaxed);
         self.nested_virtualization.store(active_nested, std::sync::atomic::Ordering::Relaxed);
         self.balloon_enabled.store(balloon, std::sync::atomic::Ordering::Relaxed);
         self.memory_min.store(memory_min, std::sync::atomic::Ordering::Relaxed);
@@ -4171,6 +4205,7 @@ impl Engine {
             swap_mib: Some(swap),
             nested_virtualization: Some(active_nested),
             vmm: Some(vmm_cfg.unwrap_or("auto")),
+            fast_cores: Some(fast_cores),
             ..Default::default()
         })
         .map_err(|e| {
@@ -5218,6 +5253,12 @@ impl Engine {
     /// Whether the running macOS VM booted with nested virtualization (`/dev/kvm`).
     pub fn nested_virtualization(&self) -> bool {
         self.nested_virtualization.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether the running macOS Hypervisor.framework VM asked macOS for the performance cores.
+    #[cfg(target_os = "macos")]
+    pub fn fast_cores(&self) -> bool {
+        self.fast_cores.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The Mac folders and files that running containers bind-mount, as
@@ -20571,5 +20612,17 @@ mod random_tests {
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fast_cores_are_on_unless_turned_off() {
+        assert!(super::fast_cores_for(None, None));
+        assert!(!super::fast_cores_for(None, Some(false)));
+        assert!(super::fast_cores_for(None, Some(true)));
+        assert!(!super::fast_cores_for(Some("0"), Some(true)));
+        assert!(!super::fast_cores_for(Some("off"), Some(true)));
+        assert!(super::fast_cores_for(Some("on"), Some(false)));
+        assert!(!super::fast_cores_for(Some("bogus"), Some(false)));
+        assert!(super::fast_cores_for(Some("bogus"), None));
     }
 }

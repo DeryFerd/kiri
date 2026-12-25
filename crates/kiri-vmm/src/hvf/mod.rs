@@ -43,6 +43,8 @@ use vcpu::{CpuStart, CpuWakeSlot, MmioRange, MmioTarget, StartRendezvous, StopCa
 use virtio::{AsyncVirtioMmio, ExitTracker, PooledVirtioMmio, VirtioBalloon, VirtioConsole, VirtioMmio};
 use vsock::{ListenerCallback, VirtioVsock, VsockHost, spawn_vsock_worker};
 
+use crate::qos::with_fast_cores;
+
 const VIRTIO_MMIO_BASE: u64 = 0x0a00_0000;
 const VIRTIO_MMIO_STRIDE: u64 = 0x200;
 const VIRTIO_FS_WORKERS: usize = 4;
@@ -465,6 +467,7 @@ impl HvfVm {
                         Arc::clone(&mem),
                         dev,
                         Some(Arc::clone(&exit_tracker)),
+                        cfg.fast_cores,
                     )?)
                 }
                 None => None,
@@ -486,6 +489,7 @@ impl HvfVm {
                         Arc::clone(&mem),
                         VirtioFs::new(share),
                         Some(Arc::clone(&exit_tracker)),
+                        cfg.fast_cores,
                     )?)
                 }
                 None => None,
@@ -497,8 +501,13 @@ impl HvfVm {
                     let net_base = layout.virtio_base + VIRTIO_MMIO_STRIDE * 5;
                     slots.push(VirtioSlot { base: net_base, size: VIRTIO_MMIO_STRIDE, spi: net_intid - 32 });
                     mmio_ranges.push(MmioRange { base: net_base, size: VIRTIO_MMIO_STRIDE, target: MmioTarget::Net });
-                    let (nh, nwake_r) =
-                        NetHost::new_with_dns(mac, cfg.host_loopback, cfg.router_port, cfg.dns_resolver.clone())?;
+                    let (nh, nwake_r) = NetHost::new_with_dns_qos(
+                        mac,
+                        cfg.host_loopback,
+                        cfg.router_port,
+                        cfg.dns_resolver.clone(),
+                        cfg.fast_cores,
+                    )?;
                     let nm = Arc::new(Mutex::new(VirtioMmio::new(
                         net_base,
                         VIRTIO_MMIO_STRIDE,
@@ -512,6 +521,7 @@ impl HvfVm {
                         Arc::clone(&nh),
                         nwake_r,
                         VirtioLink::new(Arc::clone(&nm), Some(net_guard)),
+                        cfg.fast_cores,
                     )?;
                     (Some(nh), Some(nm), Some(nt))
                 }
@@ -598,7 +608,7 @@ impl HvfVm {
                 let _keep = &vsock_guard;
                 vsock_dev.lock().unwrap_or_else(|e| e.into_inner()).serve_queue(queue);
             };
-            let mut vsock_thread = match spawn_vsock_worker(Arc::clone(&vsock_host), wake_r, serve) {
+            let mut vsock_thread = match spawn_vsock_worker(Arc::clone(&vsock_host), wake_r, serve, cfg.fast_cores) {
                 Ok(h) => Some(h),
                 Err(e) => {
                     if let Some(nh) = &net_host {
@@ -652,10 +662,12 @@ impl HvfVm {
             for cpu_idx in 0..cpus {
                 let s = Arc::clone(&shared);
                 let vcpu_guard = exit_tracker.track();
-                match thread::Builder::new().name(format!("kiri-vcpu-{cpu_idx}")).spawn(move || {
-                    let _guard = vcpu_guard;
-                    run_vcpu(cpu_idx, s)
-                }) {
+                match thread::Builder::new()
+                    .name(format!("kiri-vcpu-{cpu_idx}"))
+                    .spawn(with_fast_cores(cfg.fast_cores, move || {
+                        let _guard = vcpu_guard;
+                        run_vcpu(cpu_idx, s)
+                    })) {
                     Ok(h) => vcpu_threads.push(h),
                     Err(e) => {
                         vsock_host.shutdown();
@@ -1204,6 +1216,7 @@ mod tests {
             router_port: None,
             dns_resolver: None,
             nested_virtualization: true,
+            fast_cores: true,
         };
         let e = HvfVm::start(cfg).err().expect("refused");
         assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{e}");

@@ -792,6 +792,7 @@ fn info(engine: &Engine) -> Value {
     };
     let mem_total = info_mem_total(engine.guest_memory(), fallback_mem);
     let mem_status = engine.memory_status();
+    let awake = engine.is_awake();
     let mut v = json!({
         "ID": "kiri",
         "Name": "kiri",
@@ -829,7 +830,7 @@ fn info(engine: &Engine) -> Value {
         "IndexServerAddress": "https://index.docker.io/v1/",
         "RegistryConfig": super::daemon_json::info(),
         "KiriAgentMemory": engine.agent_rss().unwrap_or(0),
-        "KiriVmAwake": engine.is_awake(),
+        "KiriVmAwake": awake,
         "KiriVmBackend": engine.vmm_backend(),
         "KiriVmBackendSource": super::engine::vmm_backend_source(),
         "KiriVmUplink": engine.uplink_info(),
@@ -853,6 +854,10 @@ fn info(engine: &Engine) -> Value {
         if let Some(env_vmm) = super::engine::vmm_env() {
             v["KiriVmBackendEnv"] = json!(env_vmm);
         }
+        if let Some(env_fast) = super::engine::fast_cores_env() {
+            v["KiriFastCoresEnv"] = json!(env_fast);
+        }
+        v["KiriFastCores"] = json!(awake && engine.fast_cores());
         v["KiriNestedVirtualization"] = json!(engine.nested_virtualization());
         v["KiriNestedVirtualizationConfigured"] = json!(super::engine::nested_virtualization());
         v["KiriNestedVirtualizationSupported"] = json!(super::engine::nested_virtualization_supported());
@@ -11766,6 +11771,8 @@ mod network_option_tests {
         let info = super::info(&engine);
         assert_eq!(info["MemTotal"], json!(expected));
         assert!(info["MemTotal"].as_u64().unwrap() > 0);
+        #[cfg(target_os = "macos")]
+        assert_eq!(info["KiriFastCores"], json!(false));
         // Zero-valued guest stats fall back, while non-zero live guest memory wins.
         assert_eq!(super::info_mem_total(None, 8 << 30), 8 << 30);
         assert_eq!(super::info_mem_total(Some((0, 0)), 8 << 30), 8 << 30);

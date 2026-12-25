@@ -163,6 +163,10 @@ pub struct BootOptions {
     /// `"vmm"` from `vm.json`; the daemon passes its locked-in choice so a
     /// concurrent `kiri vm set --vmm` mid-boot cannot flip the backend.
     pub vmm: Option<&'static str>,
+    /// Whether the macOS Hypervisor.framework VM asks macOS to run its vCPU and
+    /// device I/O threads on the performance cores (`None` reads
+    /// `KIRI_FAST_CORES` / `vm.json`'s `fast_cores`, default `true`) (#1609).
+    pub fast_cores: Option<bool>,
 }
 
 fn console_output(opts: &BootOptions) -> io::Result<Option<OwnedFd>> {
@@ -350,6 +354,7 @@ impl Guest {
             share: opts.data_disk.then(mac_share),
             rosetta_tag: (opts.data_disk && !kiri_vmm::hvf_active()).then(|| "rosetta".to_owned()),
             nested_virtualization,
+            fast_cores: opts.fast_cores.unwrap_or_else(crate::daemon::engine::fast_cores),
         };
         if !cfg.kernel.is_file() {
             return Err(missing_kernel(&cfg.kernel, std::env::current_exe().ok().as_deref()));
