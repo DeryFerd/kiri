@@ -13,6 +13,7 @@ mod connect;
 pub mod diffid;
 #[doc(hidden)]
 pub mod fault;
+mod imagedb;
 pub mod jsonfile;
 pub mod layout;
 pub mod mirror;

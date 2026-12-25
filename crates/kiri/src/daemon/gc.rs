@@ -415,6 +415,11 @@ pub fn collect(engine: &Engine, at_start: bool) -> io::Result<Report> {
         return Ok(Report::default());
     }
     let store = &engine.store;
+    if !matches!(store.index_damage(), Ok(None)) {
+        // The image index is damaged or unreadable: keep all blobs until the
+        // corrupt backup copy is removed so lost images do not lose shared layers.
+        return Ok(Report::default());
+    }
     let now = SystemTime::now();
     let mut report = Report::default();
     let mut keep = docker_closure(engine)?;

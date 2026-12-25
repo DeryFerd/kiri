@@ -2229,7 +2229,22 @@ fn image_damage_message(damage: &io::Result<Option<kiri_image::store::IndexDamag
     };
     let copies = d.copies.iter().map(|c| c.display().to_string()).collect::<Vec<_>>().join(", ");
     let (one, kept) = if d.copies.len() == 1 { ("a copy of it is", "the copy is") } else { ("copies are", "the copies are") };
+    let has_binary_db_copy = d.copies.iter().any(|c| {
+        if !c
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("images.db.corrupt-"))
+        {
+            return false;
+        }
+        let mut buf = [0u8; 64];
+        match std::fs::File::open(c).and_then(|mut f| io::Read::read(&mut f, &mut buf)) {
+            Ok(n) => !buf[..n].trim_ascii_start().starts_with(b"["),
+            Err(_) => true,
+        }
+    });
     let missing = match d.missing.len() {
+        0 if has_binary_db_copy => "Some images may be missing from `docker images`; pulled ones can be pulled again, and built or committed layers are kept while the copy remains.".to_owned(),
         0 => "Every image it names is listed again.".to_owned(),
         n => format!("{n} image(s) it names are missing from `docker images`: {}. Pulled ones can be pulled again; built or committed ones are in the copy.", d.missing.join(", ")),
     };

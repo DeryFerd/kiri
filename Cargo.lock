@@ -1212,6 +1212,7 @@ dependencies = [
  "kiri-zstd",
  "libc",
  "rcgen",
+ "redb",
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",

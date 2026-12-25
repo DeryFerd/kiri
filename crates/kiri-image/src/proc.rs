@@ -54,10 +54,28 @@ pub(crate) fn alive(_pid: u32) -> bool {
     true
 }
 
+/// Effective Unix user ID of this process.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub(crate) fn euid() -> u32 {
+    // SAFETY: geteuid takes nothing and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
 /// Whether this process runs as root, whom file modes do not stop.
 #[cfg(all(test, unix))]
-#[allow(unsafe_code)]
 pub(crate) fn is_root() -> bool {
-    // SAFETY: geteuid takes nothing and cannot fail.
-    unsafe { libc::geteuid() == 0 }
+    euid() == 0
+}
+
+/// Immediately terminates the current test child process with `SIGKILL`,
+/// without relying on an external `kill` binary in minimal containers.
+#[cfg(all(test, unix))]
+#[allow(unsafe_code)]
+pub(crate) fn kill_self() -> ! {
+    // SAFETY: `raise(SIGKILL)` terminates the calling process unconditionally.
+    unsafe {
+        libc::raise(libc::SIGKILL);
+    }
+    std::process::abort()
 }

@@ -12,6 +12,7 @@ publish.workspace = true
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 kiri-proto = { path = "../kiri-proto" }
 kiri-zstd = { path = "../kiri-zstd" }
+redb = "5.0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

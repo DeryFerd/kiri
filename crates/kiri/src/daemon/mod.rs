@@ -879,15 +879,22 @@ fn serve_each_inner(
 /// never finishes by itself (#1369).
 pub(super) const STORE_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Non-mutating read probe of the store's `images.json`: exercises the exact
-/// `File::open` / `read` path that hangs under a blocked volume or macOS TCC
-/// wait (#1369) without acquiring `INDEX_LOCK` or rewriting a corrupt index.
+/// Non-mutating read probe of the store's `images.db` and legacy
+/// `images.json`: exercises the exact `File::open` / `read` path on both files
+/// that hangs under a blocked volume or macOS TCC wait (#1369) without
+/// acquiring `INDEX_LOCK` or rewriting a corrupt index.
 fn probe_store_index(root: &std::path::Path) -> io::Result<()> {
-    match std::fs::read(root.join("images.json")) {
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+    for name in ["images.db", "images.json"] {
+        match std::fs::File::open(root.join(name)) {
+            Ok(mut f) => {
+                let mut buf = [0u8; 64];
+                let _ = io::Read::read(&mut f, &mut buf)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
     }
+    Ok(())
 }
 
 /// Opens the image store and runs its start-up check, returning it with its

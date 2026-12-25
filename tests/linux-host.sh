@@ -449,21 +449,34 @@ t cj-legacy-copy-kept "containers.json.corrupt-" "ls $ST"
 t cj-legacy-file-untouched "cut" "cat $ST/containers.json"
 t cj-legacy-cleanup "done" "docker rm -f cj-leg-ok >/dev/null 2>&1; rm -f $ST/containers.json $ST/containers.json.corrupt-*; echo done"
 $D restart -t 20 "$N" >/dev/null; up
-# An images.json cut short loses its newest image (a commit here). The
-# repair is a docker info warning naming the copy and the lost image, and
-# the lost image's unpacked layers are kept, also at the next start (#440).
+# A truncated images.db copies itself aside as images.db.corrupt-* and warns
+# in docker info while keeping every unpacked layer, also at the next start (#440, #1608).
 t ij-setup "ok" "docker run --name ij alpine:3.21 sh -c 'echo local > /local' >/dev/null && docker commit ij local/ij:1 >/dev/null && docker rm ij >/dev/null && echo ok"
 IJ_LAYERS=$($D exec "$N" sh -c 'ls /var/lib/kiri/layers | wc -l' | tr -d ' ')
+IJ_ALP_CFG=$($D exec "$N" sh -c "docker image inspect --format '{{.Id}}' alpine:3.21")
 $D stop -t 20 "$N" >/dev/null
-$D run --rm --name "$N-edit" -v "$N"-store:/s alpine sh -c 'f=/s/images.json; truncate -s $(( $(stat -c %s $f) - 40 )) $f' >/dev/null
+$D run --rm --name "$N-edit" -v "$N"-store:/s alpine sh -c 'cp /s/images.db /s/images.db.saved && truncate -s 64 /s/images.db' >/dev/null
 $D start "$N" >/dev/null; up
-t ij-info-warns "images.json.corrupt-" "docker images -q >/dev/null; docker info --format '{{json .Warnings}}'"
-t ij-info-names-lost "local/ij:1" "docker info --format '{{json .Warnings}}'"
-t ij-layers-kept "layers $IJ_LAYERS" "docker run --rm alpine:3.21 true; echo layers \$(ls /var/lib/kiri/layers | wc -l)"
+t ij-info-warns "images.db.corrupt-" "docker images -q >/dev/null; docker info --format '{{json .Warnings}}'"
+t ij-layers-kept "layers $IJ_LAYERS" "docker run --rm alpine:3.21 true && echo layers \$(ls /var/lib/kiri/layers | wc -l)"
 $D restart -t 20 "$N" >/dev/null; up
-t ij-layers-kept-next-start "layers $IJ_LAYERS" "docker run --rm alpine:3.21 true; echo layers \$(ls /var/lib/kiri/layers | wc -l)"
-t ij-cleanup "done" "rm -f $ST/images.json.corrupt-*; echo done"
+t ij-layers-kept-next-start "layers $IJ_LAYERS" "docker run --rm alpine:3.21 true && echo layers \$(ls /var/lib/kiri/layers | wc -l)"
+t ij-cleanup "done" "rm -f $ST/images.db.corrupt-*; echo done"
 t ij-warning-gone "[]" "docker info --format '{{json .Warnings}}'"
+# A legacy images.json (upgrade from v0.3.4) cut short mid-record salvages
+# complete images into images.db, names the lost image in docker info via
+# images.json.corrupt-*, and keeps legacy images.json untouched (#440, #1608).
+$D stop -t 20 "$N" >/dev/null
+$D run --rm --name "$N-edit" -v "$N"-store:/s -e CFG="$IJ_ALP_CFG" alpine sh -c 'rm -f /s/images.db /s/images.json.corrupt-* && printf "[{\"name\":\"local/ok:1\",\"digest\":\"%s\",\"config_digest\":\"%s\",\"layers\":[],\"size\":0,\"platform\":\"linux/amd64\",\"created\":\"\",\"pulled_at\":1,\"config\":{}},{\"name\":\"local/ij:1\",\"dig" "$CFG" "$CFG" > /s/images.json' >/dev/null
+$D start "$N" >/dev/null; up
+t ij-legacy-salvaged "local/ok:1" "docker images --format '{{.Repository}}:{{.Tag}}'"
+t ij-legacy-info-warns "images.json.corrupt-" "docker info --format '{{json .Warnings}}'"
+t ij-info-names-lost "local/ij:1" "docker info --format '{{json .Warnings}}'"
+t ij-legacy-file-untouched "local/ij:1" "cat $ST/images.json"
+$D stop -t 20 "$N" >/dev/null
+$D run --rm --name "$N-edit" -v "$N"-store:/s alpine sh -c 'mv /s/images.db.saved /s/images.db && rm -f /s/images.json /s/images.json.corrupt-*' >/dev/null
+$D start "$N" >/dev/null; up
+t ij-legacy-warning-gone "[]" "docker info --format '{{json .Warnings}}'"
 # Docker's insecure-registries and registry-mirrors, in Kiri's own
 # ~/.kiri/daemon.json (#329, #611, #118). The registries serve one image
 # store, pushed to over plain HTTP on loopback: kiri-trusted.test:5055 is
