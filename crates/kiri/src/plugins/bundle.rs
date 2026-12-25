@@ -405,15 +405,6 @@ pub fn download_catalog_bundle_bytes(plugin_id: &str) -> Result<Vec<u8>, String>
     Ok(bytes)
 }
 
-/// Download a `.kpkg` bundle by plugin id from the verified official directory
-/// into a temporary file, verifying its size and expected SHA-256 (when listed).
-pub fn download_catalog_bundle(plugin_id: &str) -> Result<PathBuf, String> {
-    let bytes = download_catalog_bundle_bytes(plugin_id)?;
-    let tmp = std::env::temp_dir().join(format!("kiri-catalog-{plugin_id}-{}.{KPKG_EXT}", std::process::id()));
-    fs::write(&tmp, &bytes).map_err(|e| format!("failed to write temporary bundle: {e}"))?;
-    Ok(tmp)
-}
-
 /// Pack a validated plugin directory into a `.kpkg` (`.tar.gz`) archive.
 /// If `key_path` is provided, signs the directory before packing.
 pub fn pack_dir(dir: &Path, out_path: Option<&Path>, key_path: Option<&Path>) -> Result<PackedResult, String> {
