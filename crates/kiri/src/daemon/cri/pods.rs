@@ -622,13 +622,20 @@ pub fn stop(ctx: &Ctx, id: &str) -> Result<(), Status> {
                 let has_cache = cni.has_cache(&pod.id);
                 let has_pin = crate::daemon::netns::is_verified_pin(std::path::Path::new(&pin_path));
                 if pod.ready || pod.creating || has_cache || has_pin {
-                    let cni_args = crate::daemon::cni::exec::PodArgs {
+                    let (cni_args, skipped) = crate::daemon::cni::exec::PodArgs {
                         namespace: pod.namespace.clone(),
                         name: pod.name.clone(),
                         container_id: pod.id.clone(),
                         uid: pod.uid.clone(),
                     }
-                    .to_cni_args();
+                    .to_cni_args_for_del();
+                    if !skipped.is_empty() {
+                        crate::diag::warn!(
+                            "CNI DEL: pod metadata would forge a CNI_ARGS field; those fields are left out",
+                            pod = pod.id.as_str(),
+                            fields = skipped.join(",")
+                        );
+                    }
                     if let Err(e) = cni.del_pod(&pod.id, &pin_path, &cni_args, &serde_json::Value::Null) {
                         // Keep cache on DEL failure so kubelet can retry (design.md Q2).
                         return Err(if e.is_try_again_later() {

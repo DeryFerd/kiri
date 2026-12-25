@@ -95,13 +95,20 @@ pub fn cleanup_creating_pods_in(ctx: &Ctx, only_ids: Option<&HashSet<String>>) -
         };
         if !pod.host_network() {
             if let Some(cni) = ctx.cri.cni() {
-                let cni_args = PodArgs {
+                let (cni_args, skipped) = PodArgs {
                     namespace: pod.namespace.clone(),
                     name: pod.name.clone(),
                     container_id: pod.id.clone(),
                     uid: pod.uid.clone(),
                 }
-                .to_cni_args();
+                .to_cni_args_for_del();
+                if !skipped.is_empty() {
+                    crate::diag::warn!(
+                        "CNI DEL for interrupted CREATING pod: pod metadata would forge a CNI_ARGS field; those fields are left out",
+                        pod = pod.id.as_str(),
+                        fields = skipped.join(",")
+                    );
+                }
                 match cni.del_pod(&pod.id, &pin_path, &cni_args, &Value::Null) {
                     Ok(()) => {
                         let _ = cni.remove_cache(&pod.id);
@@ -466,7 +473,7 @@ mod tests {
         let script = format!(
             "#!/bin/sh\n\
              STDIN=$(cat)\n\
-             printf '%s|%s|%s|%s\\n' \"$CNI_COMMAND\" \"$CNI_CONTAINERID\" \"$CNI_NETNS\" \"$STDIN\" >> {log}/cni.log\n\
+             printf '%s|%s|%s|%s|%s\\n' \"$CNI_COMMAND\" \"$CNI_CONTAINERID\" \"$CNI_NETNS\" \"$STDIN\" \"$CNI_ARGS\" >> {log}/cni.log\n\
              case \"$CNI_COMMAND\" in\n\
                STATUS)\n\
                  if [ -f {log}/status50 ]; then\n\
@@ -583,6 +590,38 @@ mod tests {
         let errs = del_all_cached(&cni);
         assert!(errs.is_empty(), "del_all_cached errors: {errs:?}");
         assert!(!cni.has_cache(&stopped_id));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_del_for_forged_pod_metadata_passes_no_forged_cni_args() {
+        let dir = mk_tmp("del-args");
+        let (cni, log_dir) = setup_fake_cni(&dir);
+        let pod_id = "6".repeat(64);
+
+        // Metadata that `ADD` refuses (`to_cni_args_checked` errs): it would add
+        // a field of its own to CNI_ARGS. `DEL` must still run, without it.
+        let pod = PodArgs {
+            namespace: "default;K8S_POD_UID=evil".into(),
+            name: "web".into(),
+            container_id: pod_id.clone(),
+            uid: "uid-1".into(),
+        };
+        assert!(pod.to_cni_args_checked().is_err(), "ADD must refuse this metadata");
+        let (cni_args, skipped) = pod.to_cni_args_for_del();
+        assert_eq!(skipped, ["K8S_POD_NAMESPACE"]);
+        cni.del_pod(&pod_id, "", &cni_args, &Value::Null).expect("DEL must still run");
+
+        let log = fs::read_to_string(log_dir.join("cni.log")).unwrap();
+        let line = log.lines().find(|l| l.starts_with(&format!("DEL|{pod_id}|"))).expect("DEL logged");
+        let passed = line.rsplit('|').next().unwrap_or_default();
+        assert_eq!(
+            passed,
+            format!("IgnoreUnknown=1;K8S_POD_NAME=web;K8S_POD_INFRA_CONTAINER_ID={pod_id};K8S_POD_UID=uid-1"),
+            "the plugin must see only the fields Kiri wrote: {line}"
+        );
+        assert!(!passed.contains("evil"), "a forged field reached the plugin: {line}");
 
         let _ = fs::remove_dir_all(&dir);
     }

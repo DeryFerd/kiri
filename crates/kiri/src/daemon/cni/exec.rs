@@ -69,17 +69,31 @@ impl PodArgs {
         Ok(parts.join(";"))
     }
 
-    pub fn to_cni_args(&self) -> String {
+    /// Encodes pod metadata for a plugin call that must still run (CNI `DEL`
+    /// and the orphan cleanup). It is [`Self::to_cni_args_checked`] without the
+    /// failure: a value holding `;`, `=` or a control character would forge
+    /// another `CNI_ARGS` field, so it is left out and its key is named in the
+    /// returned list. A pod whose metadata was refused on `ADD` can still be
+    /// torn down, and a plugin never reads a field Kiri did not write.
+    pub fn to_cni_args_for_del(&self) -> (String, Vec<&'static str>) {
         let mut parts = vec!["IgnoreUnknown=1".to_string()];
+        let mut skipped = Vec::new();
         for (k, v) in [
             ("K8S_POD_NAMESPACE", &self.namespace),
             ("K8S_POD_NAME", &self.name),
             ("K8S_POD_INFRA_CONTAINER_ID", &self.container_id),
             ("K8S_POD_UID", &self.uid),
         ] {
-            if !v.is_empty() { parts.push(format!("{k}={v}")); }
+            if v.is_empty() {
+                continue;
+            }
+            if v.contains([';', '=', '\0', '\r', '\n']) {
+                skipped.push(k);
+                continue;
+            }
+            parts.push(format!("{k}={v}"));
         }
-        parts.join(";")
+        (parts.join(";"), skipped)
     }
 }
 
@@ -480,7 +494,7 @@ mod tests {
             container_id: "a".repeat(64),
             uid: "uid-123".into(),
         };
-        let cni_args = args.to_cni_args();
+        let cni_args = args.to_cni_args_checked().unwrap();
         assert_eq!(
             cni_args,
             format!(
@@ -513,6 +527,51 @@ mod tests {
         assert_eq!(env["CNI_IFNAME"], "eth0");
         assert_eq!(env["CNI_PATH"], "/opt/cni/bin:/usr/lib/cni");
         assert_eq!(env["PATH"], FIXED_PATH);
+    }
+
+    /// CNI `DEL` and the orphan cleanup must not build `CNI_ARGS` with a value
+    /// that would forge another field (`;` or `=`). The call still runs, with
+    /// that one value left out, so a pod whose metadata was refused on `ADD`
+    /// can still be torn down.
+    #[test]
+    fn del_cni_args_omit_forged_fields_instead_of_failing_the_call() {
+        let bad = PodArgs {
+            namespace: "default;K8S_POD_UID=evil".into(),
+            name: "web=1".into(),
+            container_id: "a".repeat(64),
+            uid: "uid-1".into(),
+        };
+        let (args, skipped) = bad.to_cni_args_for_del();
+        assert_eq!(
+            args,
+            format!("IgnoreUnknown=1;K8S_POD_INFRA_CONTAINER_ID={};K8S_POD_UID=uid-1", "a".repeat(64)),
+            "only the clean fields are kept"
+        );
+        assert_eq!(skipped, ["K8S_POD_NAMESPACE", "K8S_POD_NAME"], "the forged fields are named");
+        assert!(!args.contains("K8S_POD_UID=evil"), "a value must never add a field: {args}");
+
+        // Clean metadata encodes exactly as the ADD path does.
+        let good = PodArgs {
+            namespace: "default".into(),
+            name: "web".into(),
+            container_id: "b".repeat(64),
+            uid: "uid-2".into(),
+        };
+        assert_eq!(good.to_cni_args_for_del(), (good.to_cni_args_checked().unwrap(), Vec::new()));
+
+        // NUL, CR and LF are refused on ADD and left out here too.
+        for (field, value) in [("name", "a\nb"), ("uid", "a\rb"), ("namespace", "a\0b")] {
+            let mut p = PodArgs { namespace: "ns".into(), name: "n".into(), container_id: "c".repeat(64), uid: "u".into() };
+            match field {
+                "name" => p.name = value.into(),
+                "uid" => p.uid = value.into(),
+                _ => p.namespace = value.into(),
+            }
+            assert!(p.to_cni_args_checked().is_err(), "{field} with a control character must be refused on ADD");
+            let (args, skipped) = p.to_cni_args_for_del();
+            assert_eq!(skipped.len(), 1, "{field}: {skipped:?}");
+            assert!(!args.contains(['\n', '\r', '\0']), "{field}: {args:?}");
+        }
     }
 
     #[test]
