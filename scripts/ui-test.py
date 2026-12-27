@@ -11,7 +11,7 @@ crates/kiri-win/src/setup.html, instead of the main window).
 
     python3 scripts/ui-test.py [tests/ui/switch.js ...]
 """
-import base64, hashlib, html, json, os, re, subprocess, sys, tempfile
+import base64, concurrent.futures, functools, hashlib, html, json, os, re, shutil, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CHROME = os.environ.get("CHROME", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
@@ -32,12 +32,50 @@ CATCH = ('<script>window.onerror = (m, u, l) => { const s = `FAIL page error: ${
          ' r.textContent += "\\n" + s; if (window.parent !== window) parent.postMessage(r.textContent, "*"); });</script>')
 
 
+@functools.lru_cache(maxsize=1)
 def strings():
     """lang/*.json packed as lang.rs packs them: the English keys once, each language its words in that order."""
     d = os.path.join(UI, "lang")
     files = {f[:-5]: json.load(open(os.path.join(d, f))) for f in sorted(os.listdir(d)) if f.endswith(".json")}
     keys = sorted(set().union(*files.values()))
     return {"en": keys, **{tag: [m.get(k) for k in keys] for tag, m in files.items()}}
+
+
+@functools.lru_cache(maxsize=1)
+def _host_js():
+    return host(strings())
+
+
+@functools.lru_cache(maxsize=1)
+def _base_setup_src():
+    return (open(os.path.join(ROOT, "crates/kiri-win/src/setup.html")).read()
+            .replace("/*LANGSTEP*/", open(os.path.join(UI, "langstep.js")).read(), 1))
+
+
+@functools.lru_cache(maxsize=1)
+def _base_page_src():
+    xterm = lambda f: open(os.path.join(UI, "xterm", f)).read()
+    return (strip(open(os.path.join(UI, "index.html")).read()).replace("/*ICONS*/", open(os.path.join(UI, "icons.js")).read(), 1)
+            .replace("/*LANGSTEP*/", open(os.path.join(UI, "langstep.js")).read(), 1)
+            .replace("/*PLUGINS_JS*/", open(os.path.join(UI, "plugins.js")).read(), 1)
+            .replace("/*XTERM_CSS*/", xterm("xterm.css"), 1)
+            .replace("/*XTERM_JS*/", "".join(xterm(f) + "\n" for f in ["xterm.js", "addon-fit.js", "addon-search.js", "addon-web-links.js"]), 1)
+            .replace("/*CONFETTI_JS*/", open(os.path.join(UI, "confetti", "confetti.browser.js")).read(), 1))
+
+
+@functools.lru_cache(maxsize=1)
+def _fixture_js():
+    return open(os.path.join(ROOT, "tests/ui/fixture.js")).read()
+
+
+@functools.lru_cache(maxsize=1)
+def _parity_allow():
+    allow = {}
+    for line in open(os.path.join(ROOT, "tests/ui/parity-allow.txt")):
+        if line.strip() and not line.startswith("#"):
+            item, _, why = line.partition(" | ")
+            allow[item.strip()] = why.strip()
+    return allow
 
 
 def opening(pick, packed):
@@ -82,8 +120,7 @@ def setup_page(test):
     the language step and the words for the language it opens in. `sent`
     records what the page asks the host; host() answers langwords."""
     packed, pick = strings(), lang_of(test)
-    src = (open(os.path.join(ROOT, "crates/kiri-win/src/setup.html")).read()
-           .replace("/*LANGSTEP*/", open(os.path.join(UI, "langstep.js")).read(), 1)
+    src = (_base_setup_src()
            .replace("/*LANG*/", f"window.KIRI_LANG = {json.dumps({'os': ['en-US'], 'pick': pick})};", 1)
            .replace("/*STRINGS*/{}", json.dumps(opening(pick, packed), ensure_ascii=False), 1))
     # The page draws a host state on the next frame; headless Chrome's frames
@@ -94,7 +131,7 @@ def setup_page(test):
                'window.webkit = { messageHandlers: { kiri: { postMessage: (m) => { const o = JSON.parse(m); sent.push({ type: o.cmd, ...o }); } } } };\n')
     i = src.index("<script>")
     src = src[:i] + CATCH + src[i:]
-    return src[: src.rindex("</body>")] + f"<script>{REPORT}\n{fixture}\n{host(packed)}\n{open(test).read()}</script></body></html>"
+    return src[: src.rindex("</body>")] + f"<script>{REPORT}\n{fixture}\n{_host_js()}\n{open(test).read()}</script></body></html>"
 
 
 def lines(t):
@@ -308,19 +345,12 @@ def page(test, os_name=None):
     # As assemble.rs builds it: the icons, xterm.js and canvas-confetti spliced in, and the words
     # for the language it opens in; the rest come through langwords (host()).
     packed, pick = strings(), lang_of(test)
-    xterm = lambda f: open(os.path.join(UI, "xterm", f)).read()
-    index = (strip(open(os.path.join(UI, "index.html")).read()).replace("/*ICONS*/", open(os.path.join(UI, "icons.js")).read(), 1)
-             .replace("/*LANGSTEP*/", open(os.path.join(UI, "langstep.js")).read(), 1)
-             .replace("/*PLUGINS_JS*/", open(os.path.join(UI, "plugins.js")).read(), 1)
-             .replace("/*XTERM_CSS*/", xterm("xterm.css"), 1)
-             .replace("/*XTERM_JS*/", "".join(xterm(f) + "\n" for f in ["xterm.js", "addon-fit.js", "addon-search.js", "addon-web-links.js"]), 1)
-             .replace("/*CONFETTI_JS*/", open(os.path.join(UI, "confetti", "confetti.browser.js")).read(), 1)
+    index = (_base_page_src()
              .replace("/*LANG*/", f"window.KIRI_LANG = {json.dumps({'os': ['en-US'], 'pick': pick})};", 1)
              .replace("/*STRINGS*/{}", json.dumps(opening(pick, packed), ensure_ascii=False), 1))
     if os_name and os_name != "macos":
         index = index.replace("<head>", f'<head><script>window.KIRI_OS = "{os_name}";</script>', 1)
-    fixture = open(os.path.join(ROOT, "tests/ui/fixture.js")).read()
-    return script_hashes(index[: index.rindex("</body>")] + CATCH + f"<script>{REPORT}\n{fixture}\n{host(packed)}\n{open(test).read()}</script></body></html>")
+    return script_hashes(index[: index.rindex("</body>")] + CATCH + f"<script>{REPORT}\n{_fixture_js()}\n{_host_js()}\n{open(test).read()}</script></body></html>")
 
 
 def script_hashes(doc):
@@ -346,24 +376,29 @@ def run(test, os_name=None):
     first = open(test).readline()
     if first.startswith("// parity:") and os_name is None:
         return parity(test, first.split(":", 1)[1].split())
-    with tempfile.NamedTemporaryFile("w", suffix=".html", delete=False) as f:
-        f.write(setup_page(test) if header(test, "page") == "setup" else page(test, os_name))
-    # `// window: 760x480`: the page in a frame that size (headless Chrome's
-    # window is wider than 500 and has its own bar), which passes the results out.
-    size, load = header(test, "window"), f.name
-    if size:
-        w, h = size.split("x")
-        with tempfile.NamedTemporaryFile("w", suffix=".html", delete=False) as fr:
-            fr.write(f'<!doctype html><body style="margin:0"><iframe src="file://{f.name}" style="border:0;display:block;width:{w}px;height:{h}px"></iframe>'
-                     '<script>addEventListener("message", (e) => { const p = document.createElement("pre"); p.id = "results"; p.textContent = e.data; document.body.append(p); });</script></body>')
-        load = fr.name
+    work = tempfile.mkdtemp(prefix="kiri-ui-")
     try:
+        page_path = os.path.join(work, "page.html")
+        with open(page_path, "w") as f:
+            f.write(setup_page(test) if header(test, "page") == "setup" else page(test, os_name))
+        # `// window: 760x480`: the page in a frame that size (headless Chrome's
+        # window is wider than 500 and has its own bar), which passes the results out.
+        size, load = header(test, "window"), page_path
+        if size:
+            w, h = size.split("x")
+            frame_path = os.path.join(work, "frame.html")
+            with open(frame_path, "w") as fr:
+                fr.write(f'<!doctype html><body style="margin:0"><iframe src="file://{page_path}" style="border:0;display:block;width:{w}px;height:{h}px"></iframe>'
+                         '<script>addEventListener("message", (e) => { const p = document.createElement("pre"); p.id = "results"; p.textContent = e.data; document.body.append(p); });</script></body>')
+            load = frame_path
+        # Isolated profile dir so parallel Chrome runs never race on a shared profile lock.
         # Motion on whatever this computer's own setting is: some tests check the animations.
-        dom = subprocess.run([CHROME, "--headless=new", "--disable-gpu", "--force-prefers-no-reduced-motion", "--virtual-time-budget=3000", "--window-size=1400,1000", "--dump-dom", f"file://{load}"],
+        profile = os.path.join(work, "profile")
+        os.mkdir(profile)
+        dom = subprocess.run([CHROME, f"--user-data-dir={profile}", "--headless=new", "--disable-gpu", "--force-prefers-no-reduced-motion", "--virtual-time-budget=3000", "--window-size=1400,1000", "--dump-dom", f"file://{load}"],
                              capture_output=True, text=True, timeout=120).stdout
     finally:
-        os.unlink(f.name)
-        if load != f.name: os.unlink(load)
+        shutil.rmtree(work, ignore_errors=True)
     found = re.findall(r'<pre id="results">(.*?)</pre>', dom, re.S)
     return html.unescape(found[-1]).splitlines() if found else ["FAIL no results: the test didn't run"]
 
@@ -371,11 +406,7 @@ def run(test, os_name=None):
 def parity(test, systems):
     """A feature ships on every OS at once: the page's ITEM lines must match
     across `systems`, except items tests/ui/parity-allow.txt gives a reason for."""
-    allow = {}
-    for line in open(os.path.join(ROOT, "tests/ui/parity-allow.txt")):
-        if line.strip() and not line.startswith("#"):
-            item, _, why = line.partition(" | ")
-            allow[item.strip()] = why.strip()
+    allow = _parity_allow()
     have, out = {}, []
     for s in systems:
         lines = run(test, s)
@@ -395,18 +426,57 @@ def parity(test, systems):
     return out
 
 
+def worker_count(test_count):
+    if test_count <= 1:
+        return 1
+    raw = os.environ.get("UI_TEST_JOBS", "").strip()
+    if raw:
+        try:
+            n = int(raw)
+            if n >= 1:
+                return min(n, test_count)
+        except ValueError:
+            pass
+    return min(max(os.cpu_count() or 1, 1), 4, test_count)
+
+
+def _run_labeled(test):
+    try:
+        return run(test)
+    except Exception as exc:
+        rel = os.path.relpath(test, ROOT)
+        raise RuntimeError(f"{rel}: {exc}") from exc
+
+
 def main():
     # `--strip`: the page on stdin as strip() gives it, for assemble.rs's test that both builders agree.
     if sys.argv[1:] == ["--strip"]:
         sys.stdout.buffer.write(strip(sys.stdin.buffer.read().decode("utf-8")).encode("utf-8"))
         return
     tests = sys.argv[1:] or sorted(os.path.join(ROOT, "tests/ui", f) for f in os.listdir(os.path.join(ROOT, "tests/ui")) if f.endswith(".js") and f != "fixture.js")
+    # Warm cached templates before spawning worker threads so index.html and
+    # lang/*.json are read and stripped once instead of once per Chrome run.
+    strings()
+    _host_js()
+    _base_page_src()
+    _base_setup_src()
+    _fixture_js()
+    _parity_allow()
+    jobs = worker_count(len(tests))
     failed = 0
-    for test in tests:
-        print(os.path.relpath(test, ROOT))
-        for line in run(test):
-            print("  " + line)
-            failed += line.startswith("FAIL")
+    if jobs == 1:
+        for test in tests:
+            print(os.path.relpath(test, ROOT), flush=True)
+            for line in run(test):
+                print("  " + line, flush=True)
+                failed += line.startswith("FAIL")
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+            for test, out in zip(tests, pool.map(_run_labeled, tests)):
+                print(os.path.relpath(test, ROOT), flush=True)
+                for line in out:
+                    print("  " + line, flush=True)
+                    failed += line.startswith("FAIL")
     sys.exit(1 if failed else 0)
 
 
