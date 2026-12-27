@@ -37,6 +37,7 @@ pub struct ForgeBinary {
     pub path: PathBuf,
     pub version: String,
     pub protocol: u32,
+    pub supports_verified_inodes: bool,
 }
 
 /// Release feed document at `latest-forge-<os>-<arch>.json`.
@@ -315,10 +316,12 @@ fn probe_binary_uncached(path: &Path) -> Option<ForgeBinary> {
     if version.is_empty() {
         return None;
     }
+    let supports_verified_inodes = v["verified_inodes"].as_bool().unwrap_or(false);
     Some(ForgeBinary {
         path: path.to_path_buf(),
         version,
         protocol,
+        supports_verified_inodes,
     })
 }
 
@@ -446,42 +449,414 @@ pub fn worker_running(state_dir: &Path) -> bool {
 /// Connects to the persistent `kiri-forge worker` for `state_dir`, spawning it
 /// on demand or hot-swapping an older worker if the active binary changed.
 pub fn connect_worker(state_dir: &Path) -> Result<UnixStream, ConnectError> {
+    connect_worker_with_caps(state_dir).map(|(sock, _)| sock)
+}
+
+/// Like [`connect_worker`], also returning whether the connected worker
+/// supports strict `verified_inodes` enforcement (`"verified_inodes": true`).
+pub fn connect_worker_with_caps(state_dir: &Path) -> Result<(UnixStream, bool), ConnectError> {
     let bin = best_binary().ok_or(ConnectError::NotInstalled)?;
-    connect_worker_with(&bin, state_dir).map_err(ConnectError::Io)
+    connect_worker_with_inner(&bin, state_dir).map_err(ConnectError::Io)
 }
 
 fn connect_worker_with(bin: &ForgeBinary, state_dir: &Path) -> io::Result<UnixStream> {
+    connect_worker_with_inner(bin, state_dir).map(|(sock, _)| sock)
+}
+
+#[cfg(target_os = "linux")]
+enum WorkerPidfd {
+    Live(std::os::fd::OwnedFd),
+    Unsupported,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MountIdentity {
+    mnt_ns: (u64, u64),
+    root_dev_ino: (u64, u64),
+    root_mnt_id: i64,
+    root_path: PathBuf,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn mount_identity_matches(
+    self_id: Option<&MountIdentity>,
+    peer_id: Option<&MountIdentity>,
+) -> bool {
+    match (self_id, peer_id) {
+        (Some(s), Some(p)) => s == p && p.root_path == Path::new("/"),
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn fdinfo_mnt_id(fd: &std::os::fd::OwnedFd) -> Option<i64> {
+    use std::os::fd::AsRawFd as _;
+    let text = fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).ok()?;
+    text.lines()
+        .find_map(|l| l.strip_prefix("mnt_id:"))
+        .and_then(|v| v.trim().parse::<i64>().ok())
+}
+
+#[cfg(target_os = "linux")]
+fn fstat_dev_ino(fd: &std::os::fd::OwnedFd) -> Option<(u64, u64)> {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: zeroed stat buffer; fd is a valid open descriptor.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return None;
+    }
+    Some((st.st_dev as u64, st.st_ino as u64))
+}
+
+#[cfg(target_os = "linux")]
+fn is_live_pidfd(pidfd: &WorkerPidfd) -> bool {
+    matches!(pidfd, WorkerPidfd::Live(_))
+}
+
+#[cfg(target_os = "linux")]
+fn worker_pidfd_exited(pidfd: &WorkerPidfd) -> bool {
+    use std::os::fd::AsRawFd as _;
+    let fd = match pidfd {
+        WorkerPidfd::Unsupported => return false,
+        WorkerPidfd::Live(fd) => fd,
+    };
+    loop {
+        let mut pfd = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: valid single pollfd entry with non-blocking timeout 0.
+        let r = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if r < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return r != 0 || (pfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLNVAL)) != 0;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn procfs_matches_pid_ns() -> bool {
+    fs::read_link("/proc/self")
+        .ok()
+        .is_some_and(|p| p == Path::new(&std::process::id().to_string()))
+}
+
+#[cfg(target_os = "linux")]
+fn self_mount_identity() -> Option<MountIdentity> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    // SAFETY: NUL-terminated literal.
+    let root_raw = unsafe {
+        libc::open(
+            c"/proc/self/root".as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_raw < 0 {
+        return None;
+    }
+    // SAFETY: newly opened owned fd.
+    let root_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+    let root_path = fs::read_link(format!("/proc/self/fd/{}", root_fd.as_raw_fd())).ok()?;
+    let mnt = fs::metadata("/proc/self/ns/mnt").ok()?;
+    let root_dev_ino = fstat_dev_ino(&root_fd)?;
+    let root_mnt_id = fdinfo_mnt_id(&root_fd)?;
+    Some(MountIdentity {
+        mnt_ns: (mnt.dev(), mnt.ino()),
+        root_dev_ino,
+        root_mnt_id,
+        root_path,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn peer_pidfd(sock: &UnixStream) -> Option<WorkerPidfd> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    const SO_PEERPIDFD: libc::c_int = 77;
+    let mut pidfd_raw: libc::c_int = -1;
+    let mut pidfd_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: valid out-pointer and length for SO_PEERPIDFD.
+    let r = unsafe {
+        libc::getsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            SO_PEERPIDFD,
+            (&mut pidfd_raw as *mut libc::c_int).cast(),
+            &mut pidfd_len,
+        )
+    };
+    if r == 0 && pidfd_raw >= 0 {
+        // SAFETY: newly allocated owned pidfd from the kernel.
+        Some(WorkerPidfd::Live(unsafe { OwnedFd::from_raw_fd(pidfd_raw) }))
+    } else if r != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOPROTOOPT) {
+        Some(WorkerPidfd::Unsupported)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct WorkerPidfd;
+
+#[cfg(not(target_os = "linux"))]
+fn peer_pidfd(_sock: &UnixStream) -> Option<WorkerPidfd> {
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_live_pidfd(_pidfd: &WorkerPidfd) -> bool {
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+fn worker_pidfd_exited(_pidfd: &WorkerPidfd) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn peer_mount_identity(sock: &UnixStream) -> Option<MountIdentity> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    if !procfs_matches_pid_ns() {
+        return None;
+    }
+    let pidfd = peer_pidfd(sock)?;
+
+    // SAFETY: zeroed storage for connected peer credentials.
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: pointers and length are valid.
+    let r = unsafe {
+        libc::getsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if r != 0 || len as usize != std::mem::size_of::<libc::ucred>() || cred.pid <= 0 {
+        return None;
+    }
+    // Never reuse a worker owned by a different effective UID (e.g. a root
+    // daemon encountering a non-root process's socket).
+    // SAFETY: geteuid has no preconditions.
+    if cred.uid != unsafe { libc::geteuid() } {
+        return None;
+    }
+    let proc_path = CString::new(format!("/proc/{}", cred.pid)).ok()?;
+    // SAFETY: NUL-terminated path; fd checked before wrapping.
+    let proc_raw = unsafe {
+        libc::open(
+            proc_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if proc_raw < 0 {
+        return None;
+    }
+    // SAFETY: newly opened owned fd.
+    let proc_fd = unsafe { OwnedFd::from_raw_fd(proc_raw) };
+
+    // Confirm `/proc/<pid>` belongs to `cred.uid`/`cred.gid` (PID reuse guard).
+    // SAFETY: proc_fd is valid and literal is NUL-terminated.
+    let status_fd = unsafe {
+        libc::openat(
+            proc_fd.as_raw_fd(),
+            c"status".as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
+    if status_fd < 0 {
+        return None;
+    }
+    // SAFETY: newly opened owned fd.
+    let mut status_file = unsafe { File::from_raw_fd(status_fd) };
+    let mut status = String::new();
+    status_file.read_to_string(&mut status).ok()?;
+    let field = |k: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(k))
+            .map(|v| v.split_whitespace().filter_map(|n| n.parse::<u32>().ok()).collect::<Vec<_>>())
+    };
+    if field("Uid:").and_then(|v| v.get(1).copied()) != Some(cred.uid)
+        || field("Gid:").and_then(|v| v.get(1).copied()) != Some(cred.gid)
+    {
+        return None;
+    }
+
+    let stat_at = |rel: &std::ffi::CStr| -> Option<(u64, u64)> {
+        // SAFETY: zeroed stat buffer; proc_fd and rel are valid.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatat(proc_fd.as_raw_fd(), rel.as_ptr(), &mut st, 0) } != 0 {
+            return None;
+        }
+        Some((st.st_dev as u64, st.st_ino as u64))
+    };
+    // SAFETY: proc_fd is valid; O_PATH avoids permission failures while pinning root.
+    let root_raw = unsafe {
+        libc::openat(
+            proc_fd.as_raw_fd(),
+            c"root".as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_raw < 0 {
+        return None;
+    }
+    // SAFETY: newly opened owned fd.
+    let root_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+    let root_path = fs::read_link(format!("/proc/self/fd/{}", root_fd.as_raw_fd())).ok()?;
+    let mnt_ns = stat_at(c"ns/mnt")?;
+    let root_dev_ino = fstat_dev_ino(&root_fd)?;
+    let root_mnt_id = fdinfo_mnt_id(&root_fd)?;
+    if worker_pidfd_exited(&pidfd) {
+        return None;
+    }
+    Some(MountIdentity {
+        mnt_ns,
+        root_dev_ino,
+        root_mnt_id,
+        root_path,
+    })
+}
+
+/// On Linux, confirms the connected `kiri-forge worker` shares the daemon's own
+/// mount namespace and root directory so a surviving worker from a previous
+/// daemon run in a different mount namespace (e.g. `PrivateMounts=yes`) is
+/// hot-swapped instead of reused (#1614).
+#[cfg(target_os = "linux")]
+fn worker_mount_ns_matches(sock: &UnixStream) -> bool {
+    let self_id = self_mount_identity();
+    let peer_id = peer_mount_identity(sock);
+    mount_identity_matches(self_id.as_ref(), peer_id.as_ref())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn worker_mount_ns_matches(_sock: &UnixStream) -> bool {
+    true
+}
+
+fn worker_matches_with(bin: &ForgeBinary, pong: &Value, same_mount_ns: bool) -> bool {
+    same_mount_ns
+        && pong["protocol"].as_u64() == Some(u64::from(PROTOCOL_VERSION))
+        && pong["version"].as_str() == Some(bin.version.as_str())
+        && pong["verified_inodes"].as_bool().unwrap_or(false) == bin.supports_verified_inodes
+}
+
+struct DrainingWorker {
+    sock_dev_ino: Option<(u64, u64)>,
+    pidfd: Option<WorkerPidfd>,
+}
+
+/// Tracks workers that were asked to shut down for hot-swap but had not yet
+/// exited/unlinked when the wait timed out. Always accessed while holding
+/// `WORKER` so consecutive retries against a closed (`ECONNREFUSED`) listener
+/// cannot bypass `wait_worker_stopped` and overlap a draining worker.
+static DRAINING_WORKERS: Mutex<Option<HashMap<PathBuf, DrainingWorker>>> = Mutex::new(None);
+
+fn sock_dev_ino(sock_path: &Path) -> Option<(u64, u64)> {
+    fs::symlink_metadata(sock_path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+fn connect_worker_with_inner(bin: &ForgeBinary, state_dir: &Path) -> io::Result<(UnixStream, bool)> {
+    connect_worker_with_matcher(bin, state_dir, worker_mount_ns_matches)
+}
+
+fn connect_worker_with_matcher(
+    bin: &ForgeBinary,
+    state_dir: &Path,
+    mount_ns_ok: impl FnMut(&UnixStream) -> bool,
+) -> io::Result<(UnixStream, bool)> {
+    connect_worker_with_matcher_and_wait(bin, state_dir, mount_ns_ok, Duration::from_secs(2))
+}
+
+fn connect_worker_with_matcher_and_wait(
+    bin: &ForgeBinary,
+    state_dir: &Path,
+    mut mount_ns_ok: impl FnMut(&UnixStream) -> bool,
+    stop_wait: Duration,
+) -> io::Result<(UnixStream, bool)> {
     let sock_path = socket_path(state_dir)?;
     let build_state = state_dir.join("build");
 
     // Fast path without holding the spawn lock when the current worker already matches.
     if let Ok(sock) = UnixStream::connect(&sock_path)
         && let Ok(pong) = ping_stream(&sock, Some(Duration::from_secs(2)))
-        && pong["protocol"].as_u64() == Some(u64::from(PROTOCOL_VERSION))
-        && pong["version"].as_str() == Some(bin.version.as_str())
+        && worker_matches_with(bin, &pong, mount_ns_ok(&sock))
     {
-        return Ok(sock);
+        return Ok((sock, bin.supports_verified_inodes));
     }
 
     let mut guard = WORKER.lock().unwrap_or_else(|e| e.into_inner());
 
-    // Re-check under `WORKER` lock; if an older version answers, request graceful shutdown.
+    // If a prior hot-swap attempt sent `shutdown` and timed out while the old
+    // worker was still draining active builds (with its listener closed, giving
+    // `ECONNREFUSED`), keep refusing replacement spawns until that worker has
+    // confirmed exit or unlinked its socket.
+    {
+        let mut draining = DRAINING_WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = draining.as_ref().and_then(|m| m.get(&sock_path)) {
+            if !wait_worker_stopped(&sock_path, prev.sock_dev_ino, prev.pidfd.as_ref(), stop_wait) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    format!(
+                        "previous kiri-forge worker on {} is still draining after hot-swap shutdown",
+                        sock_path.display()
+                    ),
+                ));
+            }
+            if let Some(map) = draining.as_mut() {
+                map.remove(&sock_path);
+            }
+        }
+    }
+
+    // Re-check under `WORKER` lock; if an older version or another mount
+    // namespace's surviving worker answers, request graceful shutdown and wait
+    // for confirmed exit or socket unlink so a replacement never overlaps it.
     if let Ok(sock) = UnixStream::connect(&sock_path)
         && let Ok(pong) = ping_stream(&sock, Some(Duration::from_secs(2)))
     {
-        if pong["protocol"].as_u64() == Some(u64::from(PROTOCOL_VERSION))
-            && pong["version"].as_str() == Some(bin.version.as_str())
-        {
-            return Ok(sock);
+        let same_mount_ns = mount_ns_ok(&sock);
+        if worker_matches_with(bin, &pong, same_mount_ns) {
+            return Ok((sock, bin.supports_verified_inodes));
         }
         crate::diag::info!(
             "hot-swapping kiri-forge worker",
             from = pong["version"].as_str().unwrap_or("?"),
-            to = bin.version
+            to = bin.version,
+            same_mount_ns = same_mount_ns
         );
+        let old_sock_id = sock_dev_ino(&sock_path);
+        let old_pidfd = peer_pidfd(&sock);
+        let _ = sock.set_write_timeout(Some(Duration::from_secs(1)));
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(1)));
         let _ = forge_rpc::send_frame(&sock, &json!({"op": "shutdown"}), &[]);
+        let _ = forge_rpc::recv_frame(&sock);
         drop(sock);
-        wait_socket_gone_or_replaced(&sock_path, Duration::from_millis(500));
+        if !wait_worker_stopped(&sock_path, old_sock_id, old_pidfd.as_ref(), stop_wait) {
+            DRAINING_WORKERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(HashMap::new)
+                .insert(
+                    sock_path.clone(),
+                    DrainingWorker {
+                        sock_dev_ino: old_sock_id,
+                        pidfd: old_pidfd,
+                    },
+                );
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                format!(
+                    "previous kiri-forge worker on {} did not stop in time for hot-swap (same_mount_ns={same_mount_ns})",
+                    sock_path.display()
+                ),
+            ));
+        }
     }
 
     if let Some(mut old) = guard.take() {
@@ -506,18 +881,25 @@ fn connect_worker_with(bin: &ForgeBinary, state_dir: &Path) -> io::Result<UnixSt
     .map_err(|e| io::Error::new(e.kind(), format!("spawn {}: {e}", bin.path.display())))?;
 
     let deadline = Instant::now() + Duration::from_secs(10);
+    let mut last_mismatch: Option<&'static str> = None;
     loop {
         if let Ok(sock) = UnixStream::connect(&sock_path)
             && let Ok(pong) = ping_stream(&sock, Some(Duration::from_secs(2)))
-            && pong["protocol"].as_u64() == Some(u64::from(PROTOCOL_VERSION))
-            && pong["version"].as_str() == Some(bin.version.as_str())
         {
-            *guard = Some(ManagedWorker {
-                socket: sock_path,
-                version: bin.version.clone(),
-                child,
+            let same_mount_ns = mount_ns_ok(&sock);
+            if worker_matches_with(bin, &pong, same_mount_ns) {
+                *guard = Some(ManagedWorker {
+                    socket: sock_path,
+                    version: bin.version.clone(),
+                    child,
+                });
+                return Ok((sock, bin.supports_verified_inodes));
+            }
+            last_mismatch = Some(if !same_mount_ns {
+                "worker mount namespace/root identity did not match daemon"
+            } else {
+                "worker protocol, version, or capability did not match"
             });
-            return Ok(sock);
         }
         if let Ok(Some(status)) = child.try_wait() {
             return Err(io::Error::other(format!(
@@ -528,23 +910,49 @@ fn connect_worker_with(bin: &ForgeBinary, state_dir: &Path) -> io::Result<UnixSt
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
+            let detail = last_mismatch
+                .map(|m| format!(" ({m})"))
+                .unwrap_or_default();
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!("timed out waiting for kiri-forge worker on {}", sock_path.display()),
+                format!("timed out waiting for kiri-forge worker on {}{detail}", sock_path.display()),
             ));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
 }
 
-fn wait_socket_gone_or_replaced(sock_path: &Path, limit: Duration) {
+/// Waits until a shutting-down worker has confirmed exit (via `SO_PEERPIDFD`)
+/// or unlinked/replaced its original socket inode after draining in-flight
+/// builds. Treating `ECONNREFUSED` alone as stopped is unsafe because
+/// `kiri-forge worker` drops its listener before joining active builds and
+/// unlinking the socket.
+fn wait_worker_stopped(
+    sock_path: &Path,
+    old_sock_id: Option<(u64, u64)>,
+    old_pidfd: Option<&WorkerPidfd>,
+    limit: Duration,
+) -> bool {
+    let stopped = || {
+        let current_id = sock_dev_ino(sock_path);
+        let replaced = matches!((old_sock_id, current_id), (Some(orig), Some(cur)) if cur != orig);
+        let exited = old_pidfd.is_some_and(worker_pidfd_exited);
+        if replaced {
+            return !old_pidfd.is_some_and(is_live_pidfd) || exited;
+        }
+        if UnixStream::connect(sock_path).is_ok() {
+            return false;
+        }
+        current_id.is_none() || exited
+    };
     let start = Instant::now();
     while start.elapsed() < limit {
-        if UnixStream::connect(sock_path).is_err() {
-            return;
+        if stopped() {
+            return true;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    stopped()
 }
 
 fn reap_child_bounded(child: &mut crate::fdclean::CleanChild, wait_limit: Duration) {
@@ -1689,6 +2097,7 @@ pub fn install_release(rel: &ForgeRelease) -> io::Result<ForgeBinary> {
             path: final_bin.clone(),
             version: probed.version.clone(),
             protocol: probed.protocol,
+            supports_verified_inodes: probed.supports_verified_inodes,
         };
         let _ = connect_worker_with(&installed_meta, &state);
     }
@@ -1697,6 +2106,7 @@ pub fn install_release(rel: &ForgeRelease) -> io::Result<ForgeBinary> {
         path: final_bin,
         version: probed.version,
         protocol: probed.protocol,
+        supports_verified_inodes: probed.supports_verified_inodes,
     })
 }
 
@@ -2588,5 +2998,256 @@ while running:
                 None => std::env::remove_var("KIRI_FORGE_ALLOW_LOOPBACK_HTTP"),
             }
         }
+    }
+
+    #[test]
+    fn worker_reuse_requires_matching_mount_namespace_and_hot_swaps_mismatch() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let bin = ForgeBinary {
+            path: PathBuf::from("/usr/bin/true"),
+            version: "0.1.6".into(),
+            protocol: PROTOCOL_VERSION,
+            supports_verified_inodes: true,
+        };
+        let pong = json!({
+            "ok": true,
+            "protocol": PROTOCOL_VERSION,
+            "version": "0.1.6",
+            "verified_inodes": true,
+        });
+        assert!(worker_matches_with(&bin, &pong, true));
+        assert!(!worker_matches_with(&bin, &pong, false));
+
+        let id_a = MountIdentity {
+            mnt_ns: (1, 100),
+            root_dev_ino: (2, 200),
+            root_mnt_id: 30,
+            root_path: PathBuf::from("/"),
+        };
+        assert!(mount_identity_matches(Some(&id_a), Some(&id_a)));
+        assert!(!mount_identity_matches(Some(&id_a), None));
+        assert!(!mount_identity_matches(None, Some(&id_a)));
+        assert!(!mount_identity_matches(
+            Some(&id_a),
+            Some(&MountIdentity { mnt_ns: (1, 101), ..id_a.clone() }),
+        ));
+        assert!(!mount_identity_matches(
+            Some(&id_a),
+            Some(&MountIdentity { root_dev_ino: (2, 201), ..id_a.clone() }),
+        ));
+        assert!(!mount_identity_matches(
+            Some(&id_a),
+            Some(&MountIdentity { root_mnt_id: 31, ..id_a.clone() }),
+        ));
+        assert!(!mount_identity_matches(
+            Some(&id_a),
+            Some(&MountIdentity { root_path: PathBuf::from("/chroot"), ..id_a.clone() }),
+        ));
+        #[cfg(target_os = "linux")]
+        {
+            let (a, _b) = UnixStream::pair().unwrap();
+            assert!(worker_mount_ns_matches(&a));
+        }
+
+        // Simulate a surviving worker from another mount namespace with matching
+        // protocol/version/capabilities: connect_worker_with_matcher must reject
+        // reuse, send {"op":"shutdown"}, and spawn a fresh worker instead.
+        let dir = std::env::temp_dir().join(format!("kiri-fm-ns-{}", random_hex(4).unwrap()));
+        let build_dir = dir.join("build");
+        fs::create_dir_all(&build_dir).unwrap();
+        let sock_path = socket_path(&dir).unwrap();
+        if let Some(p) = sock_path.parent() {
+            fs::create_dir_all(p).unwrap();
+        }
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let got_shutdown = Arc::new(AtomicBool::new(false));
+        let got_shutdown_srv = Arc::clone(&got_shutdown);
+        let sock_path_srv = sock_path.clone();
+        let stale_server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((stream, _)) = listener.accept() else { break };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let Ok(Some((req, _))) = forge_rpc::recv_frame(&stream) else { continue };
+                if req["op"].as_str() == Some("ping") {
+                    let _ = forge_rpc::send_frame(
+                        &stream,
+                        &json!({
+                            "ok": true,
+                            "protocol": PROTOCOL_VERSION,
+                            "version": "0.1.6",
+                            "verified_inodes": true,
+                        }),
+                        &[],
+                    );
+                    if let Ok(Some((next, _))) = forge_rpc::recv_frame(&stream)
+                        && next["op"].as_str() == Some("shutdown")
+                    {
+                        got_shutdown_srv.store(true, Ordering::SeqCst);
+                        let _ = forge_rpc::send_frame(&stream, &json!({"ok": true}), &[]);
+                        drop(stream);
+                        drop(listener);
+                        let _ = fs::remove_file(&sock_path_srv);
+                        break;
+                    }
+                }
+            }
+        });
+
+        // Fake replacement binary that records every invocation to a marker file
+        // before exiting with a clear status so we prove connect_worker never
+        // spawns an overlapping worker while a previous worker is still draining.
+        let spawn_marker = dir.join("spawned.marker");
+        let fake_bin = dir.join("fake-forge.sh");
+        fs::write(
+            &fake_bin,
+            format!("#!/bin/sh\necho x >> \"{}\"\nexit 42\n", spawn_marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let test_bin = ForgeBinary {
+            path: fake_bin,
+            version: "0.1.6".into(),
+            protocol: PROTOCOL_VERSION,
+            supports_verified_inodes: true,
+        };
+        let fast_wait = Duration::from_millis(120);
+        let err = connect_worker_with_matcher_and_wait(&test_bin, &dir, |_| false, fast_wait)
+            .expect_err("mismatched mount-ns worker must not be reused");
+        stale_server.join().unwrap();
+        assert!(got_shutdown.load(Ordering::SeqCst), "stale worker must receive shutdown");
+        assert!(err.to_string().contains("exited before becoming ready"), "unexpected error: {err}");
+        assert!(spawn_marker.exists(), "replacement worker should be spawned after clean unlink");
+        let _ = fs::remove_file(&spawn_marker);
+
+        // A mismatched worker that refuses to close its socket must fail closed
+        // with ResourceBusy instead of overlapping a second worker onto the
+        // shared build state directory.
+        let stuck_listener = UnixListener::bind(&sock_path).unwrap();
+        let stuck_stop = Arc::new(AtomicBool::new(false));
+        let stuck_stop_srv = Arc::clone(&stuck_stop);
+        let stuck_server = std::thread::spawn(move || {
+            let _ = stuck_listener.set_nonblocking(true);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !stuck_stop_srv.load(Ordering::SeqCst) && Instant::now() < deadline {
+                match stuck_listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        if let Ok(Some((req, _))) = forge_rpc::recv_frame(&stream)
+                            && req["op"].as_str() == Some("ping")
+                        {
+                            let _ = forge_rpc::send_frame(
+                                &stream,
+                                &json!({
+                                    "ok": true,
+                                    "protocol": PROTOCOL_VERSION,
+                                    "version": "0.1.6",
+                                    "verified_inodes": true,
+                                }),
+                                &[],
+                            );
+                            if let Ok(Some((next, _))) = forge_rpc::recv_frame(&stream)
+                                && next["op"].as_str() == Some("shutdown")
+                            {
+                                let _ = forge_rpc::send_frame(&stream, &json!({"ok": true}), &[]);
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let busy_err = connect_worker_with_matcher_and_wait(&test_bin, &dir, |_| false, fast_wait)
+            .expect_err("stuck mismatched worker must fail closed without overlapping spawn");
+        stuck_stop.store(true, Ordering::SeqCst);
+        stuck_server.join().unwrap();
+        assert_eq!(busy_err.kind(), io::ErrorKind::ResourceBusy, "unexpected error: {busy_err}");
+        assert!(!spawn_marker.exists(), "stuck worker must not allow overlapping spawn");
+        let _ = fs::remove_file(&sock_path);
+        // Unlinking clears the recorded draining entry once the stuck worker exits.
+        {
+            let _worker_guard = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(map) = DRAINING_WORKERS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                map.remove(&sock_path);
+            }
+        }
+
+        // A draining worker that drops its listener (ECONNREFUSED) while still
+        // finishing active builds (socket path not yet unlinked and process still
+        // alive) must fail closed with ResourceBusy on both the first call AND
+        // consecutive retries, then recover once the socket is unlinked.
+        let draining_listener = UnixListener::bind(&sock_path).unwrap();
+        let draining_server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((stream, _)) = draining_listener.accept() else { break };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let Ok(Some((req, _))) = forge_rpc::recv_frame(&stream) else { continue };
+                if req["op"].as_str() == Some("ping") {
+                    let _ = forge_rpc::send_frame(
+                        &stream,
+                        &json!({
+                            "ok": true,
+                            "protocol": PROTOCOL_VERSION,
+                            "version": "0.1.6",
+                            "verified_inodes": true,
+                        }),
+                        &[],
+                    );
+                    if let Ok(Some((next, _))) = forge_rpc::recv_frame(&stream)
+                        && next["op"].as_str() == Some("shutdown")
+                    {
+                        let _ = forge_rpc::send_frame(&stream, &json!({"ok": true}), &[]);
+                        // Drop listener without unlinking sock_path, matching
+                        // kiri-forge draining in-flight builds before exit.
+                        drop(stream);
+                        drop(draining_listener);
+                        break;
+                    }
+                }
+            }
+        });
+        let drain_err1 = connect_worker_with_matcher_and_wait(&test_bin, &dir, |_| false, fast_wait)
+            .expect_err("draining worker with closed listener must not overlap replacement");
+        draining_server.join().unwrap();
+        assert_eq!(drain_err1.kind(), io::ErrorKind::ResourceBusy, "unexpected error: {drain_err1}");
+        assert!(!spawn_marker.exists(), "first call must not spawn over draining worker");
+
+        // Consecutive retry while listener is closed (ECONNREFUSED) and socket
+        // is still present must stay ResourceBusy and spawn nothing.
+        let drain_err2 = connect_worker_with_matcher_and_wait(&test_bin, &dir, |_| false, fast_wait)
+            .expect_err("consecutive retry against closed listener must not bypass draining guard");
+        assert_eq!(drain_err2.kind(), io::ErrorKind::ResourceBusy, "unexpected retry error: {drain_err2}");
+        assert!(!spawn_marker.exists(), "retry must not spawn over draining worker");
+
+        // Once the draining worker finishes and unlinks sock_path, the next call
+        // clears the draining entry and proceeds to spawn the replacement.
+        let _ = fs::remove_file(&sock_path);
+        let recover_err = connect_worker_with_matcher_and_wait(&test_bin, &dir, |_| false, fast_wait)
+            .expect_err("replacement fake binary should now be spawned");
+        assert!(recover_err.to_string().contains("exited before becoming ready"), "unexpected recovery error: {recover_err}");
+        assert!(spawn_marker.exists(), "replacement worker should spawn once draining worker unlinks socket");
+        {
+            let _worker_guard = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+            let still_draining = DRAINING_WORKERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|m| m.contains_key(&sock_path));
+            assert!(!still_draining, "draining entry must be cleared after recovery");
+        }
+
+        if let Some(parent) = sock_path.parent()
+            && parent != build_dir
+        {
+            let _ = fs::remove_dir_all(parent);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,0 +1,74 @@
+# Window UI page tests (tests/ui/*.js) and Rust UI regression checks (sorted by check name).
+# Format: tests/ui/<file>.js or crates/kiri/src/ui/.../<file>.rs::<test_fn><tab>#N<tab>what broke
+crates/kiri/src/ui/compose.rs::an_env_file_alias_is_read_as_its_anchors_files	#1373	the Compose view read an env_file YAML alias (*shared) and anchor (&shared) as file paths, so Windows warned that an env file was not a local regular file and the anchored list's files were never read
+crates/kiri/src/ui/compose.rs::env_file_alias_in_a_draft_or_include_refuses_a_pipe_before_compose	#1373	An env_file alias in a draft or included file could hold Compose reading a pipe
+crates/kiri/src/ui/compose.rs::env_file_aliases_bind_at_use_and_find_nested_mappings	#1373	An env_file inside a named list could be skipped, and reusing an anchor name could turn an earlier path into a port
+crates/kiri/src/ui/compose.rs::env_file_aliases_visit_shared_nodes_once	#1373	Nested YAML aliases could expand the same env_file billions of times or point back to themselves
+crates/kiri/src/ui/compose.rs::env_file_drafts_hide_both_readings_and_stamp_included_files	#1373	A draft could reveal secrets from newly referenced env files, and changes to an included service's env file could leave a stale model
+crates/kiri/src/ui/compose.rs::the_secrets_of_an_anchored_env_file_list_are_hidden	#1373	secrets in the env files of an anchored env_file list showed unhidden in the Compose view's resolved config
+crates/kiri/src/ui/compose.rs::wsl_compose_labels_map_to_windows_paths_across_legacy_integrated_and_mounted_drives	#770	on Windows, Compose projects started inside a WSL distro had Linux label paths (/home/...) rejected as non-absolute and \\wsl.localhost\<distro>\... rejected as remote UNC paths, and canonical paths with multi-byte UTF-8 right after C:\ or \\?\ panicked at byte index 4 (#1087)
+crates/kiri/src/ui/containerfiles.rs::a_listing_reads_every_kind_of_name_and_sorts_folders_first	#1346	on a Linux host the window's Files tab read ~/Kiri/<container>, which only the Mac's Finder mount makes, so it failed with ENOENT for every container; a folder is now listed with stat in the container
+crates/kiri/src/ui/containerfiles.rs::long_names_and_links_are_read_past	#1346	on a Linux host the window's Files tab read ~/Kiri/<container>, which only the Mac's Finder mount makes, so it failed with ENOENT for every container; a file is now read from the engine's archive API, past PAX and GNU long-name headers
+crates/kiri/src/ui/containerfiles.rs::paths_and_links_stay_in_the_container	#1346	on a Linux host the window's Files tab read ~/Kiri/<container>, which only the Mac's Finder mount makes, so it failed with ENOENT for every container; the paths and links the Files tab now reads through the engine stay inside the container
+crates/kiri/src/ui/detail.rs::live_linux_files_tab	#1346	on a Linux host the window's Files tab read ~/Kiri/<container>, which only the Mac's Finder mount makes, so it failed with ENOENT for every container (run by tests/linux-files.sh against the Linux engine)
+crates/kiri/src/ui/gtk.rs::fontconfig_replacement_replays_acknowledged_launch_flags	#1323	a `--start`/`--view` handed to a Linux window stalled in fontconfig was lost when the watchdog restarted it
+crates/kiri/src/ui/gtk.rs::termination_reasons_reload_crashes_and_oom_but_not_explicit_api_stop	#1272	Linux WebKitGTK WebView did not connect web-process-terminated to reload crashes and memory-limit kills while skipping explicit API termination
+crates/kiri/src/ui/lastlogs.rs::log_batcher_coalesces_caps_bytes_and_paces_5000_line_bursts	#1317	live container and Kubernetes log emitters flushed every 400 frames with no minimum interval, no byte cap, and no same-stream coalescing, flooding WebView2/WebKit during 5,000-line bursts
+crates/kiri/src/ui/linux.rs::restart_mismatch_warns_when_etc_systemd_overrides_package	#1500	Linux engine restart error did not explain when a leftover AppImage /etc/systemd/system/kiri.service was shadowing the packaged systemd unit
+crates/kiri/src/ui/linux_activation.rs::live_owner_that_refuses_a_launch_keeps_the_one_window	#1323	a later Linux `kiri ui` whose launch the open window did not answer opened a second window and tray icon
+crates/kiri/src/ui/linux_activation.rs::second_launch_forwards_options_to_the_one_window_and_release_hands_over	#1323	each Linux `kiri ui` launch in a session opened another window and registered a second tray icon instead of showing the first window with its --start/--view
+crates/kiri/src/ui/mac.rs::navigation_policy_registers_web_content_termination_delegate_method	#1272	macOS NavigationPolicy WKNavigationDelegate did not implement webViewWebContentProcessDidTerminate: to reload the assembled page when WebContent died overnight
+crates/kiri/src/ui/mod.rs::begin_terminated_reload_manages_queue_and_needs_reload_across_cap	#1272	renderer termination recovery needed to clean up streams, cap buffered scripts until ready, and set NEEDS_RELOAD for reopen recovery once the crash-loop limit tripped
+crates/kiri/src/ui/mod.rs::menu_local_url_matches_tls_and_router_rules	#1031	containers with a Compose project label and a missing service label showed undefined.<project> in the UI (and an empty service label or the menu lost the local address) instead of falling back to the container name, and HTTPS links were emitted for names TLS refuses
+crates/kiri/src/ui/mod.rs::page_commands_need_a_real_link_number	#1396	sharelock, unshare and shareopen parsed the page link id with unwrap_or(0) instead of refusing missing, zero, or malformed link numbers
+crates/kiri/src/ui/mod.rs::reload_guard_allows_three_reloads_per_window_and_recovers_after_expiry	#1272	macOS and Linux WebViews stayed blank and frozen after OS termination of the idle WebContent renderer process and lacked a 3-per-60s crash-loop guard
+crates/kiri/src/ui/mod.rs::should_auto_restart_stale_engine_skips_linux_auto_pkexec	#1500	Linux window auto-invoked pkexec host-access --restart on every launch when engine version lagged behind app version instead of showing the non-blocking restart card
+crates/kiri/src/ui/mod.rs::stop_treats_404_as_done_while_other_actions_keep_404_error	#590	stopping an auto-removed --rm container in the UI surfaced a 404 toast instead of treating 404 on stop as already stopped
+crates/kiri/src/ui/sharing.rs::open_value_and_link_json_redact_secrets	#1267	UI share commands must pass auth without ever exposing raw secrets in state broadcasts
+crates/kiri/src/ui/storage_prune.rs::storage_prune_runs_build_before_containers_and_images	#1217	storage_prune ran container prune before /build/prune, orphan-pruning stopped BuildKit containers before BuildKit GC ran
+tests/ui/about-whats-new.js	#1492	Settings -> About rendered the full inline What's new release notes card by default before clicking What's new
+tests/ui/builds-running.js	#923	the Builds view asked for a running build's steps on every tick, not once the last ask was answered
+tests/ui/compose-as-containers.js	#1236	Compose project removal squeezed the spinner in the more button into an oval
+tests/ui/compose-collapse-persist.js	#1457	Compose project collapse state lived only in memory (ui.collapsed) and reset on every app restart instead of persisting via composeCollapsed preference across macOS, Windows, and Linux
+tests/ui/compose-label-only-services.js	#1031	containers carrying com.docker.compose.project without com.docker.compose.service produced a phantom empty-name service in project_row and a Not created row in cmpUnmade
+tests/ui/compose-no-compose-file-actions.js	#1031	projects made without a compose file sent Start/Stop/Restart/Remove and Logs through docker compose -p (skipping containers without service labels), offered Show in compose file on member rows, and blanked svc in label_by_service
+tests/ui/compose-no-compose-file.js	#1031	projects carrying only com.docker.compose.project without config_files or working_dir showed the missing-compose-file warning instead of a plain notice
+tests/ui/compose-vars-apply.js	#1151	saved project variables never reached docker compose, so ${VAR} kept resolving from the shell or .env and Apply stayed disabled
+tests/ui/confirm-long-name.js	#1321	the remove dialog's question ran past the dialog for a name with no spaces, such as an anonymous volume's 64-character hash
+tests/ui/container-health.js	#1312	a running container's health check was dropped from its state, so a database still starting looked ready
+tests/ui/container-menu-open.js	#1111	the container's More menu closed without sending the selected local address to the browser
+tests/ui/container-menu-terminal.js	#1076	running containers overflow menu shows grouped Open in Terminal with tm-sep dividers across rows and detail header
+tests/ui/csp.js	#1013	assembled UI HTML lacked a SHA-256 script Content-Security-Policy blocking injected scripts
+tests/ui/detail-terminal-complete.js	#1463	Tab in a container's Terminal prompt did nothing, so file and command names had to be typed whole
+tests/ui/detail-terminal-focus.js	#1344	pressing Tab or Shift+Tab in a container's Terminal prompt moved focus out of #term-in to the search box and other controls
+tests/ui/domain-label.js	#1013	localUrl accepted non-plain hostnames or rendered non-HTTP domain URLs
+tests/ui/empty-chips.js	#1380	an empty list's command chips (docker run, the context name) were taller than the 16.8px text line, so when the text wrapped a chip ran into the one on the line above
+tests/ui/extshares.js	#1631	folded sidebar Share globes overlapped the icon from three links up, clipped 99+ outside the 60px rail, double-flipped in RTL, and dropped the folded button's accessible name
+tests/ui/gpu.js	#356	Settings GPU tab must ship with macOS, Windows, and Linux parity and wire toggle, live GPU test, inference server detection, and DRA commands
+tests/ui/html-template.js	#1364	untracked template interpolations in Compose and environment views risked HTML injection or double-escaped markup via raw() boundaries
+tests/ui/images-columns.js	#1259	Images table starved Repository and Tag while compact ID, Size, Created, Pulled, and Actions columns held excess whitespace
+tests/ui/import-result-layout.js	#1458	global .have::before pull-picker dot bled into .irow.have after import completion, shifting the checkbox and wrapping the Imported status onto a second row in Settings -> Import and the Review Import modal
+tests/ui/linux-mono-font.js	#1500	Linux WebKitGTK resolved ui-monospace through Fontconfig to a proportional font, breaking terminal column alignment for ls and monospace text
+tests/ui/logs-5000-lines.js	#1211	with 5,000 lines in a container's Logs tab, each new line restyled every line (a :has() rule on #content), lagging the whole machine on Windows
+tests/ui/logs-sort-order.js	#1081	Container and Compose log views could only display lines oldest-first without a toggle to view newest lines at the top
+tests/ui/network-remove.js	#1545	a successful network removal left the deleted row in the list and showed no confirmation
+tests/ui/plugins.js	#1648	the add-plugin box looked frozen while a plugin downloaded or started: nothing moved and its text never changed
+tests/ui/ports-dialog-scroll.js	#1494	the Ports dialog grew past the window height without scrolling when a container had many ports, pushing the header and Save/Cancel buttons off-screen
+tests/ui/ports-popmenu.js	#1204	the Containers list linked only the first published port, and "+N more" left the list for the details pane, so a container's other ports (often its web page) could not be opened or copied from the list; in a narrow Ports column "+N more" was also cut off
+tests/ui/resources-disk.js	#384	Settings -> Resources had no Disk image size control for macOS VM disk growth without shrinking
+tests/ui/resources-nested-virt.js	#1437	Settings -> Resources renders macOS nested virtualization toggle, disables on unsupported Macs or env override, offers Restart VM when pending, and omits on Linux and Windows
+tests/ui/setup-wsl-unknown.js	#627	Windows' first start flashed Install WSL before kiri-win said whether WSL is there
+tests/ui/share-auth.js	#1267	Share UI must support password toggle, generated passcode copy, lock badges, live sharelock, pause/resume, and sign-in queueing
+tests/ui/storage-location.js	#355	Settings → Storage had no way to move images, containers, volumes and the VM disk to another folder or external drive, or recover when an external drive is unplugged
+tests/ui/storage-usage.js	#1217	Settings -> Storage counted builder volume twice or omitted asleep/Forge build cache and lacked a dismissible >2 GiB reclaim banner
+tests/ui/terminal-history.js	#1175	a container's Terminal tab lost its command history for ArrowUp and ArrowDown whenever its detail page was closed and reopened from Compose or Containers
+tests/ui/toast-no-overlap-updcard.js	#1500	Corner toasts overlapped the update/restart card and obscured its action buttons
+tests/ui/tr-markup.js	#1013	localized strings were not sanitized for safe inline tags and attribute parity at runtime
+tests/ui/typed-values.js	#1013	hub and sharing JSON renderers interpolated numeric fields without finite-number coercion
+tests/ui/update-tls-dedup.js	#1278	Settings -> About and error toasts repeated the same update check failure across Kiri, Forge, and duplicate toasts
+tests/ui/volume-network-used.js	#1062	Volumes and Networks views lacked a Used by column showing attached containers per state and container names in tooltips
+tests/ui/volumes-size.js	#936	Volumes view did not show each volume's disk size, and loading sizes synchronously or via GET /system/df could stall list refreshes or wake a sleeping VM
+tests/ui/watch-bind-mounts.js	#487	Settings -> Resources had no toggle on Windows to turn C:\ bind-mount file events (watchBindMounts) on or off
+tests/ui/welcome-startlogin.js	#1055	The welcome dialog gave no choice about starting Kiri at sign-in
+tests/ui/window-script-types.js	#1033	setRail passed a boolean to setAttribute("aria-pressed"), dgTime called global isNaN on a Date, and [data-smore] chained void closeMenu()/showMenu() with ||
+tests/ui/wsl-integration.js	#1125	Settings -> Resources -> WSL integration omitted an existing user WSL distro that ran the engine and had no Engine badge or caption for it

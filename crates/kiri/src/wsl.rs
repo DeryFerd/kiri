@@ -882,7 +882,7 @@ pub(crate) fn help_for(args: &[String]) -> Option<&'static str> {
             "usage: kiri k8s start [--use] | stop | status [--json] | delete | set [--lan on|off] [--tls-san NAME,…] [--port N] [--version TAG|default] [--k3s-arg ARG]… [--clear-k3s-args]",
         ),
         "machine" => Some(
-            "usage: kiri machine create NAME [--distro ubuntu|debian|alpine|fedora|arch|rocky|opensuse | --image IMAGE] [--systemd]\n       kiri machine list [--json] | shell NAME [-- CMD...] | start | stop | restart | delete NAME",
+            "usage: kiri machine create NAME [--distro ubuntu|debian|alpine|fedora|arch|rocky|opensuse | --image IMAGE] [--systemd] [--home local|host]\n       kiri machine list [--json] | shell NAME [-- CMD...] | start | stop | restart | delete NAME",
         ),
         "diag" => Some(
             "usage: kiri diag logs [-f] [--ui|--engine|--cli] [--errors] [--op ID] [-n N]\n       kiri diag report [--out PATH] [--send]",
@@ -1493,6 +1493,43 @@ pub(crate) fn distro() -> Option<String> {
     distro_from_setup_json(&dir.join("setup.json"))
 }
 
+const MACHINE_LABEL: &str = "dev.kiri.machine";
+
+fn validate_machine_name(name: &str) -> io::Result<()> {
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') || name.starts_with('-') {
+        return Err(io::Error::other("a machine name is letters, digits and dashes"));
+    }
+    Ok(())
+}
+
+/// Checks that `machine-{name}` exists, carries Kiri's machine label, and is
+/// running, giving Windows the same clear errors as macOS and Linux.
+fn ensure_machine_running_with<Req>(name: &str, mut req: Req) -> io::Result<String>
+where
+    Req: FnMut(&str, &str, Option<&serde_json::Value>) -> io::Result<crate::client::Response>,
+{
+    validate_machine_name(name)?;
+    let r = req("GET", &format!("/containers/machine-{name}/json"), None)?;
+    if r.status == 404 {
+        return Err(io::Error::other(format!("no such machine: {name}")));
+    }
+    if !r.ok() {
+        return Err(io::Error::other(r.error()));
+    }
+    let info: serde_json::Value = serde_json::from_slice(&r.body).unwrap_or_default();
+    if !info["Config"]["Labels"][MACHINE_LABEL].is_string() {
+        return Err(io::Error::other(format!("no such machine: {name}")));
+    }
+    if info["State"]["Running"].as_bool() != Some(true) {
+        return Err(io::Error::other(format!("machine {name} is stopped: run `kiri machine start {name}`")));
+    }
+    let id = info["Id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| io::Error::other(format!("machine {name} inspect response missing container id")))?;
+    Ok(id.to_owned())
+}
+
 /// `kiri machine shell NAME [-- CMD...]` on Windows: Kiri's docker.exe runs
 /// the exec, with the console as its terminal, as `kiri exec` does
 /// (crates/kiri/src/docker.rs). Kiri's WSL distro has no docker CLI, so the
@@ -1500,9 +1537,14 @@ pub(crate) fn distro() -> Option<String> {
 /// WSL, so the shell is root's, in /root.
 fn machine_shell(name: &str, rest: &[String]) -> io::Result<()> {
     use std::io::IsTerminal;
+    let id = ensure_machine_running_with(name, crate::client::request)?;
     let tty = if std::io::stdin().is_terminal() { "-it" } else { "-i" };
-    let mut args: Vec<String> = ["exec", tty, "-u", "root", "-w", "/root", "-e", "HOME=/root"].map(str::to_owned).to_vec();
-    args.push(format!("machine-{name}"));
+    let mut args: Vec<String> = [
+        "exec", tty, "-u", "root", "-w", "/root", "-e", "HOME=/root", "-e", "USER=root", "-e", "LOGNAME=root",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    args.push(id);
     match rest {
         [dd, cmd @ ..] if dd == "--" && !cmd.is_empty() => args.extend(cmd.iter().cloned()),
         // bash when the distro has it, else its sh.
@@ -1763,6 +1805,14 @@ mod tests {
             assert!(text.starts_with("usage: kiri "), "{cmd:?}: {text}");
         }
         assert!(help_for(&s(&["k8s", "set", "--help"])).unwrap().contains("kiri k8s set"));
+        // `kiri machine` is the same command on every system.
+        assert!(help_for(&s(&["machine", "create", "--help"])).unwrap().contains("[--home local|host]"));
+        #[cfg(unix)]
+        assert_eq!(help_for(&s(&["machine", "--help"])), Some(crate::machine::USAGE));
+        // Its options reach the engine's own `kiri` as they were typed.
+        let create = s(&["machine", "create", "dev", "--distro", "alpine", "--home", "local"]);
+        assert_eq!(super::translate_proxy_args(&create, r"C:\Users\me", Some("kiri")), create);
+        assert!(wsl_command_args("kiri", &create).ends_with(&create));
 
         // Must NOT intercept container commands after `--` or non-help invocations.
         for pass_through in [
@@ -2060,6 +2110,39 @@ mod tests {
         assert_eq!(super::distro_from_setup_json(&dir.join("missing.json")), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_machine_shell_validates_name_label_and_running_state() {
+        let resp = |status: u16, body: &[u8]| crate::client::Response { status, body: body.to_vec() };
+        assert_eq!(
+            super::ensure_machine_running_with("../bad", |_, _, _| panic!("invalid name must fail before request")).unwrap_err().to_string(),
+            "a machine name is letters, digits and dashes"
+        );
+        assert_eq!(
+            super::ensure_machine_running_with("ghost", |_, _, _| Ok(resp(404, br#"{"message":"No such container"}"#))).unwrap_err().to_string(),
+            "no such machine: ghost"
+        );
+        assert_eq!(
+            super::ensure_machine_running_with("dev", |_, _, _| Ok(resp(200, br#"{"State":{"Running":true},"Config":{"Labels":{}}}"#))).unwrap_err().to_string(),
+            "no such machine: dev"
+        );
+        assert_eq!(
+            super::ensure_machine_running_with("dev", |_, _, _| Ok(resp(200, br#"{"Id":"cid123","State":{"Running":false},"Config":{"Labels":{"dev.kiri.machine":"dev"}}}"#)))
+                .unwrap_err()
+                .to_string(),
+            "machine dev is stopped: run `kiri machine start dev`"
+        );
+        assert!(
+            super::ensure_machine_running_with("dev", |_, _, _| Ok(resp(200, br#"{"State":{"Running":true},"Config":{"Labels":{"dev.kiri.machine":"dev"}}}"#)))
+                .unwrap_err()
+                .to_string()
+                .contains("missing container id")
+        );
+        assert_eq!(
+            super::ensure_machine_running_with("dev", |_, _, _| Ok(resp(200, br#"{"Id":"cid123","State":{"Running":true},"Config":{"Labels":{"dev.kiri.machine":"dev"}}}"#))).unwrap(),
+            "cid123"
+        );
     }
 
     #[cfg(windows)]

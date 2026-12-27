@@ -1,0 +1,22 @@
+From: Kiri <kiri@runkiri.com>
+Subject: [PATCH] io_uring/net: refuse AF_VSOCK in io_socket_prep
+
+Kiri blocks AF_VSOCK sockets inside containers with seccomp so workloads
+cannot reach the host transport (engine API, SSH agent, loopback relays)
+without explicit mounts. Seccomp cannot inspect socket domains submitted
+via IORING_OP_SOCKET. Reject AF_VSOCK directly in io_socket_prep so
+containers that explicitly opt in to io_uring (#1238) still cannot open
+AF_VSOCK sockets while kiri-init's own plain socket(AF_VSOCK, ...) calls
+are unaffected.
+
+--- a/io_uring/net.c
++++ b/io_uring/net.c
+@@ -1750,6 +1750,8 @@ int io_socket_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
+ 		return -EINVAL;
+ 
+ 	sock->domain = READ_ONCE(sqe->fd);
++	if (sock->domain == AF_VSOCK)
++		return -EAFNOSUPPORT;
+ 	sock->type = READ_ONCE(sqe->off);
+ 	sock->protocol = READ_ONCE(sqe->len);
+ 	sock->file_slot = READ_ONCE(sqe->file_index);

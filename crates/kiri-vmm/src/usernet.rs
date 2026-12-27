@@ -415,6 +415,9 @@ struct TcpFlow {
     guest_rcv_nxt: u32,
     /// Guest's advertised receive window (scaled if negotiated).
     guest_win: usize,
+    /// Negotiated peer TCP MSS (clamped to `64..=TCP_MSS`, default `536` per RFC 879
+    /// when absent on SYN, and lowered on ICMP Fragmentation Needed).
+    mss: usize,
     guest_wscale: u8,
     /// Host receive window scale shift advertised in SYN+ACK (`0` if unscaled).
     host_wscale: u8,
@@ -434,6 +437,12 @@ struct TcpFlow {
     /// Most recent receive window advertised to the guest (raw wire `u16`).
     last_rx_win: u16,
     last_tx: Instant,
+    /// Timestamp anchoring the retransmission timer for the oldest unacked
+    /// segment (only reset on forward ACK progress or retransmit, never when
+    /// appending new outbound segments).
+    retransmit_at: Instant,
+    /// Consecutive duplicate ACKs received while `unacked` is non-empty.
+    dup_acks: u8,
     /// Last time `unacked` became empty or made forward ACK progress.
     last_ack_progress: Instant,
     /// When the guest first advertised `guest_win == 0` (cleared when > 0).
@@ -688,7 +697,7 @@ impl FragTable {
 }
 
 enum DnsJob {
-    Udp { src_ip: [u8; 4], src_port: u16, query: Vec<u8>, allow_host_loopback: bool, skip_loopback_53: bool },
+    Udp { src_ip: [u8; 4], src_port: u16, query: Vec<u8>, allow_host_loopback: bool, skip_loopback_53: bool, reset_gen: u64 },
     TcpQuery { key: FlowKey, flow_id: u64, query: Vec<u8>, allow_host_loopback: bool, skip_loopback_53: bool },
 }
 
@@ -728,16 +737,20 @@ impl DnsPool {
                     };
                     let Some(job) = job else { continue };
                     match job {
-                        DnsJob::Udp { src_ip, src_port, query, allow_host_loopback, skip_loopback_53 } => {
+                        DnsJob::Udp { src_ip, src_port, query, allow_host_loopback, skip_loopback_53, reset_gen } => {
                             let Some(reply) = (res.0)(&query, allow_host_loopback, skip_loopback_53) else { continue };
                             let Some(host) = h.upgrade() else { break };
                             if host.stop.load(Ordering::Acquire) {
                                 break;
                             }
                             let wire = truncate_udp_dns_if_needed(&query, reply);
-                            let guest_mac = host.state().guest_mac;
-                            let frame = build_udp_frame(guest_mac, GW_IP, 53, src_ip, src_port, &wire);
-                            host.state().push_rx(frame);
+                            let mut g = host.state();
+                            if g.reset_gen != reset_gen {
+                                continue;
+                            }
+                            let frame = build_udp_frame(g.guest_mac, GW_IP, 53, src_ip, src_port, &wire);
+                            g.push_rx(frame);
+                            drop(g);
                             host.wake();
                         }
                         DnsJob::TcpQuery { key, flow_id, query, allow_host_loopback, skip_loopback_53 } => {
@@ -917,6 +930,9 @@ struct NetState {
     udp: HashMap<FlowKey, UdpFlow>,
     icmp: Vec<IcmpFlow>,
     isn_counter: u32,
+    /// Incremented on `NetHost::reset()` so in-flight DNS pool replies from
+    /// before a guest virtio-net device reset are dropped instead of enqueued.
+    reset_gen: u64,
 }
 
 /// Resolves the host socket destination IP for a guest UDP/TCP packet, or
@@ -1395,6 +1411,7 @@ impl NetState {
                 query: payload.to_vec(),
                 allow_host_loopback: self.host_loopback,
                 skip_loopback_53: SKIP_LOOPBACK_DNS_REFS.load(Ordering::Relaxed) > 0,
+                reset_gen: self.reset_gen,
             });
             return;
         }
@@ -1468,10 +1485,45 @@ impl NetState {
     }
 
     fn handle_icmp(&mut self, src_ip: [u8; 4], dst_ip: [u8; 4], icmp: &[u8]) {
-        if icmp.len() < 8 || icmp[0] != 8 || icmp[1] != 0 {
+        if icmp.len() < 8 {
+            return;
+        }
+        // ICMP Destination Unreachable / Fragmentation Needed (Type 3, Code 4):
+        // validate the embedded TCP sequence number (RFC 5927 §7.1) and clamp
+        // the matching TCP flow's MSS to the reported next-hop MTU (floor 536,
+        // matching RFC 791/879 minimum IPv4 path MTU 576).
+        if icmp[0] == 3 && icmp[1] == 4 {
+            let next_hop_mtu = u16::from_be_bytes([icmp[6], icmp[7]]) as usize;
+            let emb = &icmp[8..];
+            if next_hop_mtu >= 576 && emb.len() >= 20 && (emb[0] >> 4) == 4 {
+                let ihl = ((emb[0] & 0x0f) as usize) * 4;
+                if ihl >= 20 && emb.len() >= ihl + 8 && emb[9] == IPPROTO_TCP {
+                    let remote_ip: [u8; 4] = emb[12..16].try_into().unwrap();
+                    let guest_ip: [u8; 4] = emb[16..20].try_into().unwrap();
+                    let remote_port = u16::from_be_bytes([emb[ihl], emb[ihl + 1]]);
+                    let guest_port = u16::from_be_bytes([emb[ihl + 2], emb[ihl + 3]]);
+                    let emb_seq = u32::from_be_bytes([emb[ihl + 4], emb[ihl + 5], emb[ihl + 6], emb[ihl + 7]]);
+                    let key = FlowKey { guest_ip, guest_port, remote_ip, remote_port };
+                    if let Some(flow) = self.tcp.get_mut(&key) {
+                        let in_flight = flow.host_seq.wrapping_sub(flow.host_ack_from_guest);
+                        let rel = emb_seq.wrapping_sub(flow.host_ack_from_guest);
+                        if rel <= in_flight {
+                            flow.mss = flow.mss.min((next_hop_mtu - 40).max(536));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if icmp[0] != 8 || icmp[1] != 0 {
             return; // Echo Request only
         }
         if dst_ip == GW_IP {
+            // Drop oversized reassembled echo requests to GW_IP instead of
+            // emitting an unfragmented >1500-byte Ethernet frame.
+            if icmp.len() > 1480 {
+                return;
+            }
             let mut reply = icmp.to_vec();
             reply[0] = 0; // Echo Reply
             reply[2] = 0;
@@ -1555,7 +1607,9 @@ impl NetState {
         let now = Instant::now();
         flow.last_active = now;
 
+        let mut fast_retx_frame: Option<Vec<u8>> = None;
         if flags & TCP_ACK != 0 {
+            let prev_guest_win = flow.guest_win;
             flow.guest_win = (win as usize) << flow.guest_wscale;
             if flow.guest_win == 0 {
                 flow.zero_win_since.get_or_insert(now);
@@ -1571,6 +1625,8 @@ impl NetState {
             }
             if acked > 0 {
                 flow.last_ack_progress = now;
+                flow.retransmit_at = now;
+                flow.dup_acks = 0;
                 let mut rem = acked as usize;
                 // Consume our SYN+ACK sequence number if guest ACKed it.
                 if let Some(syn_seq) = flow.syn_ack_seq
@@ -1595,6 +1651,39 @@ impl NetState {
                     if flow.guest_fin && flow.to_host.is_empty() {
                         flow.state = TcpState::Closed;
                     }
+                }
+            } else if acked == 0
+                && flow.guest_win == prev_guest_win
+                && payload.is_empty()
+                && flags & TCP_FIN == 0
+                && flow.syn_ack_seq.is_none()
+                && !flow.unacked.is_empty()
+                && flow.guest_win > 0
+            {
+                flow.dup_acks = flow.dup_acks.saturating_add(1);
+                if flow.dup_acks == 3 {
+                    let mss = flow.mss.max(64);
+                    let mut chunk = Vec::with_capacity(mss.min(flow.unacked.len()));
+                    for &b in flow.unacked.iter().take(mss) {
+                        chunk.push(b);
+                    }
+                    let rx_win = tcp_recv_win(flow);
+                    flow.last_rx_win = rx_win;
+                    flow.retransmit_at = now;
+                    flow.last_tx = now;
+                    fast_retx_frame = Some(build_tcp_frame(
+                        self.guest_mac,
+                        dst_ip,
+                        dst_port,
+                        src_ip,
+                        src_port,
+                        flow.host_ack_from_guest,
+                        flow.guest_rcv_nxt,
+                        TCP_ACK | TCP_PSH,
+                        rx_win,
+                        false,
+                        &chunk,
+                    ));
                 }
             }
         }
@@ -1698,6 +1787,9 @@ impl NetState {
         } else {
             None
         };
+        if let Some(f) = fast_retx_frame {
+            self.push_rx(f);
+        }
         if let Some(f) = ack_frame {
             self.push_rx_control(f);
         }
@@ -1739,13 +1831,14 @@ impl NetState {
                     }
                     let take = {
                         let dns = flow.tcp_dns.as_mut().unwrap();
-                        let n = budget.min(TCP_MSS).min(dns.tx_buf.len());
+                        let n = budget.min(flow.mss.max(64)).min(dns.tx_buf.len());
                         dns.tx_buf.drain(..n).collect::<Vec<u8>>()
                     };
                     let seq = flow.host_seq;
                     flow.host_seq = flow.host_seq.wrapping_add(take.len() as u32);
                     if flow.unacked.is_empty() {
                         flow.last_ack_progress = now;
+                        flow.retransmit_at = now;
                     }
                     flow.unacked.extend(&take);
                     flow.last_tx = now;
@@ -1924,6 +2017,7 @@ impl NetState {
         }
 
         let mut guest_wscale_opt: Option<u8> = None;
+        let mut guest_mss_opt: Option<usize> = None;
         let mut oi = 20;
         while oi < data_off {
             let kind = tcp[oi];
@@ -1941,11 +2035,14 @@ impl NetState {
             if olen < 2 || oi + olen > data_off {
                 break;
             }
-            if kind == 3 && olen == 3 {
+            if kind == 2 && olen == 4 {
+                guest_mss_opt = Some(u16::from_be_bytes([tcp[oi + 2], tcp[oi + 3]]) as usize);
+            } else if kind == 3 && olen == 3 {
                 guest_wscale_opt = Some(tcp[oi + 2].min(14));
             }
             oi += olen;
         }
+        let guest_mss = guest_mss_opt.map_or(536, |m| m.clamp(64, TCP_MSS));
         let guest_wscale = guest_wscale_opt.unwrap_or(0);
         let host_wscale = if guest_wscale_opt.is_some() { TCP_OUR_WSCALE } else { 0 };
 
@@ -2039,7 +2136,8 @@ impl NetState {
             host_ack_from_guest: isn,
             guest_rcv_nxt: seq.wrapping_add(1),
             // RFC 7323 §2.2: SYN window is always unscaled.
-            guest_win: (win as usize).max(TCP_MSS),
+            guest_win: (win as usize).max(guest_mss),
+            mss: guest_mss,
             guest_wscale,
             host_wscale,
             to_host: VecDeque::new(),
@@ -2051,6 +2149,8 @@ impl NetState {
             host_write_closed: false,
             last_rx_win: TCP_RECV_WIN,
             last_tx: now,
+            retransmit_at: now,
+            dup_acks: 0,
             last_ack_progress: now,
             zero_win_since: None,
             last_persist_probe: now,
@@ -2155,7 +2255,7 @@ fn retransmit_tcp_frames(g: &mut NetState, now: Instant) {
             f.last_persist_probe = now;
             continue;
         }
-        if now.saturating_duration_since(f.last_tx) < TCP_RETX_INTERVAL {
+        if now.saturating_duration_since(f.retransmit_at) < TCP_RETX_INTERVAL {
             continue;
         }
         if let Some(isn) = f.syn_ack_seq {
@@ -2176,27 +2276,40 @@ fn retransmit_tcp_frames(g: &mut NetState, now: Instant) {
                 &[],
             ));
             f.last_tx = now;
+            f.retransmit_at = now;
         } else if !f.unacked.is_empty() {
-            let mut chunk = Vec::with_capacity(TCP_MSS.min(f.unacked.len()));
-            for &b in f.unacked.iter().take(TCP_MSS) {
-                chunk.push(b);
-            }
+            let mss = f.mss.max(64);
             let rx_win = tcp_recv_win(f);
             f.last_rx_win = rx_win;
-            retx_data.push(build_tcp_frame(
-                guest_mac,
-                k.remote_ip,
-                k.remote_port,
-                k.guest_ip,
-                k.guest_port,
-                f.host_ack_from_guest,
-                f.guest_rcv_nxt,
-                TCP_ACK | TCP_PSH,
-                rx_win,
-                false,
-                &chunk,
-            ));
-            f.last_tx = now;
+            let mut offset = 0usize;
+            for _ in 0..2 {
+                if offset >= f.unacked.len() || g.rx_frames.len() + retx_data.len() >= RX_DATA_CAP {
+                    break;
+                }
+                let take = mss.min(f.unacked.len() - offset);
+                let mut chunk = Vec::with_capacity(take);
+                for &b in f.unacked.iter().skip(offset).take(take) {
+                    chunk.push(b);
+                }
+                retx_data.push(build_tcp_frame(
+                    guest_mac,
+                    k.remote_ip,
+                    k.remote_port,
+                    k.guest_ip,
+                    k.guest_port,
+                    f.host_ack_from_guest.wrapping_add(offset as u32),
+                    f.guest_rcv_nxt,
+                    TCP_ACK | TCP_PSH,
+                    rx_win,
+                    false,
+                    &chunk,
+                ));
+                offset += take;
+            }
+            if offset > 0 {
+                f.last_tx = now;
+                f.retransmit_at = now;
+            }
         } else if let Some(fin_seq) = f.host_fin_seq
             && !f.host_fin_acked
         {
@@ -2216,6 +2329,7 @@ fn retransmit_tcp_frames(g: &mut NetState, now: Instant) {
                 &[],
             ));
             f.last_tx = now;
+            f.retransmit_at = now;
         }
     }
     for frame in retx_ctrl {
@@ -2294,6 +2408,7 @@ impl NetHost {
                 udp: HashMap::new(),
                 icmp: Vec::new(),
                 isn_counter: 0x1000_0000,
+                reset_gen: 0,
             })),
             wake_w,
             stop: Arc::new(AtomicBool::new(false)),
@@ -2342,6 +2457,20 @@ impl NetHost {
     /// An Ethernet frame the guest sent.
     pub fn from_guest(&self, frame: &[u8]) {
         self.state().handle_tx_frame(frame);
+    }
+
+    /// Clears active NAT sessions, reassembly fragments, and queued RX frames
+    /// when the guest resets the virtio-net device.
+    pub fn reset(&self) {
+        let mut g = self.state();
+        g.reset_gen = g.reset_gen.wrapping_add(1);
+        g.tcp.clear();
+        g.udp.clear();
+        g.icmp.clear();
+        g.frags = FragTable::default();
+        g.rx_frames.clear();
+        drop(g);
+        self.wake();
     }
 }
 
@@ -2524,6 +2653,7 @@ enum PollTag {
 /// (preventing a `POLLOUT` spin) and still drains any readable response bytes
 /// (e.g. HTTP 413/401) and clean EOF (`FIN`) from the peer before falling back
 /// to `RST`.
+#[cfg(test)]
 fn process_tcp_poll_event(
     guest_mac: [u8; 6],
     k: FlowKey,
@@ -2532,6 +2662,20 @@ fn process_tcp_poll_event(
     now: Instant,
     pkt_buf: &mut [u8],
     out_frames: &mut Vec<(Vec<u8>, bool)>,
+) -> (bool, bool) {
+    let mut unlimited = usize::MAX;
+    process_tcp_poll_event_budgeted(guest_mac, k, f, rev, now, pkt_buf, out_frames, &mut unlimited)
+}
+
+fn process_tcp_poll_event_budgeted(
+    guest_mac: [u8; 6],
+    k: FlowKey,
+    f: &mut TcpFlow,
+    rev: i16,
+    now: Instant,
+    pkt_buf: &mut [u8],
+    out_frames: &mut Vec<(Vec<u8>, bool)>,
+    rx_budget: &mut usize,
 ) -> (bool, bool) {
     let Some(fd) = f.fd.as_ref().map(AsRawFd::as_raw_fd) else {
         return (false, false);
@@ -2561,6 +2705,7 @@ fn process_tcp_poll_event(
             f.syn_ack_seq = Some(isn);
             f.state = TcpState::Established;
             f.last_tx = now;
+            f.retransmit_at = now;
             f.last_ack_progress = now;
             let ws_opt = tcp_syn_wscale_opt(f);
             out_frames.push((
@@ -2630,6 +2775,7 @@ fn process_tcp_poll_event(
             }
         } else if let Some(ack) = win_ack {
             out_frames.push((ack, true));
+            *rx_budget = rx_budget.saturating_sub(1);
             produced = true;
         }
     }
@@ -2638,9 +2784,13 @@ fn process_tcp_poll_event(
 
     if f.state == TcpState::Established && f.syn_ack_seq.is_none() && rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
         f.last_active = now;
+        let mss = f.mss.max(64);
         for _ in 0..16 {
+            if *rx_budget == 0 {
+                break;
+            }
             let max_send = f.guest_win.min(TCP_MAX_INFLIGHT);
-            let room = max_send.saturating_sub(f.unacked.len()).min(TCP_MSS);
+            let room = max_send.saturating_sub(f.unacked.len()).min(mss);
             if room == 0 {
                 break;
             }
@@ -2653,10 +2803,12 @@ fn process_tcp_poll_event(
                 f.unacked.extend(&pkt_buf[..n]);
                 if was_empty {
                     f.last_ack_progress = now;
+                    f.retransmit_at = now;
                 }
                 f.last_tx = now;
                 let rx_win = tcp_recv_win(f);
                 f.last_rx_win = rx_win;
+                *rx_budget = rx_budget.saturating_sub(1);
                 out_frames.push((
                     build_tcp_frame(
                         guest_mac,
@@ -2680,6 +2832,9 @@ fn process_tcp_poll_event(
                 f.host_seq = seq.wrapping_add(1);
                 f.state = TcpState::FinSent;
                 f.last_tx = now;
+                if f.unacked.is_empty() {
+                    f.retransmit_at = now;
+                }
                 let rx_win = tcp_recv_win(f);
                 f.last_rx_win = rx_win;
                 out_frames.push((
@@ -2740,6 +2895,7 @@ pub fn spawn_net_worker(
         let mut pollfds: Vec<libc::pollfd> = Vec::new();
         let mut tags: Vec<PollTag> = Vec::new();
         let mut pkt_buf = vec![0u8; 65536];
+        let mut rr_cursor = 0usize;
 
         while !host.stop.load(Ordering::Acquire) {
             // Deliver any already-queued RX frames BEFORE building `pollfds` so
@@ -2853,19 +3009,38 @@ pub fn spawn_net_worker(
                 let mut out_frames: Vec<(Vec<u8>, bool)> = Vec::new();
                 let mut drop_tcp: Vec<FlowKey> = Vec::new();
                 let mut done_icmp: Vec<usize> = Vec::new();
+                let rx_base = g.rx_frames.len();
+                let ntags = tags.len();
+                let start = if ntags == 0 { 0 } else { rr_cursor % ntags };
+                rr_cursor = rr_cursor.wrapping_add(1);
 
-                for (i, tag) in tags.iter().enumerate() {
+                for offset in 0..ntags {
+                    let i = (start + offset) % ntags;
+                    let tag = &tags[i];
                     let rev = pollfds[i + 1].revents;
                     if rev == 0 {
                         continue;
                     }
+                    // Recompute remaining RX data budget from total queued frames
+                    // (including control and ICMP frames already staged in `out_frames`)
+                    // so `push_rx` never silently drops data already read from a socket.
+                    let mut rx_budget = RX_DATA_CAP.saturating_sub(rx_base + out_frames.len());
                     match *tag {
                         PollTag::Tcp(k, tag_id) => {
                             let Some(f) = g.tcp.get_mut(&k) else { continue };
                             if f.id != tag_id {
                                 continue;
                             }
-                            let (p, drop_it) = process_tcp_poll_event(guest_mac, k, f, rev, now, &mut pkt_buf, &mut out_frames);
+                            let (p, drop_it) = process_tcp_poll_event_budgeted(
+                                guest_mac,
+                                k,
+                                f,
+                                rev,
+                                now,
+                                &mut pkt_buf,
+                                &mut out_frames,
+                                &mut rx_budget,
+                            );
                             if p {
                                 produced = true;
                             }
@@ -2874,12 +3049,11 @@ pub fn spawn_net_worker(
                             }
                         }
                         PollTag::Udp(k) => {
-                            let rx_used = g.rx_frames.len();
                             let Some(f) = g.udp.get_mut(&k) else { continue };
                             // Bound per-tick datagrams per UDP flow so a noisy
                             // UDP stream cannot starve TCP/ARP/DHCP or spin the worker.
                             for _ in 0..MAX_UDP_RECV_PER_TICK {
-                                if rx_used + out_frames.len() >= RX_DATA_CAP {
+                                if rx_base + out_frames.len() >= RX_DATA_CAP {
                                     break;
                                 }
                                 let mut from: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
@@ -2919,6 +3093,9 @@ pub fn spawn_net_worker(
                             }
                         }
                         PollTag::Icmp(idx) => {
+                            if rx_base + out_frames.len() >= RX_DATA_CAP {
+                                continue;
+                            }
                             let Some(f) = g.icmp.get(idx) else { continue };
                             let n = unsafe { libc::recv(f.fd.as_raw_fd(), pkt_buf.as_mut_ptr().cast(), 1500, 0) };
                             if n > 0 {
@@ -3117,6 +3294,7 @@ mod tests {
             udp: HashMap::new(),
             icmp: Vec::new(),
             isn_counter: 1,
+            reset_gen: 0,
         };
 
         // ARP request for GW_IP -> expects ARP reply
@@ -3247,6 +3425,7 @@ mod tests {
             udp: HashMap::new(),
             icmp: Vec::new(),
             isn_counter: 1,
+            reset_gen: 0,
         };
         let (r_fd, w_fd) = make_wake_pipe().unwrap();
         let key = FlowKey { guest_ip: GUEST_IP, guest_port: 50000, remote_ip: GW_IP, remote_port: 8080 };
@@ -3262,6 +3441,7 @@ mod tests {
                 host_ack_from_guest: 100,
                 guest_rcv_nxt: 1,
                 guest_win: 65535,
+                mss: TCP_MSS,
                 guest_wscale: 0,
                 host_wscale: 0,
                 to_host: VecDeque::from(vec![b'a'; MAX_TCP_TO_HOST - 10]),
@@ -3273,6 +3453,8 @@ mod tests {
                 host_write_closed: false,
                 last_rx_win: TCP_RECV_WIN,
                 last_tx: now,
+                retransmit_at: now,
+                dup_acks: 0,
                 last_ack_progress: now,
                 zero_win_since: None,
                 last_persist_probe: now,
@@ -3341,6 +3523,7 @@ mod tests {
             udp: HashMap::new(),
             icmp: Vec::new(),
             isn_counter: 1,
+            reset_gen: 0,
         };
         let (_r_fd, w_fd) = make_wake_pipe().unwrap();
         let key = FlowKey { guest_ip: GUEST_IP, guest_port: 51000, remote_ip: GW_IP, remote_port: 8080 };
@@ -3357,6 +3540,7 @@ mod tests {
                 host_ack_from_guest: 200,
                 guest_rcv_nxt: 50,
                 guest_win: 65535,
+                mss: TCP_MSS,
                 guest_wscale: 0,
                 host_wscale: 0,
                 to_host: VecDeque::new(),
@@ -3368,6 +3552,8 @@ mod tests {
                 host_write_closed: false,
                 last_rx_win: TCP_RECV_WIN,
                 last_tx: now,
+                retransmit_at: now,
+                dup_acks: 0,
                 last_ack_progress: now,
                 zero_win_since: None,
                 last_persist_probe: now,
@@ -3405,6 +3591,7 @@ mod tests {
             udp: HashMap::new(),
             icmp: Vec::new(),
             isn_counter: 1,
+            reset_gen: 0,
         };
         let (_r_fd, w_fd) = make_wake_pipe().unwrap();
         let key = FlowKey { guest_ip: GUEST_IP, guest_port: 52000, remote_ip: GW_IP, remote_port: 8080 };
@@ -3420,6 +3607,7 @@ mod tests {
                 host_ack_from_guest: 100,
                 guest_rcv_nxt: 1,
                 guest_win: 65535,
+                mss: TCP_MSS,
                 guest_wscale: 0,
                 host_wscale: 0,
                 to_host: VecDeque::from(vec![b'b'; MAX_TCP_TO_HOST]),
@@ -3431,6 +3619,8 @@ mod tests {
                 host_write_closed: false,
                 last_rx_win: TCP_RECV_WIN,
                 last_tx: old,
+                retransmit_at: old,
+                dup_acks: 0,
                 last_ack_progress: old,
                 zero_win_since: None,
                 last_persist_probe: old,
@@ -3447,7 +3637,9 @@ mod tests {
         // Drain 4096 bytes and retransmit again -> live window reflects freed space.
         let f = st.tcp.get_mut(&key).unwrap();
         f.to_host.drain(..4096);
-        f.last_tx = Instant::now() - TCP_RETX_INTERVAL - Duration::from_millis(50);
+        let past = Instant::now() - TCP_RETX_INTERVAL - Duration::from_millis(50);
+        f.last_tx = past;
+        f.retransmit_at = past;
         retransmit_tcp_frames(&mut st, Instant::now());
         let retx2 = st.rx_frames.pop_front().expect("second retransmit frame");
         let win2 = u16::from_be_bytes([retx2[ETH_HLEN + 20 + 14], retx2[ETH_HLEN + 20 + 15]]);
@@ -3498,6 +3690,7 @@ mod tests {
             udp: HashMap::new(),
             icmp: Vec::new(),
             isn_counter: 1,
+            reset_gen: 0,
         };
         for (i, dst) in [GW_IP, [127, 0, 0, 1], [0, 0, 0, 0]].into_iter().enumerate() {
             let syn = build_tcp_frame(GW_MAC, GUEST_IP, 53000 + i as u16, dst, tcp_port, 10, 0, TCP_SYN, TCP_RECV_WIN, false, &[]);
@@ -3555,6 +3748,7 @@ mod tests {
             udp: HashMap::new(),
             icmp: Vec::new(),
             isn_counter: 1,
+            reset_gen: 0,
         };
         let insert_flow = |st: &mut NetState, guest_port: u16, remote_ip: [u8; 4], remote_port: u16, last_active: Instant| {
             let (_r_fd, w_fd) = make_wake_pipe().unwrap();
@@ -3680,6 +3874,7 @@ mod tests {
             udp: HashMap::new(),
             icmp: Vec::new(),
             isn_counter: 1,
+            reset_gen: 0,
         };
 
         // 2. Retransmitted SYN while Connecting must keep the existing socket and ISN.
@@ -3698,6 +3893,7 @@ mod tests {
                 host_ack_from_guest: 0x1234_5678,
                 guest_rcv_nxt: 101,
                 guest_win: 65535,
+                mss: TCP_MSS,
                 guest_wscale: 0,
                 host_wscale: 0,
                 to_host: VecDeque::new(),
@@ -3709,6 +3905,8 @@ mod tests {
                 host_write_closed: false,
                 last_rx_win: TCP_RECV_WIN,
                 last_tx: now,
+                retransmit_at: now,
+                dup_acks: 0,
                 last_ack_progress: now,
                 zero_win_since: None,
                 last_persist_probe: now,
@@ -3733,7 +3931,9 @@ mod tests {
             f.host_ack_from_guest = 200;
             f.host_fin_seq = Some(200);
             f.host_fin_acked = false;
-            f.last_tx = now - TCP_RETX_INTERVAL - Duration::from_millis(50);
+            let past = now - TCP_RETX_INTERVAL - Duration::from_millis(50);
+            f.last_tx = past;
+            f.retransmit_at = past;
         }
         retransmit_tcp_frames(&mut st, now);
         let fin_retx = st.rx_frames.pop_front().expect("unacked FIN must be retransmitted");
@@ -3757,6 +3957,7 @@ mod tests {
                 host_ack_from_guest: 500,
                 guest_rcv_nxt: 1,
                 guest_win: 65535,
+                mss: TCP_MSS,
                 guest_wscale: 0,
                 host_wscale: 0,
                 to_host: VecDeque::new(),
@@ -3768,6 +3969,8 @@ mod tests {
                 host_write_closed: false,
                 last_rx_win: TCP_RECV_WIN,
                 last_tx: now,
+                retransmit_at: now,
+                dup_acks: 0,
                 last_ack_progress: now,
                 zero_win_since: None,
                 last_persist_probe: now,
@@ -3800,6 +4003,7 @@ mod tests {
                 host_ack_from_guest: 900,
                 guest_rcv_nxt: 11,
                 guest_win: 65535,
+                mss: TCP_MSS,
                 guest_wscale: 0,
                 host_wscale: 0,
                 to_host: VecDeque::new(),
@@ -3811,6 +4015,8 @@ mod tests {
                 host_write_closed: false,
                 last_rx_win: TCP_RECV_WIN,
                 last_tx: old,
+                retransmit_at: old,
+                dup_acks: 0,
                 last_ack_progress: old,
                 zero_win_since: None,
                 last_persist_probe: old,
@@ -3844,6 +4050,7 @@ mod tests {
                 host_ack_from_guest: 100,
                 guest_rcv_nxt: 1,
                 guest_win: 65535,
+                mss: TCP_MSS,
                 guest_wscale: 0,
                 host_wscale: 0,
                 to_host: VecDeque::new(),
@@ -3855,6 +4062,8 @@ mod tests {
                 host_write_closed: false,
                 last_rx_win: TCP_RECV_WIN,
                 last_tx: now,
+                retransmit_at: now,
+                dup_acks: 0,
                 last_ack_progress: now,
                 zero_win_since: None,
                 last_persist_probe: now,
@@ -3882,6 +4091,7 @@ mod tests {
                 host_ack_from_guest: 100,
                 guest_rcv_nxt: 1,
                 guest_win: 65535,
+                mss: TCP_MSS,
                 guest_wscale: 0,
                 host_wscale: 0,
                 to_host: VecDeque::new(),
@@ -3893,6 +4103,8 @@ mod tests {
                 host_write_closed: false,
                 last_rx_win: TCP_RECV_WIN,
                 last_tx: now,
+                retransmit_at: now,
+                dup_acks: 0,
                 last_ack_progress: now,
                 zero_win_since: None,
                 last_persist_probe: now,
@@ -3913,6 +4125,7 @@ mod tests {
                 host_ack_from_guest: 100,
                 guest_rcv_nxt: 1,
                 guest_win: 65535,
+                mss: TCP_MSS,
                 guest_wscale: 0,
                 host_wscale: 0,
                 to_host: VecDeque::new(),
@@ -3924,6 +4137,8 @@ mod tests {
                 host_write_closed: false,
                 last_rx_win: TCP_RECV_WIN,
                 last_tx: now,
+                retransmit_at: now,
+                dup_acks: 0,
                 last_ack_progress: now,
                 zero_win_since: None,
                 last_persist_probe: now,
@@ -3954,6 +4169,7 @@ mod tests {
                 host_ack_from_guest: 100,
                 guest_rcv_nxt: 1,
                 guest_win: 65535,
+                mss: TCP_MSS,
                 guest_wscale: 0,
                 host_wscale: 0,
                 to_host: VecDeque::new(),
@@ -3965,6 +4181,8 @@ mod tests {
                 host_write_closed: false,
                 last_rx_win: TCP_RECV_WIN,
                 last_tx: stale_ack,
+                retransmit_at: stale_ack,
+                dup_acks: 0,
                 last_ack_progress: stale_ack,
                 zero_win_since: None,
                 last_persist_probe: stale_ack,
@@ -4040,6 +4258,7 @@ mod tests {
             host_ack_from_guest: 1000,
             guest_rcv_nxt: 50,
             guest_win: 65535,
+            mss: TCP_MSS,
             guest_wscale: 0,
                 host_wscale: 0,
             to_host: VecDeque::from(vec![b'x'; MAX_TCP_TO_HOST]),
@@ -4051,6 +4270,8 @@ mod tests {
             host_write_closed: false,
             last_rx_win: 0,
             last_tx: Instant::now(),
+                retransmit_at: Instant::now(),
+                dup_acks: 0,
             last_ack_progress: Instant::now(),
             zero_win_since: None,
             last_persist_probe: Instant::now(),
@@ -4090,6 +4311,7 @@ mod tests {
             host_ack_from_guest: 1999,
             guest_rcv_nxt: 60,
             guest_win: 65535,
+            mss: TCP_MSS,
             guest_wscale: 0,
                 host_wscale: 0,
             to_host: VecDeque::from(b"late-upload".to_vec()),
@@ -4101,6 +4323,8 @@ mod tests {
             host_write_closed: false,
             last_rx_win: TCP_RECV_WIN,
             last_tx: Instant::now(),
+                retransmit_at: Instant::now(),
+                dup_acks: 0,
             last_ack_progress: Instant::now(),
             zero_win_since: None,
             last_persist_probe: Instant::now(),
@@ -4139,6 +4363,7 @@ mod tests {
             host_ack_from_guest: 3000,
             guest_rcv_nxt: 70,
             guest_win: 0, // zero window at the moment of EPIPE
+            mss: TCP_MSS,
             guest_wscale: 0,
                 host_wscale: 0,
             to_host: VecDeque::from(b"blocked-upload".to_vec()),
@@ -4150,6 +4375,8 @@ mod tests {
             host_write_closed: false,
             last_rx_win: TCP_RECV_WIN,
             last_tx: Instant::now(),
+                retransmit_at: Instant::now(),
+                dup_acks: 0,
             last_ack_progress: Instant::now(),
             zero_win_since: None,
             last_persist_probe: Instant::now(),
@@ -4193,6 +4420,7 @@ mod tests {
             udp: HashMap::new(),
             icmp: Vec::new(),
             isn_counter: 1,
+            reset_gen: 0,
         };
         let key4 = FlowKey { guest_ip: GUEST_IP, guest_port: 58004, remote_ip: GW_IP, remote_port: 8080 };
         st.tcp.insert(
@@ -4206,6 +4434,7 @@ mod tests {
                 host_ack_from_guest: 4000,
                 guest_rcv_nxt: 1,
                 guest_win: 65535,
+                mss: TCP_MSS,
                 guest_wscale: 0,
                 host_wscale: 0,
                 to_host: VecDeque::new(),
@@ -4217,6 +4446,8 @@ mod tests {
                 host_write_closed: false,
                 last_rx_win: TCP_RECV_WIN,
                 last_tx: Instant::now(),
+                retransmit_at: Instant::now(),
+                dup_acks: 0,
                 last_ack_progress: Instant::now(),
                 zero_win_since: None,
                 last_persist_probe: Instant::now(),
@@ -4282,6 +4513,7 @@ mod tests {
             udp: HashMap::new(),
             icmp: Vec::new(),
             isn_counter: 1,
+            reset_gen: 0,
         };
         let upstream = [8, 8, 8, 8];
         // Same guest port 57001 sending to GW_IP:53 and directly to upstream:53 must NOT collide.
@@ -4384,6 +4616,7 @@ mod tests {
             udp: HashMap::new(),
             icmp: Vec::new(),
             isn_counter: 1000,
+            reset_gen: 0,
         };
         let syn = build_tcp_frame(GW_MAC, GUEST_IP, 51234, GW_IP, 80, 1, 0, TCP_SYN, 65535, false, &[]);
         st.handle_tx_frame(&syn);
@@ -4591,6 +4824,7 @@ mod tests {
             udp: HashMap::new(),
             icmp: Vec::new(),
             isn_counter: 1000,
+            reset_gen: 0,
         };
 
         // 1. Guest SYN with WScale=7 -> SYN+ACK advertises WScale=TCP_OUR_WSCALE (2)
@@ -4753,11 +4987,173 @@ mod tests {
             udp: HashMap::new(),
             icmp: Vec::new(),
             isn_counter: 1000,
+            reset_gen: 0,
         };
         let mut bad_frag = build_eth_ipv4(GW_MAC, GUEST_IP, [1, 1, 1, 1], IPPROTO_UDP, b"12345678");
         // Set MF=1 without recomputing checksum -> invalid IPv4 header checksum.
         bad_frag[ETH_HLEN + 6] |= 0x20;
         st.handle_tx_frame(&bad_frag);
         assert!(st.frags.entries.is_empty(), "fragment with bad IPv4 header checksum must be dropped");
+    }
+
+    #[test]
+    fn tcp_honors_peer_mss_and_icmp_frag_needed_and_parallel_rx_backpressure() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.write_all(&vec![0xABu8; 8192]);
+            let _ = s.flush();
+            let _ = sent_tx.send(());
+            thread::sleep(Duration::from_millis(500));
+        });
+
+        let mut st = NetState {
+            guest_mac: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x33],
+            host_loopback: true,
+            router_port: None,
+            dns_pool: None,
+            frags: FragTable::default(),
+            rx_frames: VecDeque::new(),
+            tcp: HashMap::new(),
+            udp: HashMap::new(),
+            icmp: Vec::new(),
+            isn_counter: 5000,
+            reset_gen: 0,
+        };
+
+        // 1. SYN advertising MSS = 1410 (e.g. k3s flannel VXLAN pod MTU 1450)
+        //    must store mss = 1410 and never emit >1410-byte TCP payloads.
+        let mut syn_opts = [0u8; 8];
+        syn_opts[0] = 2; // MSS
+        syn_opts[1] = 4;
+        syn_opts[2..4].copy_from_slice(&1410u16.to_be_bytes());
+        syn_opts[4] = 1; // NOP
+        syn_opts[5] = 3; // WScale
+        syn_opts[6] = 3;
+        syn_opts[7] = 4;
+        let mut tcp = vec![0u8; 20 + syn_opts.len()];
+        tcp[0..2].copy_from_slice(&55100u16.to_be_bytes());
+        tcp[2..4].copy_from_slice(&port.to_be_bytes());
+        tcp[4..8].copy_from_slice(&1000u32.to_be_bytes());
+        tcp[12] = ((tcp.len() / 4) as u8) << 4;
+        tcp[13] = TCP_SYN;
+        tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
+        tcp[20..].copy_from_slice(&syn_opts);
+        let csum = transport_checksum(GUEST_IP, GW_IP, IPPROTO_TCP, &tcp);
+        tcp[16..18].copy_from_slice(&csum.to_be_bytes());
+        let syn_frame = build_eth_ipv4(GW_MAC, GUEST_IP, GW_IP, IPPROTO_TCP, &tcp);
+        st.handle_tx_frame(&syn_frame);
+
+        let key = FlowKey { guest_ip: GUEST_IP, guest_port: 55100, remote_ip: GW_IP, remote_port: port };
+        assert_eq!(st.tcp.get(&key).unwrap().mss, 1410);
+
+        // Complete connection if EINPROGRESS, ACK SYN+ACK, and read with a tight RX budget.
+        let now = Instant::now();
+        let mut pkt_buf = vec![0u8; 4096];
+        let mut out_frames = Vec::new();
+        {
+            let f = st.tcp.get_mut(&key).unwrap();
+            if f.state == TcpState::Connecting {
+                let mut budget = 16;
+                let _ = process_tcp_poll_event_budgeted(
+                    st.guest_mac,
+                    key,
+                    f,
+                    libc::POLLOUT,
+                    now,
+                    &mut pkt_buf,
+                    &mut out_frames,
+                    &mut budget,
+                );
+            }
+            f.syn_ack_seq = None;
+            f.host_ack_from_guest = f.host_seq;
+        }
+        sent_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Wait for the kernel loopback socket to report readable bytes.
+        {
+            let fd = st.tcp.get(&key).unwrap().fd.as_ref().unwrap().as_raw_fd();
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            assert!(unsafe { libc::poll(&mut pfd, 1, 1000) } > 0);
+        }
+        // Budget of 2 frames stops reading at 2 segments even though 8 KiB is ready.
+        let mut budget = 2usize;
+        let f = st.tcp.get_mut(&key).unwrap();
+        let _ = process_tcp_poll_event_budgeted(
+            st.guest_mac,
+            key,
+            f,
+            libc::POLLIN,
+            now,
+            &mut pkt_buf,
+            &mut out_frames,
+            &mut budget,
+        );
+        assert_eq!(budget, 0, "TCP poll processing must honor shared rx_budget");
+        let data_frames: Vec<&Vec<u8>> = out_frames.iter().filter(|(_, ctrl)| !ctrl).map(|(b, _)| b).collect();
+        assert_eq!(data_frames.len(), 2, "must emit exactly 2 data segments within budget");
+        for fr in &data_frames {
+            let ihl = ((fr[ETH_HLEN] & 0x0f) as usize) * 4;
+            let thl = ((fr[ETH_HLEN + ihl + 12] >> 4) as usize) * 4;
+            let payload_len = fr.len() - ETH_HLEN - ihl - thl;
+            assert!(payload_len <= 1410, "TCP payload {payload_len} exceeded negotiated MSS 1410");
+        }
+
+        // 2. ICMP Fragmentation Needed (Type 3, Code 4, MTU 1200) validates
+        //    the embedded TCP seq (rejecting out-of-window spoofed seqs and
+        //    below-576 MTUs) and lowers MSS to 1160 for an in-flight seq.
+        let make_frag_needed = |mtu: u16, seq: u32| {
+            let mut emb = vec![0u8; 28];
+            emb[0] = 0x45;
+            emb[9] = IPPROTO_TCP;
+            emb[12..16].copy_from_slice(&GW_IP);
+            emb[16..20].copy_from_slice(&GUEST_IP);
+            emb[20..22].copy_from_slice(&port.to_be_bytes());
+            emb[22..24].copy_from_slice(&55100u16.to_be_bytes());
+            emb[24..28].copy_from_slice(&seq.to_be_bytes());
+            let mut icmp = vec![0u8; 8 + emb.len()];
+            icmp[0] = 3; // Dest Unreachable
+            icmp[1] = 4; // Fragmentation Needed
+            icmp[6..8].copy_from_slice(&mtu.to_be_bytes());
+            icmp[8..].copy_from_slice(&emb);
+            build_eth_ipv4(GW_MAC, GUEST_IP, GW_IP, IPPROTO_ICMP, &icmp)
+        };
+        let inflight_seq = st.tcp.get(&key).unwrap().host_ack_from_guest;
+        // Out-of-window seq must be ignored.
+        st.handle_tx_frame(&make_frag_needed(1200, inflight_seq.wrapping_add(1_000_000)));
+        assert_eq!(st.tcp.get(&key).unwrap().mss, 1410);
+        // Sub-576 MTU must be ignored.
+        st.handle_tx_frame(&make_frag_needed(128, inflight_seq));
+        assert_eq!(st.tcp.get(&key).unwrap().mss, 1410);
+        // Valid in-flight seq and MTU 1200 lowers MSS to 1160.
+        st.handle_tx_frame(&make_frag_needed(1200, inflight_seq));
+        assert_eq!(st.tcp.get(&key).unwrap().mss, 1160);
+
+        // 3. Receive-window updates (changed win) must NOT count as duplicate ACKs (RFC 5681).
+        st.rx_frames.clear();
+        let ack_num = st.tcp.get(&key).unwrap().host_ack_from_guest;
+        let guest_seq = st.tcp.get(&key).unwrap().guest_rcv_nxt;
+        for w in [60000u16, 62000, 64000, 65535] {
+            let win_upd = build_tcp_frame(GW_MAC, GUEST_IP, 55100, GW_IP, port, guest_seq, ack_num, TCP_ACK, w, false, &[]);
+            st.handle_tx_frame(&win_upd);
+        }
+        assert!(st.rx_frames.is_empty(), "window updates must not trigger fast retransmit");
+
+        // 4. Three duplicate ACKs with unchanged window trigger immediate fast retransmit bounded by MSS 1160.
+        for _ in 0..3 {
+            let dup = build_tcp_frame(GW_MAC, GUEST_IP, 55100, GW_IP, port, guest_seq, ack_num, TCP_ACK, 65535, false, &[]);
+            st.handle_tx_frame(&dup);
+        }
+        let fast = st.rx_frames.pop_front().expect("3 duplicate ACKs must trigger fast retransmit");
+        let ihl = ((fast[ETH_HLEN] & 0x0f) as usize) * 4;
+        let thl = ((fast[ETH_HLEN + ihl + 12] >> 4) as usize) * 4;
+        assert_eq!(fast.len() - ETH_HLEN - ihl - thl, 1160, "fast retransmit must obey lowered MSS 1160");
+
+        let _ = server.join();
     }
 }

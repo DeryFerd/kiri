@@ -810,10 +810,32 @@ fn disconnect(req: &Request, engine: &Engine, network: &str) -> Result<Value, Er
     Ok(Value::Null)
 }
 
-/// Seconds since the epoch, from `--since`/`--until` (the CLI sends
-/// `1700000000.000000000`).
-fn epoch(v: Option<&str>) -> Option<f64> {
-    v.filter(|s| !s.is_empty()).and_then(|s| s.parse().ok())
+fn is_strict_unix_number(s: &str) -> bool {
+    let body = s.strip_prefix('-').unwrap_or(s);
+    let (int_part, frac_part) = body.split_once('.').map_or((body, None), |(a, b)| (a, Some(b)));
+    !int_part.is_empty()
+        && int_part.bytes().all(|b| b.is_ascii_digit())
+        && frac_part.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Seconds since the epoch, from `--since`/`--until`: accepts numeric Unix
+/// seconds (`1700000000.000000000`, including `0` or negative values), RFC 3339
+/// timestamps, and Go durations. Returns `Err(Error::BadRequest)` for malformed
+/// or non-finite inputs so an invalid `until` never leaves a stream open forever.
+fn epoch(v: Option<&str>) -> Result<Option<f64>, Error> {
+    let Some(s) = v.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if is_strict_unix_number(s)
+        && let Ok(n) = s.parse::<f64>()
+        && n.is_finite()
+    {
+        return Ok(Some(n));
+    }
+    time::docker_timestamp(s, std::time::SystemTime::now())
+        .filter(|n| n.is_finite())
+        .map(Some)
+        .ok_or_else(|| Error::BadRequest(format!("invalid timestamp: {s}")))
 }
 
 /// Strips any tag or digest from an image reference and drops canonical Docker Hub
@@ -910,8 +932,26 @@ fn events(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next
             return Ok(Next::KeepAlive);
         }
     };
-    let since = epoch(req.query("since"));
-    let until = epoch(req.query("until"));
+    let since = match epoch(req.query("since")) {
+        Ok(v) => v,
+        Err(e) => {
+            error(w, e)?;
+            return Ok(Next::KeepAlive);
+        }
+    };
+    let until = match epoch(req.query("until")) {
+        Ok(v) => v,
+        Err(e) => {
+            error(w, e)?;
+            return Ok(Next::KeepAlive);
+        }
+    };
+    if let (Some(s), Some(u)) = (since, until)
+        && s > u
+    {
+        error(w, Error::BadRequest("since cannot be greater than until".into()))?;
+        return Ok(Next::KeepAlive);
+    }
     let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
     let (recent, rx) = engine.subscribe();
     http::begin_stream(w, 200, "application/json")?;
@@ -925,8 +965,12 @@ fn events(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next
         }
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(ev) => {
-                if until.is_some_and(|u| event_time(&ev) > u) {
+                let t = event_time(&ev);
+                if until.is_some_and(|u| t > u) {
                     break;
+                }
+                if since.is_some_and(|s| t < s) {
+                    continue;
                 }
                 if event_matches(&f, &ev) {
                     send(w, &ev)?;
@@ -1818,5 +1862,21 @@ mod history_tests {
 
         drop(engine);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn events_epoch_accepts_rfc3339_numeric_and_durations() {
+        assert_eq!(super::epoch(Some("2026-01-02T03:04:05Z")).unwrap(), Some(1_767_323_045.0));
+        assert_eq!(super::epoch(Some("1700000000")).unwrap(), Some(1_700_000_000.0));
+        assert_eq!(super::epoch(Some("0")).unwrap(), Some(0.0));
+        assert_eq!(super::epoch(Some("-5")).unwrap(), Some(-5.0));
+        assert!(super::epoch(Some("5m")).unwrap().is_some());
+        assert_eq!(super::epoch(None).unwrap(), None);
+        assert_eq!(super::epoch(Some("")).unwrap(), None);
+        assert!(matches!(super::epoch(Some("not-a-timestamp")), Err(super::Error::BadRequest(_))));
+        assert!(matches!(super::epoch(Some("NaN")), Err(super::Error::BadRequest(_))));
+        assert!(matches!(super::epoch(Some("inf")), Err(super::Error::BadRequest(_))));
+        assert!(matches!(super::epoch(Some("1.+2")), Err(super::Error::BadRequest(_))));
+        assert!(matches!(super::epoch(Some("-1e309h")), Err(super::Error::BadRequest(_))));
     }
 }

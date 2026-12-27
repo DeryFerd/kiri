@@ -88,6 +88,7 @@ PATHS = [
     (("crates/kiri/src/ui/index.html", "crates/kiri/src/ui/lang/*", "crates/kiri/src/ui/*.js", "crates/kiri/src/ui/xterm/*",
       "crates/kiri-win/src/*.html", "tests/ui/*"), NONE, "the window's page: the UI tests workflow"),
     (("guest/kernel/*",), NONE, "Kiri's kernel: kernel-build compiles arm64 and x86_64"),
+    (("tests/regressions.tsv", "tests/regressions/*"), NONE, "the regressions table: the scripts job checks it"),
     (("tests/*", "bench/*"), NONE, "the suites: the label run-tests runs them"),
     ((".github/workflows/codeql.yml", ".github/workflows/perf.yml", ".github/workflows/ui-tests.yml", "scripts/perf*", "scripts/ui-*",
       "scripts/i18n-check.py", "scripts/dmg-*", "scripts/release-gate-mac.py",
@@ -101,19 +102,27 @@ PATHS = [
 ]
 
 
+def regressions_file(path):
+    return path == "tests/regressions.tsv" or path.startswith("tests/regressions/")
+
+
 def scripts_job(path):
-    """The `scripts` job: the suites, scripts, and files regressions.tsv names."""
+    """The `scripts` job: the suites, scripts, and files the regressions table names."""
     if path.startswith(("tests/", "scripts/", "guest/kernel/")) and path.endswith((".sh", ".py")):
         return True
     if path.endswith(".rs") and path.startswith(("crates/", "xtask/")):
         return True
     if path.startswith(("tests/ui/", "guest/kernel/patches/")):
         return True
-    return path == "tests/regressions.tsv" or path.startswith("tests/lib/")
+    return regressions_file(path) or path.startswith("tests/lib/")
 
 
 def suite_file(path):
-    return path.startswith("tests/") and not path.startswith("tests/ui/")
+    return (
+        path.startswith("tests/")
+        and not path.startswith("tests/ui/")
+        and not regressions_file(path)
+    )
 
 
 def kernel_file(path):

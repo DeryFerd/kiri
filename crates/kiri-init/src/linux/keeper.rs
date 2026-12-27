@@ -1274,6 +1274,7 @@ fn keeper_paths(pod_dir: &Path, pod_id: &str) -> Paths {
         cgroup_root,
         run_dir: pod_dir.join("c"),
         record_extra_cgroups: false,
+        cgroup_strict: false,
     }
 }
 
@@ -2679,7 +2680,7 @@ fn serve_ctl_inner(
                                             Some(p) => {
                                                 let cg = p.run.cgroup().map(Path::to_path_buf).or_else(|| paths.map(|pa| pa.cgroup.join(id)));
                                                 match cg {
-                                                    Some(cg) => match cgroup::apply_limits(&cg, &limits) {
+                                                    Some(cg) => match cgroup::apply_limits_in(&cg, paths.map(|pa| pa.cgroup_root.as_path()), &limits) {
                                                         Ok(()) => {
                                                             reply_buf.clear();
                                                             Msg::Ack.encode(&mut reply_buf);
@@ -3841,6 +3842,7 @@ mod tests {
             cgroup_root: cg_root.clone(),
             run_dir: dir.join("c"),
             record_extra_cgroups: false,
+            cgroup_strict: false,
         };
         let rec_bg = rec.clone();
         let server = std::thread::spawn(move || {
@@ -4007,6 +4009,7 @@ mod tests {
             cgroup_root: cg_root.clone(),
             run_dir: dir.join("c"),
             record_extra_cgroups: false,
+            cgroup_strict: false,
         };
         let rec_bg = rec.clone();
         let server = std::thread::spawn(move || {
@@ -4150,6 +4153,7 @@ mod tests {
             cgroup_root: super::super::cgroup2_root().unwrap_or_else(|_| PathBuf::from("/sys/fs/cgroup")),
             run_dir: dir.join("c"),
             record_extra_cgroups: false,
+            cgroup_strict: false,
         };
         let (stop_r, stop_w) = make_cloexec_pipe().unwrap();
         let rec_srv = rec.clone();

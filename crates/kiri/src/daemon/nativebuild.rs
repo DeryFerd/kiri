@@ -231,9 +231,35 @@ fn host_platform() -> Platform {
     }
 }
 
+/// Whether the lexical form of `path` (normalizing `.` and `..` without
+/// touching the filesystem) names or lies beneath `/proc`, `/dev`, or `/sys`.
+/// Checked before any `canonicalize` so `/proc/<pid>/root/...` magic links are
+/// refused even when the target resolves elsewhere.
+fn lexical_virtual_fs(path: &Path) -> bool {
+    use std::path::Component;
+    let mut norm = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::Prefix(p) => norm.push(p.as_os_str()),
+            Component::RootDir => norm.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                norm.pop();
+            }
+            Component::Normal(s) => norm.push(s),
+        }
+    }
+    ["/proc", "/dev", "/sys"]
+        .iter()
+        .any(|v| norm == Path::new(v) || norm.starts_with(v))
+}
+
 /// Checks whether `root` resolves to `/proc`, `/dev`, `/sys`, or any folder
 /// holding or inside `refused` before streaming begins.
 fn check_context_root(root: &Path, refused: &[PathBuf]) -> Option<PathBuf> {
+    if lexical_virtual_fs(root) {
+        return Some(root.to_path_buf());
+    }
     let real = std::fs::canonicalize(root).ok()?;
     let always = ["/proc", "/dev", "/sys"].map(PathBuf::from);
     let hit = always.iter().chain(refused).any(|r| {
@@ -241,6 +267,59 @@ fn check_context_root(root: &Path, refused: &[PathBuf]) -> Option<PathBuf> {
         real.starts_with(&r) || r.starts_with(&real)
     });
     hit.then_some(real)
+}
+
+/// Collects every local host path referenced by `ask` (`context`, local named
+/// `--build-context` entries, and `dockerfile`, both absolute and relative to
+/// `context`, when not sent inline). The bool indicates whether a missing
+/// path in BOTH namespaces is allowed to pass through (used for `Dockerfile`,
+/// which also has a lowercase `dockerfile` retry).
+fn local_paths(ask: &Ask) -> Vec<(PathBuf, bool)> {
+    let mut out = Vec::new();
+    if ask.context_url.is_none() {
+        out.push((ask.context.clone(), false));
+    }
+    for nc in ask.named_contexts.values() {
+        if let NamedContext::Local(p) = nc {
+            out.push((p.clone(), false));
+        }
+    }
+    if ask.dockerfile_text.is_none() {
+        if ask.dockerfile.starts_with('/') {
+            let p = PathBuf::from(&ask.dockerfile);
+            let retry_lower = p.file_name().is_some_and(|n| n == "Dockerfile");
+            out.push((p.clone(), retry_lower));
+            if retry_lower {
+                out.push((p.with_file_name("dockerfile"), true));
+            }
+        } else if ask.context_url.is_none() {
+            let p = ask.context.join(&ask.dockerfile);
+            let retry_lower = p.file_name().is_some_and(|n| n == "Dockerfile");
+            out.push((p.clone(), retry_lower));
+            if retry_lower {
+                out.push((p.with_file_name("dockerfile"), true));
+            }
+        }
+    }
+    out
+}
+
+/// Builds the full list of directories refused as build contexts or Dockerfiles:
+/// Kiri's state dir, the image store root, and (on Linux) `/var/lib/kiri`.
+fn refused_roots(state: &Path, engine: &Engine) -> Vec<PathBuf> {
+    let mut out = vec![state.to_path_buf()];
+    let store = engine.store.root().to_path_buf();
+    if !out.contains(&store) {
+        out.push(store);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let agent = PathBuf::from("/var/lib/kiri");
+        if !out.contains(&agent) {
+            out.push(agent);
+        }
+    }
+    out
 }
 
 /// Whether the native builder takes a build.
@@ -294,6 +373,9 @@ pub fn build(
 ) -> io::Result<Next> {
     if caller.wsl_distro().is_some() {
         return api::reply(w, Ok(json!({"fallback": "integrated WSL distro"})), 200);
+    }
+    if matches!(caller, super::caller::Caller::Container) {
+        return api::reply(w, Err(Error::Forbidden("container clients cannot use /kiri/build".into())), 200);
     }
     let body = &req.body;
     let ran = std::thread::scope(|s| {
@@ -425,8 +507,8 @@ fn remove_tree_on(dir: &Path, dev: u64) -> io::Result<()> {
     if dir.exists() { Err(io::Error::other("not all removed")) } else { Ok(()) }
 }
 
-fn connect_or_auto_install(state: &Path, client_asked: Option<bool>) -> Result<UnixStream, Result<Value, Error>> {
-    match forge_mgr::connect_worker(state) {
+fn connect_or_auto_install(state: &Path, client_asked: Option<bool>) -> Result<(UnixStream, bool), Result<Value, Error>> {
+    match forge_mgr::connect_worker_with_caps(state) {
         Ok(s) => Ok(s),
         Err(ConnectError::NotInstalled) => {
             if forge_mgr::auto_install_enabled()
@@ -439,7 +521,7 @@ fn connect_or_auto_install(state: &Path, client_asked: Option<bool>) -> Result<U
                             version = bin.version,
                             path = bin.path.display()
                         );
-                        return match forge_mgr::connect_worker(state) {
+                        return match forge_mgr::connect_worker_with_caps(state) {
                             Ok(s) => Ok(s),
                             Err(ConnectError::NotInstalled) => {
                                 Err(Ok(json!({"fallback": "kiri-forge is not installed"})))
@@ -473,15 +555,44 @@ fn connect_or_auto_install(state: &Path, client_asked: Option<bool>) -> Result<U
 
 fn build_in(ask: &Ask, client_asked: Option<bool>, state: &Path, engine: &Arc<Engine>, w: &mut UnixStream) -> io::Result<Next> {
     let state_buf = state.to_path_buf();
-    if ask.context_url.is_none()
-        && let Some(p) = check_context_root(&ask.context, std::slice::from_ref(&state_buf))
-    {
-        return api::reply(w, Err(Error::BadRequest(format!("{} cannot be a build context", p.display()))), 200);
+    let refused = refused_roots(state, engine);
+    let paths = local_paths(ask);
+    for (p, _) in &paths {
+        if let Some(hit) = check_context_root(p, &refused) {
+            return api::reply(w, Err(Error::BadRequest(format!("{} cannot be a build context", hit.display()))), 200);
+        }
     }
+    #[cfg(target_os = "linux")]
+    let (caller, peer_pid, peer_pidfd) = {
+        let got = peer_cred_with_pid(w);
+        let (c, pid, pidfd) = match got {
+            Some((c, pid, pidfd)) => (Some(c), Some(pid), pidfd),
+            None => (None, None, PeerPidfd::Failed),
+        };
+        let c = match known_caller(c) {
+            Ok(c) => c,
+            Err(e) => return api::reply(w, Err(e), 200),
+        };
+        (c, pid, pidfd)
+    };
+    #[cfg(not(target_os = "linux"))]
     let caller = match known_caller(peer_cred(w)) {
         Ok(c) => c,
         Err(e) => return api::reply(w, Err(e), 200),
     };
+    #[cfg(target_os = "linux")]
+    let verified_inodes: Option<BTreeMap<String, Option<[u64; 2]>>> = if !paths.is_empty()
+        && let Some(ref c) = caller
+    {
+        match verify_peer_mount_paths(peer_pid.unwrap_or(0), &peer_pidfd, c.uid, c.gid, &paths) {
+            Ok(inodes) => inodes,
+            Err(reason) => return api::reply(w, Ok(json!({"fallback": reason})), 200),
+        }
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let verified_inodes: Option<BTreeMap<String, Option<[u64; 2]>>> = None;
     let ssh_ids = match &ask.ssh_session {
         Some(session) => match super::buildssh::session_ids(session, caller.as_ref().map(|c| c.uid)) {
             Ok(ids) => Some(ids),
@@ -490,10 +601,17 @@ fn build_in(ask: &Ask, client_asked: Option<bool>, state: &Path, engine: &Arc<En
         None => None,
     };
 
-    let worker_sock = match connect_or_auto_install(state, client_asked) {
+    let (worker_sock, worker_supports_verified_inodes) = match connect_or_auto_install(state, client_asked) {
         Ok(s) => s,
         Err(reply) => return api::reply(w, reply, 200),
     };
+    if verified_inodes.is_some() && !worker_supports_verified_inodes {
+        return api::reply(
+            w,
+            Ok(json!({"fallback": "installed kiri-forge worker does not support verified build context inodes"})),
+            200,
+        );
+    }
 
     let (cancel_r, cancel_w) = UnixStream::pair()?;
     http::begin_stream(w, 200, "application/json")?;
@@ -504,7 +622,7 @@ fn build_in(ask: &Ask, client_asked: Option<bool>, state: &Path, engine: &Arc<En
 
     let _watch = ClientWatch::start(w, ports.cancel.clone(), Some(cancel_w));
     let mut out = Lines { w, broken: false };
-    match run_on_worker(ask, state, caller, ssh_ids, &ports, worker_sock, cancel_r, &mut out) {
+    match run_on_worker(ask, state, &refused, verified_inodes.as_ref(), caller, ssh_ids, &ports, worker_sock, cancel_r, &mut out) {
         Ok(Done::Built(id)) => out.line(json!({"aux": {"ID": id}})),
         Ok(Done::Fallback(reason)) => {
             crate::diag::info!("build handed to BuildKit", reason = reason);
@@ -525,6 +643,8 @@ fn build_in(ask: &Ask, client_asked: Option<bool>, state: &Path, engine: &Arc<En
 fn run_on_worker(
     ask: &Ask,
     state: &Path,
+    refused: &[PathBuf],
+    verified_inodes: Option<&BTreeMap<String, Option<[u64; 2]>>>,
     caller: Option<Caller>,
     ssh_ids: Option<Vec<String>>,
     ports: &Ports,
@@ -542,11 +662,13 @@ fn run_on_worker(
         Some(c) => json!({"uid": c.uid, "gid": c.gid, "groups": c.groups}),
         None => Value::Null,
     };
+    let refused_json: Vec<String> = refused.iter().map(|p| p.to_string_lossy().into_owned()).collect();
     let op_req = json!({
         "op": "build",
         "ask": ask.raw,
         "caller": caller_json,
-        "refused": [state.to_string_lossy()],
+        "refused": refused_json,
+        "verified_inodes": verified_inodes,
         "allowed_entitlements": engine_entitlements(),
         "ssh_ids": ssh_ids,
         "host": {
@@ -1526,6 +1648,52 @@ fn remove_build_in(build_dir: &Path, id: &str) -> Result<Value, Error> {
 
 #[cfg(target_os = "linux")]
 pub(super) fn peer_cred(conn: &UnixStream) -> Option<Caller> {
+    peer_cred_with_pid(conn).map(|(c, _, _)| c)
+}
+
+#[cfg(target_os = "linux")]
+enum PeerPidfd {
+    /// Kernel does not support `SO_PEERPIDFD` (`ENOPROTOOPT`, Linux < 6.5).
+    Unsupported,
+    /// Owned pidfd for the connected peer process.
+    Live(std::os::fd::OwnedFd),
+    /// `SO_PEERPIDFD` failed (for example `EINVAL` when the peer was already
+    /// reaped on Linux 6.8-6.14) or returned an invalid fd. Fail closed.
+    Failed,
+}
+
+#[cfg(target_os = "linux")]
+fn peer_cred_with_pid(conn: &UnixStream) -> Option<(Caller, libc::pid_t, PeerPidfd)> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    // Obtain a pidfd via `SO_PEERPIDFD` (Linux 6.5+) when available so we can
+    // poll it with timeout 0 after reading `/proc/<pid>` to confirm the
+    // original peer process has not exited (detecting same-UID PID reuse).
+    const SO_PEERPIDFD: libc::c_int = 77;
+    let mut pidfd_raw: libc::c_int = -1;
+    let mut pidfd_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: valid out-pointer and length for SO_PEERPIDFD.
+    let pidfd = {
+        let r = unsafe {
+            libc::getsockopt(
+                conn.as_raw_fd(),
+                libc::SOL_SOCKET,
+                SO_PEERPIDFD,
+                (&mut pidfd_raw as *mut libc::c_int).cast(),
+                &mut pidfd_len,
+            )
+        };
+        if r == 0 && pidfd_raw >= 0 {
+            // SAFETY: newly allocated owned pidfd from the kernel.
+            PeerPidfd::Live(unsafe { OwnedFd::from_raw_fd(pidfd_raw) })
+        } else if r != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOPROTOOPT)
+        {
+            PeerPidfd::Unsupported
+        } else {
+            PeerPidfd::Failed
+        }
+    };
+
     // SAFETY: zeroed storage for the credentials of a connected socket.
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
@@ -1535,7 +1703,397 @@ pub(super) fn peer_cred(conn: &UnixStream) -> Option<Caller> {
         return None;
     }
     let groups = peer_groups(conn).or_else(|| proc_groups(cred.pid, cred.uid, cred.gid)).unwrap_or_default();
-    Some(Caller { uid: cred.uid, gid: cred.gid, groups })
+    Some((Caller { uid: cred.uid, gid: cred.gid, groups }, cred.pid, pidfd))
+}
+
+/// Translates a path resolved via `/proc/self/fd` (`p_real`, in the engine's
+/// root coordinates) into the peer's root coordinates (`peer_root`) so it can
+/// be matched against `/proc/<pid>/mountinfo` even when the peer is chrooted.
+#[cfg(any(target_os = "linux", test))]
+fn peer_mountinfo_path(p_real: &Path, peer_root: &Path) -> Option<PathBuf> {
+    if peer_root == Path::new("/") {
+        return Some(p_real.to_path_buf());
+    }
+    let rel = p_real.strip_prefix(peer_root).ok()?;
+    Some(Path::new("/").join(rel))
+}
+
+/// Returns `true` if `pidfd` failed to open (`PeerPidfd::Failed`) or is
+/// readable (`POLLIN`) / errored, meaning the original peer process exited and
+/// its PID may have been recycled.
+#[cfg(target_os = "linux")]
+fn peer_pidfd_exited(pidfd: &PeerPidfd) -> bool {
+    let fd = match pidfd {
+        PeerPidfd::Unsupported => return false,
+        PeerPidfd::Failed => return true,
+        PeerPidfd::Live(fd) => fd,
+    };
+    let mut pfd = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: valid single pollfd entry with non-blocking timeout 0.
+    let r = unsafe { libc::poll(&mut pfd, 1, 0) };
+    r != 0 || (pfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLNVAL)) != 0
+}
+
+/// On Linux, verifies that every local path in `paths` resolves to the same
+/// directory/file (and has the same nested submounts beneath it) in the peer's
+/// mount namespace as in the engine's (#1614).
+///
+/// Fast path: when `/proc/<pid>/ns/mnt` and `/proc/<pid>/root` match the
+/// engine's own, returns `Ok(empty)` immediately. When they differ (for
+/// example a `PrivateMounts=yes` engine, `unshare --mount`, `PrivateTmp=yes`,
+/// chroot, or a third-party container), compares `(st_dev, st_ino)` via
+/// `openat2` and nested submounts from `mountinfo`, returning the verified
+/// `(dev, ino)` map for the worker to enforce with `fstat` (closing swap
+/// races). Returns `Err(reason)` to trigger the BuildKit / standalone fallback
+/// whenever the client's view differs or cannot be verified.
+#[cfg(target_os = "linux")]
+fn verify_peer_mount_paths(
+    pid: libc::pid_t,
+    peer_pidfd: &PeerPidfd,
+    uid: u32,
+    gid: u32,
+    paths: &[(PathBuf, bool)],
+) -> Result<Option<BTreeMap<String, Option<[u64; 2]>>>, &'static str> {
+    use std::ffi::CString;
+    use std::fs::File;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    const FALLBACK: &str = "the build folder is in a different mount namespace";
+    if pid <= 0 {
+        return Err(FALLBACK);
+    }
+    let Ok(proc_path) = CString::new(format!("/proc/{pid}")) else {
+        return Err(FALLBACK);
+    };
+    // SAFETY: NUL-terminated path; fd checked before wrapping.
+    let proc_raw = unsafe { libc::open(proc_path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if proc_raw < 0 {
+        return Err(FALLBACK);
+    }
+    // SAFETY: newly opened owned fd.
+    let proc_fd = unsafe { OwnedFd::from_raw_fd(proc_raw) };
+
+    let read_at = |dir_fd: libc::c_int, rel: &std::ffi::CStr| -> Option<String> {
+        // SAFETY: dir_fd is valid and rel is NUL-terminated.
+        let fd = unsafe { libc::openat(dir_fd, rel.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: newly opened owned fd.
+        let mut f = unsafe { File::from_raw_fd(fd) };
+        let mut buf = String::new();
+        io::Read::read_to_string(&mut f, &mut buf).ok()?;
+        Some(buf)
+    };
+    let stat_at = |dir_fd: libc::c_int, rel: &std::ffi::CStr| -> Option<(u64, u64)> {
+        // SAFETY: zeroed stat buffer; dir_fd and rel are valid.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatat(dir_fd, rel.as_ptr(), &mut st, 0) } != 0 {
+            return None;
+        }
+        Some((st.st_dev as u64, st.st_ino as u64))
+    };
+
+    // Guard against PID reuse: confirm the pinned `/proc/<pid>` belongs to `uid`/`gid`.
+    let status = match read_at(proc_fd.as_raw_fd(), c"status") {
+        Some(s) => s,
+        None => return Err(FALLBACK),
+    };
+    let field = |k: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(k))
+            .map(|v| v.split_whitespace().filter_map(|n| n.parse::<u32>().ok()).collect::<Vec<_>>())
+    };
+    if field("Uid:").and_then(|v| v.get(1).copied()) != Some(uid)
+        || field("Gid:").and_then(|v| v.get(1).copied()) != Some(gid)
+    {
+        return Err(FALLBACK);
+    }
+
+    // Pin both roots with `O_PATH` so we can verify root mount identity (`mnt_id`)
+    // and resolved root path in addition to mount namespace and root `(dev, ino)`.
+    // SAFETY: proc_fd is valid; O_PATH avoids permission failures while pinning root.
+    let root_raw = unsafe { libc::openat(proc_fd.as_raw_fd(), c"root".as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if root_raw < 0 {
+        return Err(FALLBACK);
+    }
+    // SAFETY: newly opened owned fd.
+    let peer_root_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+    let Ok(peer_root_path) = std::fs::read_link(format!("/proc/self/fd/{}", peer_root_fd.as_raw_fd())) else {
+        return Err(FALLBACK);
+    };
+    // SAFETY: NUL-terminated literal.
+    let self_root_raw = unsafe { libc::open(c"/proc/self/root".as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if self_root_raw < 0 {
+        return Err(FALLBACK);
+    }
+    // SAFETY: newly opened owned fd.
+    let self_root_fd = unsafe { OwnedFd::from_raw_fd(self_root_raw) };
+
+    // Fast path: identical mount namespace, identical root `(dev, ino)`,
+    // identical root mount ID (`mnt_id`), and un-chrooted `/` path.
+    let self_mnt = std::fs::metadata("/proc/self/ns/mnt").ok().map(|m| (m.dev(), m.ino()));
+    let peer_mnt = stat_at(proc_fd.as_raw_fd(), c"ns/mnt");
+    let self_root = std::fs::metadata("/proc/self/root").ok().map(|m| (m.dev(), m.ino()));
+    let peer_root = stat_at(proc_fd.as_raw_fd(), c"root");
+    let self_root_mnt_id = fdinfo_mnt_id(&self_root_fd);
+    let peer_root_mnt_id = fdinfo_mnt_id(&peer_root_fd);
+    if self_mnt.is_some()
+        && self_mnt == peer_mnt
+        && self_root.is_some()
+        && self_root == peer_root
+        && self_root_mnt_id.is_some()
+        && self_root_mnt_id == peer_root_mnt_id
+        && peer_root_path == Path::new("/")
+    {
+        if peer_pidfd_exited(peer_pidfd) {
+            return Err(FALLBACK);
+        }
+        return Ok(None);
+    }
+
+    // Slow path: mount namespace or root differs (e.g. engine runs under
+    // `PrivateMounts=yes`, or client ran `unshare --mount` / `PrivateTmp=yes`).
+    // Verify each requested local path resolves to the exact same `(dev, ino)`
+    // and has identical visible submount topology beneath its mount ID.
+
+    let open_in = |dir_fd: libc::c_int, path: &Path, in_root: bool| -> io::Result<OwnedFd> {
+        let rel_bytes = if in_root {
+            let b = path.as_os_str().as_bytes();
+            let trimmed = b.iter().position(|&c| c != b'/').map_or(&b"."[..], |i| &b[i..]);
+            if trimmed.is_empty() { &b"."[..] } else { trimmed }
+        } else {
+            path.as_os_str().as_bytes()
+        };
+        let c = CString::new(rel_bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+        // SAFETY: zeroed open_how struct.
+        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+        how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
+        how.resolve = libc::RESOLVE_NO_MAGICLINKS | if in_root { libc::RESOLVE_IN_ROOT } else { 0 };
+        // SAFETY: dir_fd, c, and how are valid.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                dir_fd,
+                c.as_ptr(),
+                &how as *const libc::open_how,
+                std::mem::size_of::<libc::open_how>(),
+            )
+        } as libc::c_int;
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: newly opened owned fd.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    };
+    let fstat_id = |fd: &OwnedFd| -> Option<(u64, u64)> {
+        // SAFETY: zeroed stat buffer; valid fd.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+            return None;
+        }
+        Some((st.st_dev as u64, st.st_ino as u64))
+    };
+
+    let Some(peer_mountinfo) = read_at(proc_fd.as_raw_fd(), c"mountinfo") else {
+        return Err(FALLBACK);
+    };
+    let Ok(self_mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return Err(FALLBACK);
+    };
+
+    let mut verified: BTreeMap<String, Option<[u64; 2]>> = BTreeMap::new();
+    for (p, allow_both_missing) in paths {
+        let p_res = open_in(peer_root_fd.as_raw_fd(), p, true);
+        let e_res = open_in(libc::AT_FDCWD, p, false);
+        match (p_res, e_res) {
+            (Err(pe), Err(ee))
+                if *allow_both_missing
+                    && pe.kind() == io::ErrorKind::NotFound
+                    && ee.kind() == io::ErrorKind::NotFound =>
+            {
+                // Optional Dockerfile/dockerfile candidate missing in both views:
+                // record `None` (`null` in JSON) so the worker enforces absence
+                // rather than opening a file created after verification.
+                verified.insert(p.to_string_lossy().into_owned(), None);
+            }
+            (Ok(p_fd), Ok(e_fd)) => {
+                let (Some(pid_id), Some(eid_id)) = (fstat_id(&p_fd), fstat_id(&e_fd)) else {
+                    return Err(FALLBACK);
+                };
+                if pid_id != eid_id {
+                    return Err(FALLBACK);
+                }
+                let Ok(e_real) = std::fs::read_link(format!("/proc/self/fd/{}", e_fd.as_raw_fd())) else {
+                    return Err(FALLBACK);
+                };
+                let Ok(p_real) = std::fs::read_link(format!("/proc/self/fd/{}", p_fd.as_raw_fd())) else {
+                    return Err(FALLBACK);
+                };
+                let Some(peer_mp) = peer_mountinfo_path(&p_real, &peer_root_path) else {
+                    return Err(FALLBACK);
+                };
+                let (Some(p_mnt_id), Some(e_mnt_id)) = (fdinfo_mnt_id(&p_fd), fdinfo_mnt_id(&e_fd)) else {
+                    return Err(FALLBACK);
+                };
+                // Compare every visible submount strictly beneath the target's mount ID
+                // in both namespaces. Malformed mountinfo, stacked mounts, or hidden
+                // submounts beneath a non-recursive bind mount all diverge or return `None`.
+                let (Some(peer_subs), Some(self_subs)) = (
+                    submounts_under(&peer_mountinfo, &peer_mp, p_mnt_id),
+                    submounts_under(&self_mountinfo, &e_real, e_mnt_id),
+                ) else {
+                    return Err(FALLBACK);
+                };
+                if peer_subs != self_subs {
+                    return Err(FALLBACK);
+                }
+                verified.insert(p.to_string_lossy().into_owned(), Some([eid_id.0, eid_id.1]));
+            }
+            _ => return Err(FALLBACK),
+        }
+    }
+    if peer_pidfd_exited(peer_pidfd) {
+        return Err(FALLBACK);
+    }
+    Ok(Some(verified))
+}
+
+/// Reads the mount ID (`mnt_id:`) for an open descriptor from `/proc/self/fdinfo/<fd>`.
+#[cfg(target_os = "linux")]
+fn fdinfo_mnt_id(fd: &std::os::fd::OwnedFd) -> Option<u64> {
+    let text = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("mnt_id:") {
+            return rest.trim().parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+/// Parses `/proc/<pid>/mountinfo` using exact ASCII space delimiters and returns
+/// a map of `relative_mountpoint -> (parent_rel_mountpoint, dev, fs_root, fs_type)`
+/// for every mount strictly beneath `base` whose `parent_id` chain descends from
+/// `base_mnt_id`. Returns `None` on any malformed line, unknown `base_mnt_id`,
+/// mount cycle, or duplicate/stacked relative mountpoint so callers fall back
+/// conservatively.
+#[cfg(any(target_os = "linux", test))]
+fn submounts_under(
+    mountinfo: &str,
+    base: &Path,
+    base_mnt_id: u64,
+) -> Option<BTreeMap<String, (String, String, String, String)>> {
+    struct Entry {
+        parent_id: u64,
+        dev: String,
+        root: String,
+        mp: String,
+        fs_type: String,
+    }
+    let mut mounts: BTreeMap<u64, Entry> = BTreeMap::new();
+    for line in mountinfo.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let (left, right) = line.split_once(" - ")?;
+        let l: Vec<&str> = left.split(' ').collect();
+        let r: Vec<&str> = right.split(' ').collect();
+        if l.len() < 6
+            || r.len() < 3
+            || l[2..6].iter().any(|f| f.is_empty())
+            || r[..3].iter().any(|f| f.is_empty())
+        {
+            return None;
+        }
+        let mnt_id = l[0].parse::<u64>().ok()?;
+        let parent_id = l[1].parse::<u64>().ok()?;
+        let dev = l[2].to_owned();
+        let root = unescape_mountinfo(l[3]);
+        let mp = unescape_mountinfo(l[4]);
+        let fs_type = r[0].to_owned();
+        if mounts.insert(mnt_id, Entry { parent_id, dev, root, mp, fs_type }).is_some() {
+            return None;
+        }
+    }
+    if !mounts.contains_key(&base_mnt_id) {
+        return None;
+    }
+
+    let base_str = base.to_string_lossy();
+    let base_trim = base_str.trim_end_matches('/');
+    let prefix = if base_trim.is_empty() { "/".to_owned() } else { format!("{base_trim}/") };
+
+    let mut out: BTreeMap<String, (String, String, String, String)> = BTreeMap::new();
+    for (&mnt_id, entry) in &mounts {
+        let Some(rel) = entry.mp.strip_prefix(&prefix) else { continue };
+        if rel.is_empty() || mnt_id == base_mnt_id {
+            continue;
+        }
+        // Walk `parent_id` chain to confirm this mount actually descends from `base_mnt_id`
+        // (and is not a covered mount hidden beneath a non-recursive bind of `base` or an ancestor).
+        let mut cur = entry.parent_id;
+        let mut steps = 0usize;
+        let mut descends = false;
+        while steps <= mounts.len() {
+            if cur == base_mnt_id {
+                descends = true;
+                break;
+            }
+            let Some(parent) = mounts.get(&cur) else { break };
+            if parent.parent_id == cur {
+                break;
+            }
+            cur = parent.parent_id;
+            steps += 1;
+        }
+        if steps > mounts.len() {
+            return None;
+        }
+        if !descends {
+            continue;
+        }
+        let parent_rel = if entry.parent_id == base_mnt_id {
+            String::new()
+        } else {
+            let p = mounts.get(&entry.parent_id)?;
+            p.mp.strip_prefix(&prefix)?.to_owned()
+        };
+        if out
+            .insert(
+                rel.to_owned(),
+                (parent_rel, entry.dev.clone(), entry.root.clone(), entry.fs_type.clone()),
+            )
+            .is_some()
+        {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn unescape_mountinfo(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 3 < b.len() && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c)) {
+            let val = ((b[i + 1] - b'0') << 6) | ((b[i + 2] - b'0') << 3) | (b[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn known_caller(cred: Option<Caller>) -> Result<Option<Caller>, Error> {
@@ -1579,7 +2137,18 @@ fn proc_groups(pid: libc::pid_t, uid: u32, gid: u32) -> Option<Vec<u32>> {
     field("Groups:")
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub(super) fn peer_cred(conn: &UnixStream) -> Option<Caller> {
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    // SAFETY: connected Unix socket fd and valid out-pointers.
+    if unsafe { libc::getpeereid(conn.as_raw_fd(), &mut uid, &mut gid) } != 0 {
+        return None;
+    }
+    Some(Caller { uid, gid, groups: Vec::new() })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) fn peer_cred(_conn: &UnixStream) -> Option<Caller> {
     None
 }
@@ -1587,6 +2156,73 @@ pub(super) fn peer_cred(_conn: &UnixStream) -> Option<Caller> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lexical_virtual_fs_and_check_context_root_refuse_proc_magic_links() {
+        assert!(lexical_virtual_fs(Path::new("/proc/self/root/tmp")));
+        assert!(lexical_virtual_fs(Path::new("/tmp/../proc/1/root")));
+        assert!(lexical_virtual_fs(Path::new("/dev/fd/3")));
+        assert!(lexical_virtual_fs(Path::new("/sys/fs/cgroup")));
+        assert!(!lexical_virtual_fs(Path::new("/tmp/proc-notes")));
+        assert!(check_context_root(Path::new("/proc/self/root/tmp"), &[]).is_some());
+    }
+
+    #[test]
+    fn submounts_under_detects_nested_mounts_inside_context() {
+        let engine_mi = "28 1 8:1 / / rw - ext4 /dev/sda1 rw\n";
+        let peer_mi = "28 1 8:1 / / rw - ext4 /dev/sda1 rw\n99 28 0:55 / /work/ctx/sub rw - tmpfs tmpfs rw\n";
+        assert_ne!(
+            submounts_under(engine_mi, Path::new("/work/ctx"), 28),
+            submounts_under(peer_mi, Path::new("/work/ctx"), 28),
+        );
+        assert_eq!(
+            submounts_under(engine_mi, Path::new("/work/other"), 28),
+            submounts_under(peer_mi, Path::new("/work/other"), 28),
+        );
+        // Chrooted peer: `p_real` is `/j/ctx` in engine coordinates while peer mountinfo uses `/ctx/sub`.
+        let chroot_peer_mi = "28 1 8:1 / / rw - ext4 /dev/sda1 rw\n99 28 0:55 / /ctx/sub rw - tmpfs tmpfs rw\n";
+        let translated = peer_mountinfo_path(Path::new("/j/ctx"), Path::new("/j")).unwrap();
+        assert_eq!(translated, PathBuf::from("/ctx"));
+        assert_ne!(
+            submounts_under(engine_mi, Path::new("/j/ctx"), 28),
+            submounts_under(chroot_peer_mi, &translated, 28),
+        );
+        assert_eq!(peer_mountinfo_path(Path::new("/outside/ctx"), Path::new("/j")), None);
+        // Covered submount: engine sees `/work/ctx/sub` under mnt 28, while peer ran
+        // non-recursive `mount --bind /work/ctx /work/ctx` (mnt 101) which hides mnt 99.
+        let self_bind_mi = "28 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+            99 28 0:55 / /work/ctx/sub rw - tmpfs tmpfs rw\n\
+            101 28 8:1 /work/ctx /work/ctx rw - ext4 /dev/sda1 rw\n";
+        assert_eq!(submounts_under(self_bind_mi, Path::new("/work/ctx"), 101), Some(BTreeMap::new()));
+        assert_ne!(
+            submounts_under(peer_mi, Path::new("/work/ctx"), 28),
+            submounts_under(self_bind_mi, Path::new("/work/ctx"), 101),
+        );
+        // Stacked mounts on the same relative mountpoint return None (conservative fallback).
+        let stacked_mi = "28 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+            99 28 0:55 / /work/ctx/sub rw - tmpfs tmpfs rw\n\
+            100 99 0:56 / /work/ctx/sub rw - tmpfs tmpfs rw\n";
+        assert_eq!(submounts_under(stacked_mi, Path::new("/work/ctx"), 28), None);
+        // Malformed / truncated mountinfo lines fail closed (returns None).
+        assert_eq!(submounts_under("malformed line\n", Path::new("/work/ctx"), 28), None);
+        let truncated_child_mi = "28 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+            99 28 0:55 / /work/ctx/sub rw - tmpfs\n";
+        assert_eq!(submounts_under(truncated_child_mi, Path::new("/work/ctx"), 28), None);
+        let empty_field_mi = "28 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+            99 28 0:55 / /work/ctx/sub rw - tmpfs  rw\n";
+        assert_eq!(submounts_under(empty_field_mi, Path::new("/work/ctx"), 28), None);
+        // Unicode whitespace in mountpoint name is preserved by ASCII space parsing.
+        let unicode_mi = "28 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+            99 28 0:55 / /work/ctx/sub\u{00a0}dir rw - tmpfs tmpfs rw\n";
+        let um = submounts_under(unicode_mi, Path::new("/work/ctx"), 28).unwrap();
+        assert!(um.contains_key("sub\u{00a0}dir"));
+        // Relative Dockerfile (and lowercase retry) are included in local_paths for verification.
+        let ask = parse(br#"{"context":"/work/ctx"}"#).unwrap();
+        let lp = local_paths(&ask);
+        assert!(lp.iter().any(|(p, opt)| p == Path::new("/work/ctx") && !opt));
+        assert!(lp.iter().any(|(p, opt)| p == Path::new("/work/ctx/Dockerfile") && *opt));
+        assert!(lp.iter().any(|(p, opt)| p == Path::new("/work/ctx/dockerfile") && *opt));
+    }
 
     #[test]
     fn an_unknown_caller_is_refused_on_linux() {
@@ -2011,7 +2647,7 @@ mod tests {
         let (cr, _cw) = UnixStream::pair().unwrap();
         let (mut hw, _hr) = UnixStream::pair().unwrap();
         let mut hout = Lines { w: &mut hw, broken: true };
-        match run_on_worker(&cached_out_ask, &state_dir, None, None, &ports, kiri_sock, cr, &mut hout) {
+        match run_on_worker(&cached_out_ask, &state_dir, std::slice::from_ref(&state_dir), None, None, None, &ports, kiri_sock, cr, &mut hout) {
             Ok(Done::Built(_)) => {}
             other => panic!("expected Built from live worker printf CACHED run, got {}", match other {
                 Ok(Done::Fallback(r)) => format!("Fallback({r})"),
@@ -2116,7 +2752,7 @@ mod tests {
             forge_rpc::send_frame(&worker_server, &json!({"done": "built", "id": reply_id}), &[]).unwrap();
         });
 
-        let done = run_on_worker(&ask, &state_dir, None, None, &ports, worker_client, cancel_r, &mut out)
+        let done = run_on_worker(&ask, &state_dir, std::slice::from_ref(&state_dir), None, None, None, &ports, worker_client, cancel_r, &mut out)
             .unwrap_or_else(|e| panic!("run_on_worker failed: {}", e.message));
         peer.join().unwrap();
         match done {
@@ -2222,7 +2858,7 @@ mod tests {
             ports.state_dir = Some(st_clone.clone());
             let (mut http_w, _http_r) = UnixStream::pair().unwrap();
             let mut out = Lines { w: &mut http_w, broken: true };
-            run_on_worker(&ask, &st_clone, None, None, &ports, worker_client, cancel_r, &mut out)
+            run_on_worker(&ask, &st_clone, std::slice::from_ref(&st_clone), None, None, None, &ports, worker_client, cancel_r, &mut out)
                 .unwrap_or_else(|e| panic!("run_on_worker failed: {}", e.message))
         });
 
@@ -2310,7 +2946,7 @@ mod tests {
             let _ = forge_rpc::recv_frame(&ws).unwrap();
             forge_rpc::send_frame(&ws, &json!({"done": "fallback", "reason": "--add-host"}), &[]).unwrap();
         });
-        assert!(matches!(run_on_worker(&fb_ask, &state_dir, None, None, &fb_ports, wc, cr, &mut hout), Ok(Done::Fallback(_))));
+        assert!(matches!(run_on_worker(&fb_ask, &state_dir, std::slice::from_ref(&state_dir), None, None, None, &fb_ports, wc, cr, &mut hout), Ok(Done::Fallback(_))));
         fb_peer.join().unwrap();
         assert!(!list_builds_in(&build_dir).iter().any(|b| b["name"] == "forge-fb:1"));
 
@@ -2324,7 +2960,7 @@ mod tests {
             forge_rpc::send_frame(&ws2, &json!({"event": "stream", "text": "#1 [1/1] RUN false\n#1 ERROR: exit code 1\n"}), &[]).unwrap();
             forge_rpc::send_frame(&ws2, &json!({"done": "error", "message": "exit code 1", "source": "Dockerfile:2\n"}), &[]).unwrap();
         });
-        assert!(run_on_worker(&err_ask, &state_dir, None, None, &fb_ports, wc2, cr2, &mut hout2).is_err());
+        assert!(run_on_worker(&err_ask, &state_dir, std::slice::from_ref(&state_dir), None, None, None, &fb_ports, wc2, cr2, &mut hout2).is_err());
         err_peer.join().unwrap();
         let err_item = list_builds_in(&build_dir).into_iter().find(|b| b["name"] == "forge-err:1").unwrap();
         assert_eq!(err_item["status"], "Failed");

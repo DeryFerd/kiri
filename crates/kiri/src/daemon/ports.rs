@@ -299,10 +299,10 @@ pub fn vm_has_uplink() -> bool {
 
 static HOST_PORT_53_BINDS: AtomicUsize = AtomicUsize::new(0);
 
-struct HostPort53Guard;
+pub(crate) struct HostPort53Guard;
 
 impl HostPort53Guard {
-    fn acquire() -> Self {
+    pub(crate) fn acquire() -> Self {
         HOST_PORT_53_BINDS.fetch_add(1, Ordering::Relaxed);
         #[cfg(target_os = "macos")]
         kiri_vmm::usernet::enter_skip_loopback_dns();
@@ -387,7 +387,7 @@ fn take_budget(state: Option<(f64, Instant)>, now: Instant) -> ((f64, Instant), 
 }
 
 /// One relayed connection; `peer` is set for one from another machine.
-struct TcpPermit {
+pub(crate) struct TcpPermit {
     peer: Option<IpAddr>,
 }
 
@@ -404,6 +404,10 @@ impl Drop for TcpPermit {
             }
         }
     }
+}
+
+pub(crate) fn acquire_tcp_permit(peer: IpAddr) -> Option<TcpPermit> {
+    tcp_permit(peer)
 }
 
 fn tcp_permit(peer: IpAddr) -> Option<TcpPermit> {
@@ -1694,6 +1698,53 @@ fn publish_linux_host<T, U>(
     }
 }
 
+fn should_retry_optional_bind(required: bool, err: &io::Error, attempt: usize, max_attempts: usize) -> bool {
+    !required && err.kind() == io::ErrorKind::AddrInUse && attempt < max_attempts
+}
+
+/// Runs the random-wildcard dual-stack bind loop over `addrs`, retrying up to
+/// `max_attempts` times when an optional secondary bind (typically IPv6 `::`)
+/// returns `AddrInUse`, dropping every socket opened in the failed attempt.
+fn bind_addrs_with_retry<S, E, F>(
+    addrs: &[(String, bool)],
+    initial_port: u16,
+    max_attempts: usize,
+    mut bind_one: F,
+) -> Result<Vec<(String, u16, S)>, E>
+where
+    F: FnMut(&str, u16, bool) -> Result<Option<(u16, S)>, (io::Error, E)>,
+{
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        let mut bound: Vec<(String, u16, S)> = Vec::with_capacity(addrs.len());
+        let mut port = initial_port;
+        let mut retry = false;
+        for (ip, required) in addrs {
+            match bind_one(ip, port, *required) {
+                Ok(Some((actual_port, sock))) => {
+                    port = actual_port;
+                    bound.push((ip.clone(), port, sock));
+                }
+                Ok(None) => continue,
+                Err((_, err)) if *required => return Err(err),
+                Err((io_err, _)) if should_retry_optional_bind(*required, &io_err, attempt, max_attempts) => {
+                    bound.clear();
+                    retry = true;
+                    break;
+                }
+                Err((io_err, _)) => {
+                    crate::diag::debug!("published port has no IPv6 listener", port = port, error = io_err);
+                    continue;
+                }
+            }
+        }
+        if !retry {
+            return Ok(bound);
+        }
+    }
+}
+
 /// Binds every port first (so a clash fails the start cleanly), then starts
 /// one accept thread per listener. `default_ip` is the address a binding
 /// with none of its own listens on (the network's `host_binding_ipv4`).
@@ -1743,24 +1794,37 @@ fn start_checked(
     let mut udp: Vec<(Binding, Option<String>, String, u16, bool, UdpSocket)> = Vec::new();
     for b in bindings {
         // A port picked by the kernel (0) is picked once: the `::` listener
-        // takes the one 0.0.0.0 got.
-        let mut port = b.host_port;
-        for (ip, required) in listen_addrs(b, default_ip) {
-            let addr = host_addr(&ip, port)?;
+        // takes the one 0.0.0.0 got. When binding a random wildcard port
+        // (`b.host_port == 0`), if `::` is already held by another process
+        // (`AddrInUse`), retry with a fresh ephemeral port so clients connecting
+        // to `localhost:<port>` over IPv6 (`::1`) never hit an unrelated server.
+        let addrs = listen_addrs(b, default_ip);
+        let max_attempts = if b.host_port == 0 && addrs.len() > 1 { 16 } else { 1 };
+        enum BoundSock {
+            Tcp(TcpListener),
+            Udp(UdpSocket),
+        }
+        let bound_for_binding = bind_addrs_with_retry(&addrs, b.host_port, max_attempts, |ip, port, required| {
+            let addr = host_addr(ip, port).map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?;
             let taken = |e: io::Error, lookup_ip: &str| {
-                let shown = if addr.is_ipv6() { format!("[{ip}]") } else { ip.clone() };
+                if !required {
+                    let dup = io::Error::new(e.kind(), e.to_string());
+                    return (e, dup);
+                }
+                let shown = if addr.is_ipv6() { format!("[{ip}]") } else { ip.to_owned() };
                 // Docker's words, then who has the port: one of our own
                 // containers first (matched against the socket address that
                 // actually failed to bind), else the program outside Kiri.
                 let by = (e.kind() == io::ErrorKind::AddrInUse)
                     .then(|| resolve_holder(b.host_port, &b.proto, lookup_ip).or_else(|| holder(b.host_port, b.proto == "udp")))
                     .flatten();
-                format_bind_error(e, &shown, &ip, b.host_port, by.as_deref(), cfg!(target_os = "macos"), shared_nat_active())
+                let formatted = format_bind_error(io::Error::new(e.kind(), e.to_string()), &shown, ip, b.host_port, by.as_deref(), cfg!(target_os = "macos"), shared_nat_active());
+                (e, formatted)
             };
             let is_udp = b.proto == "udp";
             let (bound, bind_ip, loopback_only) = match bind_with_macos_low_loopback_checked(addr, port, is_udp, super::domains::step_aside) {
                 Ok((s, true)) => (Ok(s), wildcard_of(addr).ip().to_string(), true),
-                Ok((s, false)) => (Ok(s), ip.clone(), false),
+                Ok((s, false)) => (Ok(s), ip.to_owned(), false),
                 Err((e, true)) => (Err(e), wildcard_of(addr).ip().to_string(), true),
                 // In WSL 2, a Windows host interface IP (`-p <WinLANIP>:port:cport`)
                 // is not assigned inside the Linux VM (`EADDRNOTAVAIL` / os error 99).
@@ -1772,7 +1836,7 @@ fn start_checked(
                 Err((e, false))
                     if in_wsl
                         && (e.kind() == io::ErrorKind::AddrNotAvailable || e.raw_os_error() == Some(libc::EADDRNOTAVAIL))
-                        && is_windows_host_ip(&ip) =>
+                        && is_windows_host_ip(ip) =>
                 {
                     if let Some(fallback_ip) = wsl_eth0 {
                         let fallback_addr = SocketAddr::new(IpAddr::V4(fallback_ip), port);
@@ -1784,58 +1848,59 @@ fn start_checked(
                             false,
                         )
                     } else {
-                        (Err(e), ip.clone(), false)
+                        (Err(e), ip.to_owned(), false)
                     }
                 }
-                Err((e, false)) => (Err(e), ip.clone(), false),
+                Err((e, false)) => (Err(e), ip.to_owned(), false),
             };
-            let sock = match bound {
-                Ok(s) => s,
-                Err(e) if required => return Err(taken(e, &bind_ip)),
-                // No IPv6 on this host, or `::` of this port held by something
-                // else: IPv4 alone, as Docker does without IPv6.
-                Err(e) => {
-                    crate::diag::debug!("published port has no IPv6 listener", port = port, error = e);
-                    continue;
-                }
-            };
+            let sock = bound.map_err(|e| taken(e, &bind_ip))?;
             if is_udp {
                 let s = UdpSocket::from(sock);
-                s.set_nonblocking(true)?;
-                port = s.local_addr()?.port();
-                udp.push((b.clone(), Some(ip), bind_ip.clone(), port, loopback_only, s));
-                // WSL 2's localhostForwarding never forwards UDP, so `kiri-win`
-                // forwards Windows UDP ports (including 127.0.0.1:port/udp) to
-                // `<wsl_eth0>:<port>/udp`. Ensure `<wsl_eth0>:<port>/udp` is
-                // also bound/DNATed inside WSL when the primary bind was loopback
-                // or IPv6-only.
-                if let Some(eth0) = wsl_eth0 {
-                    let eth0_str = eth0.to_string();
-                    if bind_ip != "0.0.0.0"
-                        && bind_ip != eth0_str
-                        && !udp.iter().any(|(_, _, bip, p, _, _)| *p == port && (bip == "0.0.0.0" || bip == &eth0_str))
-                        && let Ok(aux_fd) = bind_socket(SocketAddr::new(IpAddr::V4(eth0), port), true)
-                    {
-                        let aux = UdpSocket::from(aux_fd);
-                        let _ = aux.set_nonblocking(true);
-                        udp.push((b.clone(), None, eth0_str, port, false, aux));
+                s.set_nonblocking(true).map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?;
+                let actual_port = s.local_addr().map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?.port();
+                Ok(Some((actual_port, (bind_ip, loopback_only, BoundSock::Udp(s)))))
+            } else {
+                let l = TcpListener::from(sock);
+                l.set_nonblocking(true).map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?;
+                let actual_port = l.local_addr().map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?.port();
+                Ok(Some((actual_port, (bind_ip, loopback_only, BoundSock::Tcp(l)))))
+            }
+        })?;
+        for (ip, port, (bind_ip, loopback_only, sock)) in bound_for_binding {
+            match sock {
+                BoundSock::Udp(s) => {
+                    udp.push((b.clone(), Some(ip), bind_ip.clone(), port, loopback_only, s));
+                    // WSL 2's localhostForwarding never forwards UDP, so `kiri-win`
+                    // forwards Windows UDP ports (including 127.0.0.1:port/udp) to
+                    // `<wsl_eth0>:<port>/udp`. Ensure `<wsl_eth0>:<port>/udp` is
+                    // also bound/DNATed inside WSL when the primary bind was loopback
+                    // or IPv6-only.
+                    if let Some(eth0) = wsl_eth0 {
+                        let eth0_str = eth0.to_string();
+                        if bind_ip != "0.0.0.0"
+                            && bind_ip != eth0_str
+                            && !udp.iter().any(|(_, _, bip, p, _, _)| *p == port && (bip == "0.0.0.0" || bip == &eth0_str))
+                            && let Ok(aux_fd) = bind_socket(SocketAddr::new(IpAddr::V4(eth0), port), true)
+                        {
+                            let aux = UdpSocket::from(aux_fd);
+                            let _ = aux.set_nonblocking(true);
+                            udp.push((b.clone(), None, eth0_str, port, false, aux));
+                        }
                     }
                 }
-                continue;
-            }
-            let l = TcpListener::from(sock);
-            l.set_nonblocking(true)?;
-            port = l.local_addr()?.port();
-            listeners.push((b.clone(), Some(ip.clone()), bind_ip.clone(), port, loopback_only, l));
-            if let Some(eth0) = wsl_eth0 {
-                let eth0_str = eth0.to_string();
-                if ip == "::"
-                    && !listeners.iter().any(|(_, _, bip, p, _, _)| *p == port && (bip == "0.0.0.0" || bip == &eth0_str))
-                    && let Ok(aux_fd) = bind_socket(SocketAddr::new(IpAddr::V4(eth0), port), false)
-                {
-                    let aux = TcpListener::from(aux_fd);
-                    let _ = aux.set_nonblocking(true);
-                    listeners.push((b.clone(), None, eth0_str, port, false, aux));
+                BoundSock::Tcp(l) => {
+                    listeners.push((b.clone(), Some(ip.clone()), bind_ip, port, loopback_only, l));
+                    if let Some(eth0) = wsl_eth0 {
+                        let eth0_str = eth0.to_string();
+                        if ip == "::"
+                            && !listeners.iter().any(|(_, _, bip, p, _, _)| *p == port && (bip == "0.0.0.0" || bip == &eth0_str))
+                            && let Ok(aux_fd) = bind_socket(SocketAddr::new(IpAddr::V4(eth0), port), false)
+                        {
+                            let aux = TcpListener::from(aux_fd);
+                            let _ = aux.set_nonblocking(true);
+                            listeners.push((b.clone(), None, eth0_str, port, false, aux));
+                        }
+                    }
                 }
             }
         }
@@ -2366,6 +2431,46 @@ fn relay(client: TcpStream, vm: &VmLink, ip: [u8; 4], port: u16, nat: Option<Soc
     let _ = client_write.shutdown(pass_on(down));
     let _ = up.join();
     // `guest` drops here: the vsock connection is released on the VM's queue.
+    drop(guest);
+    Ok(())
+}
+
+/// Relays one host TCP connection for `kiri raw run -p HOST:GUEST` to
+/// `ip:port` inside the raw guest. On Linux the host reaches the bridge IP
+/// directly via `splice(2)`; on macOS it dials the guest agent's framed vsock
+/// relay (`RELAY_FRAMED_PORT`, falling back to `RELAY_PORT` if needed).
+pub(crate) fn relay_raw_tcp(client: TcpStream, connector: &kiri_vmm::Connector, ip: [u8; 4], port: u16) -> io::Result<()> {
+    if let Err(e) = client.set_nonblocking(false).and_then(|()| relayed_tcp(&client)) {
+        crate::diag::debug!("raw published port client left before relay", port = port, error = e);
+        return Ok(());
+    }
+    if cfg!(target_os = "linux") {
+        return relay_direct(client, ip, port);
+    }
+    let (guest, framed) = match dial_framed(&FRAMED_RELAY_SEEN, &NO_FRAMED_RELAY, || connector.connect(RELAY_FRAMED_PORT))? {
+        Some(g) => (g, true),
+        None => (connector.connect(RELAY_PORT)?, false),
+    };
+    let mut header = [0u8; 6];
+    header[..4].copy_from_slice(&ip);
+    header[4..].copy_from_slice(&port.to_be_bytes());
+    std::fs::File::from(guest.fd.try_clone()?).write_all(&header)?;
+    vsock_stall(guest.fd.as_raw_fd())?;
+    let mut to_guest = std::fs::File::from(guest.fd.try_clone()?);
+    let mut from_guest = std::fs::File::from(guest.fd.try_clone()?);
+    let mut client_read = client.try_clone()?;
+    let mut client_write = client;
+    let up = std::thread::Builder::new().name("kiri-raw-up".into()).spawn(move || {
+        let how = match pass_on(copy(&mut client_read, &mut to_guest)) {
+            Shutdown::Write => libc::SHUT_WR,
+            _ => libc::SHUT_RDWR,
+        };
+        // SAFETY: shutting down a socket we own.
+        unsafe { libc::shutdown(to_guest.as_raw_fd(), how) };
+    })?;
+    let down = if framed { copy_frames(&mut from_guest, &mut client_write) } else { copy(&mut from_guest, &mut client_write) };
+    let _ = client_write.shutdown(pass_on(down));
+    let _ = up.join();
     drop(guest);
     Ok(())
 }
@@ -9188,5 +9293,76 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn random_wildcard_port_retries_on_optional_ipv6_addr_in_use() {
+        let e_in_use = io::Error::from(io::ErrorKind::AddrInUse);
+        let e_no_v6 = io::Error::from(io::ErrorKind::AddrNotAvailable);
+        assert!(super::should_retry_optional_bind(false, &e_in_use, 1, 16));
+        assert!(super::should_retry_optional_bind(false, &e_in_use, 15, 16));
+        assert!(!super::should_retry_optional_bind(false, &e_in_use, 16, 16));
+        assert!(!super::should_retry_optional_bind(true, &e_in_use, 1, 16));
+        assert!(!super::should_retry_optional_bind(false, &e_no_v6, 1, 16));
+        assert!(!super::should_retry_optional_bind(false, &e_in_use, 1, 1));
+
+        // Exercise the production `bind_addrs_with_retry` loop directly: force the
+        // first 2 attempts to collide on optional `::` with AddrInUse, verify both
+        // abandoned IPv4 sockets are dropped on retry, and attempt 3 succeeds with
+        // both 0.0.0.0 and :: bound on a fresh port.
+        let addrs = vec![("0.0.0.0".to_owned(), true), ("::".to_owned(), false)];
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        struct DropTrack(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for DropTrack {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let mut calls = 0usize;
+        let res = super::bind_addrs_with_retry(&addrs, 0, 16, |ip, port, _req| {
+            calls += 1;
+            if ip == "0.0.0.0" {
+                let picked = match calls {
+                    1 => 41001,
+                    3 => 41002,
+                    _ => 41003,
+                };
+                Ok(Some((picked, DropTrack(dropped.clone()))))
+            } else if port < 41003 {
+                Err((io::Error::from(io::ErrorKind::AddrInUse), io::Error::from(io::ErrorKind::AddrInUse)))
+            } else {
+                Ok(Some((port, DropTrack(dropped.clone()))))
+            }
+        })
+        .unwrap();
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].1, 41003);
+        assert_eq!(res[1].1, 41003);
+        // Both abandoned IPv4 sockets from attempts 1 and 2 were dropped on retry.
+        assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 2);
+        drop(res);
+        assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 4);
+
+        // Real OS TCP & UDP bind through `bind_addrs_with_retry` on an ephemeral port.
+        let tcp_bound = super::bind_addrs_with_retry(&addrs, 0, 16, |ip, port, _req| {
+            let addr = super::host_addr(ip, port).map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?;
+            let fd = super::bind_socket(addr, false).map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?;
+            let l = std::net::TcpListener::from(fd);
+            let actual = l.local_addr().map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?.port();
+            Ok(Some((actual, l)))
+        })
+        .unwrap();
+        assert!(!tcp_bound.is_empty());
+        assert!(tcp_bound.iter().all(|(_, p, _)| *p == tcp_bound[0].1 && *p > 0));
+        let udp_bound = super::bind_addrs_with_retry(&addrs, 0, 16, |ip, port, _req| {
+            let addr = super::host_addr(ip, port).map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?;
+            let fd = super::bind_socket(addr, true).map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?;
+            let s = std::net::UdpSocket::from(fd);
+            let actual = s.local_addr().map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?.port();
+            Ok(Some((actual, s)))
+        })
+        .unwrap();
+        assert!(!udp_bound.is_empty());
+        assert!(udp_bound.iter().all(|(_, p, _)| *p == udp_bound[0].1 && *p > 0));
     }
 }

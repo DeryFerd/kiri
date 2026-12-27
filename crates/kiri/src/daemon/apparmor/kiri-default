@@ -10,10 +10,12 @@
 # kernel memory, touch security policy, or reach processes under any other
 # profile.
 #
-# No feature ABI is named, on purpose: the profile is then built with the
-# compiler's compatibility ABI, which every apparmor_parser from 2.13 on
-# understands, and newer rule classes (user namespaces, io_uring, message
-# queues) are left to the container's other layers, as before.
+# No feature ABI is embedded in this base text so older apparmor_parser 2.13
+# hosts can still compile it. On AppArmor 3.0+ hosts (where
+# /etc/apparmor.d/abi/3.0 is present), `apparmor::profile_text_for_root`
+# prepends `abi <abi/3.0>,` so `deny network vsock,` is enforced by the kernel
+# while newer ABI 4.0 rule classes (user namespaces, io_uring, message queues)
+# remain governed by the container's other layers.
 
 profile kiri-default flags=(attach_disconnected, mediate_deleted) {
   # Ordinary work. The container's capability set decides which
@@ -21,6 +23,9 @@ profile kiri-default flags=(attach_disconnected, mediate_deleted) {
   # that administer security policy.
   file,
   network,
+  # Block AF_VSOCK at the LSM socket_create hook too so containers that opt in
+  # to io_uring (#1238) cannot create vsock sockets via IORING_OP_SOCKET.
+  deny network vsock,
   capability,
   deny capability mac_admin,
   deny capability mac_override,
@@ -37,6 +42,12 @@ profile kiri-default flags=(attach_disconnected, mediate_deleted) {
   signal (send, receive) peer=kiri-default//&unconfined,
   signal (send) set=("exists"),
   ptrace (trace, read, tracedby, readby) peer=kiri-default,
+  # The engine opens /proc/<pid>/ns/* of a container to start an exec in it.
+  # Processes outside any profile may do that without a rule on a plain
+  # host, but not inside an LXC container: its AppArmor namespace stacks the
+  # LXC profile on "unconfined", so the kernel asks this profile, and every
+  # exec there was refused (#1556). A container gains nothing toward them.
+  ptrace (tracedby, readby) peer=unconfined,
   ptrace (trace, read, tracedby, readby) peer=kiri-default//&unconfined,
 
   # The mount table stays as the engine left it.

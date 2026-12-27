@@ -751,60 +751,71 @@ impl Networks {
             // Merge only genuinely new user networks added to legacy
             // `networks.json` after migration (rollback to v0.3.4 then
             // re-upgrade), never resurrecting networks deleted since.
-            if let Ok(Some((stored_fp, seen_legacy))) = db.legacy_state(KEY_NETWORKS)
-                && let Ok(bytes) = std::fs::read(&legacy)
-                && legacy_fingerprint_bytes(Some(&bytes)) != stored_fp
-            {
-                let (from_legacy, copy_ok): (Vec<Network>, bool) = match serde_json::from_slice(&bytes) {
-                    Ok(v) => (v, true),
+            if let Ok(Some((stored_fp, seen_legacy))) = db.legacy_state(KEY_NETWORKS) {
+                match std::fs::read(&legacy) {
+                    Ok(bytes) if legacy_fingerprint_bytes(Some(&bytes)) != stored_fp => {
+                        let (from_legacy, copy_ok): (Vec<Network>, bool) = match serde_json::from_slice(&bytes) {
+                            Ok(v) => (v, true),
+                            Err(e) => {
+                                let salvaged: Vec<Network> = kiri_image::jsonfile::salvage(&bytes);
+                                let copy = kiri_image::jsonfile::keep_copy(&legacy, &bytes);
+                                crate::diag::error!(
+                                    "legacy networks.json unreadable during rollback merge: salvaged readable records",
+                                    file = legacy.display(),
+                                    recovered = salvaged.len(),
+                                    copy = copy.as_ref().ok().map(|p| p.display().to_string()).unwrap_or_default(),
+                                    error = e
+                                );
+                                (salvaged, copy.is_ok())
+                            }
+                        };
+                        let mut present: BTreeSet<String> = out.iter().map(|n| n.name.clone()).collect();
+                        let mut all_seen = seen_legacy;
+                        let mut added = 0usize;
+                        for n in from_legacy {
+                            if n.builtin() {
+                                continue;
+                            }
+                            let was_seen = !all_seen.insert(n.name.clone());
+                            if !was_seen && present.insert(n.name.clone()) {
+                                out.push(n);
+                                added += 1;
+                            }
+                        }
+                        let seen_vec: Vec<String> = all_seen.into_iter().collect();
+                        if copy_ok {
+                            let entries: Vec<(String, Vec<u8>)> = out
+                                .iter()
+                                .filter_map(|n| serde_json::to_vec(n).ok().map(|b| (n.name.clone(), b)))
+                                .collect();
+                            if added > 0 {
+                                crate::diag::info!("merged networks created in legacy networks.json after migration", added = added);
+                            }
+                            if let Err(e) = db.commit_legacy_merge(
+                                KEY_NETWORKS,
+                                (added > 0).then_some(entries.as_slice()),
+                                Some(&bytes),
+                                &seen_vec,
+                            ) {
+                                crate::diag::error!("persisting merged legacy networks failed", error = e);
+                            }
+                        }
+                        // When `copy_ok` is false, leave the stored fingerprint
+                        // unadvanced (and do not queue it into `pending_meta_bytes`)
+                        // so ordinary saves cannot mask the damaged legacy file before
+                        // a future boot writes a copy.
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => {
-                        let salvaged: Vec<Network> = kiri_image::jsonfile::salvage(&bytes);
-                        let copy = kiri_image::jsonfile::keep_copy(&legacy, &bytes);
                         crate::diag::error!(
-                            "legacy networks.json unreadable during rollback merge: salvaged readable records",
+                            "legacy networks.json unreadable during rollback check; keeping damage protection active",
                             file = legacy.display(),
-                            recovered = salvaged.len(),
-                            copy = copy.as_ref().ok().map(|p| p.display().to_string()).unwrap_or_default(),
                             error = e
                         );
-                        (salvaged, copy.is_ok())
-                    }
-                };
-                let mut present: BTreeSet<String> = out.iter().map(|n| n.name.clone()).collect();
-                let mut all_seen = seen_legacy;
-                let mut added = 0usize;
-                for n in from_legacy {
-                    if n.builtin() {
-                        continue;
-                    }
-                    let was_seen = !all_seen.insert(n.name.clone());
-                    if !was_seen && present.insert(n.name.clone()) {
-                        out.push(n);
-                        added += 1;
+                        db.record_legacy_read_error(format!("could not read {}: {e}", legacy.display()));
                     }
                 }
-                let seen_vec: Vec<String> = all_seen.into_iter().collect();
-                if copy_ok {
-                    let entries: Vec<(String, Vec<u8>)> = out
-                        .iter()
-                        .filter_map(|n| serde_json::to_vec(n).ok().map(|b| (n.name.clone(), b)))
-                        .collect();
-                    if added > 0 {
-                        crate::diag::info!("merged networks created in legacy networks.json after migration", added = added);
-                    }
-                    if let Err(e) = db.commit_legacy_merge(
-                        KEY_NETWORKS,
-                        (added > 0).then_some(entries.as_slice()),
-                        Some(&bytes),
-                        &seen_vec,
-                    ) {
-                        crate::diag::error!("persisting merged legacy networks failed", error = e);
-                    }
-                }
-                // When `copy_ok` is false, leave the stored fingerprint
-                // unadvanced (and do not queue it into `pending_meta_bytes`)
-                // so ordinary saves cannot mask the damaged legacy file before
-                // a future boot writes a copy.
             }
             out
         } else {
@@ -895,7 +906,7 @@ impl Networks {
         list.extend(saved);
         let networks = Networks { list, db, ula };
         if moved {
-            networks.save();
+            let _ = networks.save();
         }
         Ok(networks)
     }
@@ -960,12 +971,12 @@ impl Networks {
         crate::diag::warn!("network moved off a subnet the host has taken", network = name, from = was, to = n.subnet_str());
         let saved = !n.builtin();
         if saved {
-            self.save();
+            let _ = self.save();
         }
         Ok(())
     }
 
-    fn save(&self) {
+    fn save(&self) -> io::Result<()> {
         let entries: Vec<(String, Vec<u8>)> = self
             .list
             .iter()
@@ -974,7 +985,9 @@ impl Networks {
             .collect();
         if let Err(e) = self.db.save_networks(&entries) {
             crate::diag::error!("saving networks failed", error = e);
+            return Err(e);
         }
+        Ok(())
     }
 
     pub fn all(&self) -> &[Network] {
@@ -1090,7 +1103,10 @@ impl Networks {
             used: BTreeSet::new(),
         };
         self.list.push(n.clone());
-        self.save();
+        if let Err(e) = self.save() {
+            self.list.pop();
+            return Err(format!("failed to persist network {name}: {e}"));
+        }
         Ok(n)
     }
 
@@ -1103,8 +1119,12 @@ impl Networks {
         if !n.used.is_empty() || n.v6.as_ref().is_some_and(|v| !v.used.is_empty()) {
             return Err(format!("error while removing network: network {name} has active endpoints"));
         }
-        self.list.retain(|n| n.name != name);
-        self.save();
+        let pos = self.list.iter().position(|n| n.name == name).expect("found");
+        let removed = self.list.remove(pos);
+        if let Err(e) = self.save() {
+            self.list.insert(pos, removed);
+            return Err(format!("failed to persist removal of network {name}: {e}"));
+        }
         Ok(())
     }
 
@@ -1215,7 +1235,7 @@ const NO_FREE_SUBNET: &str = "no free subnet for the default bridge: 172.17.0.0/
 /// The first free subnet from the pool in Settings, skipping ones Kiri
 /// already uses, ones on the host's own links/interfaces, and this
 /// computer's networks and VPNs.
-fn free_subnet(taken: &[([u8; 4], u8)], default_bridge: bool) -> Option<([u8; 4], u8)> {
+pub(crate) fn free_subnet(taken: &[([u8; 4], u8)], default_bridge: bool) -> Option<([u8; 4], u8)> {
     let mut routes = host_routes_from(&host_networks());
     routes.extend(super::pool::avoid());
     pick(super::pool::custom(), taken, default_bridge, &routes)

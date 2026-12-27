@@ -27,7 +27,7 @@ $D cp "$(dirname "$0")/lib/images.sh" "$N":/images.sh >/dev/null
 $D exec -e KIRI_TEST_REGISTRY="$KIRI_REG" "$N" sh -c '. /images.sh; export DOCKER_HOST=unix:///root/.kiri/run/docker.sock; kiri_seed_images $KIRI_IMAGES_LINUX_HOST' ||
   echo "linux-host: an image could not be fetched; the checks that run it will fail"
 PASS=0; FAIL=0
-# A failing check that guards a known bug prints which (tests/regressions.tsv).
+# A failing check that guards a known bug prints which (tests/regressions/).
 # shellcheck source=SCRIPTDIR/lib/regressions.sh
 . "$(dirname "$0")/lib/regressions.sh"
 t() {
@@ -69,6 +69,19 @@ t distribution '"mediaType":"application/vnd.oci.image.index.v1+json"' "curl -s 
 # An engine in a container may not load AppArmor policy: it says so once
 # and its containers start as before, unconfined.
 t apparmor-in-container "absent ran" "docker info --format '{{.SecurityOptions}}' | grep -q apparmor && printf 'listed ' || printf 'absent '; docker run --rm --security-opt apparmor=kiri-no-such-profile alpine echo ran"
+# `kiri machine` against this engine: a shell with a terminal, and a home on
+# the machine's own disk for a user who is not root (root's is there anyway).
+# That user reaches the engine's socket, as the kiri group's members do.
+for f in pty-run.py machine-home-local.sh apparmor-namespace.sh; do $D cp "$(dirname "$0")/lib/$f" "$N":/"$f" >/dev/null; done
+t machine-shell-tty "/dev/pts/0 0" "/opt/kiri/kiri machine create lh-m --image alpine:latest >/dev/null && echo \$(python3 /pty-run.py /opt/kiri/kiri machine shell lh-m -- sh -c 'tty; id -u' </dev/null | tr -d '\\r'); /opt/kiri/kiri machine delete lh-m >/dev/null"
+t machine-home-local "fs=own owner=me case=one,two start=home folder=seen,kept restart=one,two" "adduser -D lh-user 2>/dev/null; chmod 711 /root /root/.kiri /root/.kiri/run; chmod 666 /root/.kiri/run/docker.sock; su lh-user -c 'KIRI_SOCKET=/root/.kiri/run/docker.sock sh /machine-home-local.sh /opt/kiri/kiri alpine:latest lh-mh'; chmod 660 /root/.kiri/run/docker.sock"
+# In an LXC container AppArmor kept the engine out of its own containers, so
+# every exec, and with it `kiri machine shell`, was refused (#1556).
+AA=$($D exec "$N" sh -c 'export DOCKER_HOST=unix:///root/.kiri/run/docker.sock; [ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" != Y ] || apk add -q apparmor util-linux util-linux-misc iproute2 >/dev/null 2>&1; sh /apparmor-namespace.sh /opt/kiri/kiri alpine:latest' 2>&1 | tr -d '\r')
+case $AA in
+  skip:*) echo "  SKIP machine-shell-apparmor-namespace: ${AA#skip: }" ;;
+  *) check machine-shell-apparmor-namespace "profile=kiri-default uid=0 tty=/dev/pts/0" "$AA" ;;
+esac
 # A copy into a created container, then its start, mounts the same upper
 # dir twice in a row: kernels with overlayfs index on (Arch) refused the
 # second with EBUSY (#227). A renamed directory must survive a commit.
@@ -129,10 +142,14 @@ t cp-in-keeps-dir-and-symlink-owner "dir=1234:1235:750 link=1234:1235 over=1234:
 t cp-in-copy-uidgid "no-a=1234:1235 with-a=1000:1000 default-a=1234:1235" "docker rm -f cpu >/dev/null 2>&1; docker run -d --name cpu -u 1000:1000 alpine sleep 120 >/dev/null && tar -C /tmp/cpo -cf - owned.pem | docker cp - cpu:/tmp/ && docker cp -a /tmp/x cpu:/tmp/x && tar -C /tmp/cpo -cf - owned.pem | docker cp -a - web:/tmp/ && echo \"no-a=\$(docker exec cpu stat -c %u:%g /tmp/owned.pem) with-a=\$(docker exec cpu stat -c %u:%g /tmp/x) default-a=\$(docker exec web stat -c %u:%g /tmp/owned.pem)\"; rm -rf /tmp/cpo; docker rm -f cpu >/dev/null 2>&1"
 t cp-out-dot "hi no-out" "docker exec web sh -c 'mkdir -p /out; echo hi > /out/a.txt' && rm -rf /tmp/cpdot && mkdir -p /tmp/cpdot && docker cp web:/out/. /tmp/cpdot && echo \"\$(cat /tmp/cpdot/a.txt) \$([ ! -e /tmp/cpdot/out ] && echo no-out || echo has-out)\"; rm -rf /tmp/cpdot"
 t archive-directory-contents "PASS stopped docker cp of a parent into new directory" "python3 /archive-directory-contents.py /root/.kiri/run/docker.sock"
-# What Testcontainers needs (#222, #121); see tests/testcontainers-api.py.
+# What Testcontainers needs (#222, #121, #1634); see tests/testcontainers-api.py.
 for c in version cmd keepalive close follow follow-created timestamps endpoints; do
   t "testcontainers-$c" "ok $c" "for i in \$(seq 60); do command -v python3 >/dev/null && break; sleep 1; done; python3 /testcontainers-api.py /root/.kiri/run/docker.sock $c"
 done
+t testcontainers-inspect-events "ok inspect-events" "python3 /testcontainers-api.py /root/.kiri/run/docker.sock inspect-events"
+# Embedded DNS answers host.docker.internal with the querying bridge's gateway
+# on a plain Linux host, matching /etc/hosts rather than macOS HOST_ADDR (#1653).
+t host-docker-internal-dns "same" "net=lhn-hd-\$\$; docker network create \"\$net\" >/dev/null && gw=\$(docker network inspect \"\$net\" -f '{{range .IPAM.Config}}{{.Gateway}}{{end}}') && got=\$(docker run --rm --network \"\$net\" alpine nslookup host.docker.internal 127.0.0.11 2>/dev/null | awk '/^Address:/{ip=\$2} END{print ip}'); docker network rm \"\$net\" >/dev/null 2>&1; [ -n \"\$gw\" ] && [ \"\$got\" = \"\$gw\" ] && echo same || echo \"gw=\$gw got=\$got\""
 # docker-modem sends an RFC 9112 §3.2.2 absolute-form request-target over the
 # socket when configured with a default host and port (#757).
 t absolute-form-ping "200 OK" "python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); s.connect(\"/root/.kiri/run/docker.sock\"); s.sendall(b\"GET http://127.0.0.1:2376/_ping HTTP/1.1\\r\\nHost: 127.0.0.1:2376\\r\\nConnection: close\\r\\n\\r\\n\"); r = b\"\".join(iter(lambda: s.recv(4096), b\"\")).decode(); print(r.split()[1], r.splitlines()[-1])'"
@@ -182,6 +199,138 @@ t seccomp-unconfined-warns "io_uring and vsock sockets stay blocked" "docker run
 t seccomp-unconfined-colon-warns "io_uring and vsock sockets stay blocked" "docker run --rm --security-opt seccomp:unconfined alpine true"
 t seccomp-unconfined-api-warnings "io_uring and vsock sockets stay blocked" "out=\$(curl -s --unix-socket /root/.kiri/run/docker.sock -H 'Content-Type: application/json' -d '{\"Image\":\"alpine\",\"Cmd\":[\"true\"],\"HostConfig\":{\"SecurityOpt\":[\"seccomp=unconfined\"]}}' http://d/containers/create); id=\$(printf '%s' \"\$out\" | sed -n 's/.*\"Id\":\"\([0-9a-f]*\)\".*/\\1/p'); [ -n \"\$id\" ] && docker rm -f \"\$id\" >/dev/null 2>&1; printf '%s\n' \"\$out\""
 t seccomp-default-no-warning "[]" "out=\$(curl -s --unix-socket /root/.kiri/run/docker.sock -H 'Content-Type: application/json' -d '{\"Image\":\"alpine\",\"Cmd\":[\"true\"]}' http://d/containers/create); id=\$(printf '%s' \"\$out\" | sed -n 's/.*\"Id\":\"\([0-9a-f]*\)\".*/\\1/p'); [ -n \"\$id\" ] && docker rm -f \"\$id\" >/dev/null 2>&1; printf '%s\n' \"\$out\" | sed -n 's/.*\"Warnings\":\(\[[^]]*\]\).*/\\1/p'"
+# Explicit per-container io_uring opt-in (#1238): default and plain
+# seccomp=unconfined stay blocked unconditionally, while --security-opt
+# io_uring=allow and --label kiri.io_uring=true enable io_uring only when
+# IORING_OP_SOCKET(AF_VSOCK) is blocked by kernel or AppArmor enforcement
+# (failing closed otherwise, and skipping only on explicit outer-host
+# EPERM/EACCES/ENOSYS for io_uring_setup).
+$D exec "$N" sh -c 'export DOCKER_HOST=unix:///root/.kiri/run/docker.sock; docker rm -f lh-py-build >/dev/null 2>&1; docker rmi lh-py >/dev/null 2>&1; docker run --name lh-py-build alpine apk add -q --no-cache python3 >/dev/null 2>&1 && docker commit lh-py-build lh-py >/dev/null && docker rm -f lh-py-build >/dev/null' >/dev/null 2>&1
+LH_IO_URING_PROBE='import ctypes, mmap, os, struct
+l = ctypes.CDLL(None, use_errno=True)
+l.syscall.restype = ctypes.c_long
+params = ctypes.create_string_buffer(120)
+r = l.syscall(425, 1, params)
+e1 = ctypes.get_errno()
+uv = "na"
+if r >= 0:
+    sq_e, cq_e, _, _, _, feat = struct.unpack_from("<IIIIII", params.raw, 0)
+    sq_t, sq_a = struct.unpack_from("<I16xI", params.raw, 44)
+    cq_t, cq_c = struct.unpack_from("<I12xI", params.raw, 84)
+    sq_sz, cq_sz = sq_a + sq_e * 4, cq_c + cq_e * 16
+    single = bool(feat & 1)
+    sq_mm = mmap.mmap(r, max(sq_sz, cq_sz) if single else sq_sz, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=0)
+    cq_mm = sq_mm if single else mmap.mmap(r, cq_sz, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=0x08000000)
+    sqes_mm = mmap.mmap(r, sq_e * 64, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=0x10000000)
+    sqes_mm[0:64] = struct.pack("<BBHiQQII", 45, 0, 0, 40, 1, 0, 0, 0) + b"\x00" * 32
+    struct.pack_into("<I", sq_mm, sq_a, 0)
+    struct.pack_into("<I", sq_mm, sq_t, 1)
+    er = l.syscall(426, r, 1, 1, 1, 0, 0)
+    if er >= 0:
+        _, cres, _ = struct.unpack_from("<QiI", cq_mm, cq_c)
+        if cres >= 0:
+            os.close(cres)
+            uv = "open"
+        elif -cres in (97, 22, 95):
+            uv = "blocked"
+        else:
+            uv = f"err:{-cres}"
+    else:
+        uv = f"enter:{ctypes.get_errno()}"
+    sqes_mm.close()
+    if not single:
+        cq_mm.close()
+    sq_mm.close()
+    os.close(r)
+s = l.socket(40, 1, 0)
+e2 = ctypes.get_errno()
+if s >= 0:
+    os.close(s)
+rs = "ok" if r >= 0 else f"err:{e1}"
+ss = "open" if s >= 0 else f"err:{e2}"
+print(f"{rs}:{ss}:{uv}")'
+t seccomp-io-uring-default-linux "def=err:1:err:97:na unc=err:1:err:97:na" "def=\$(docker run --rm lh-py python3 -c '$LH_IO_URING_PROBE'); unc=\$(docker run --rm --security-opt seccomp=unconfined lh-py python3 -c '$LH_IO_URING_PROBE'); echo \"def=\$def unc=\$unc\""
+LH_OUTER_IO_URING=$($D exec "$N" python3 -c "$LH_IO_URING_PROBE" 2>&1)
+case "$LH_OUTER_IO_URING" in
+  ok:*:blocked)
+    t seccomp-io-uring-opt-in-linux "opt=ok:err:97:blocked lbl=ok:err:97:blocked" "opt=\$(docker run --rm --security-opt io_uring=allow lh-py python3 -c '$LH_IO_URING_PROBE'); lbl=\$(docker run --rm --label kiri.io_uring=true lh-py python3 -c '$LH_IO_URING_PROBE'); echo \"opt=\$opt lbl=\$lbl\""
+    ;;
+  ok:*:open|ok:*:err:*)
+    # Without AppArmor enforcement in a nested container on a kernel where
+    # IORING_OP_SOCKET(AF_VSOCK) does not return EAFNOSUPPORT/EINVAL/EOPNOTSUPP,
+    # kiri-init must fail closed instead of opening an AF_VSOCK bypass.
+    t seccomp-io-uring-opt-in-linux "opt=refused lbl=refused" "opt=\$(docker run --rm --security-opt io_uring=allow lh-py true 2>&1 | grep -q 'AF_VSOCK via io_uring' && echo refused || echo allowed); lbl=\$(docker run --rm --label kiri.io_uring=true lh-py true 2>&1 | grep -q 'AF_VSOCK via io_uring' && echo refused || echo allowed); echo \"opt=\$opt lbl=\$lbl\""
+    ;;
+  err:1:*|err:13:*|err:38:*)
+    echo "  SKIP seccomp-io-uring-opt-in-linux: outer container blocks io_uring ($LH_OUTER_IO_URING)"
+    ;;
+  *)
+    check seccomp-io-uring-opt-in-linux "outer probe ok:* or err:{1,13,38}:*" "$LH_OUTER_IO_URING"
+    ;;
+esac
+$D exec "$N" sh -c 'export DOCKER_HOST=unix:///root/.kiri/run/docker.sock; docker rmi lh-py >/dev/null 2>&1' >/dev/null 2>&1
+# Standalone `kiri raw run` defaults to bridged networking with host aliases
+# and -p TCP port forwarding, and cleans up its kirir* bridge on exit (#1238).
+# Runs in its own mount, network, and cgroup namespaces with a copied images.db
+# and read-only blobs so it never collides with the live daemon's redb lock or
+# sweeps its running containers.
+$D exec -i "$N" sh -c 'cat > /raw-run-bridge-net.sh' <<'SH'
+#!/bin/sh
+set -u
+run_inner() {
+  mount -t cgroup2 cgroup2 /sys/fs/cgroup || { echo "mount-cg2-fail"; exit 1; }
+  mount -t tmpfs t /run || { echo "mount-run-fail"; exit 1; }
+  mkdir -p /run/raw-store/blobs /run/raw-var/layers /run/raw-layers || { echo "mkdir-fail"; exit 1; }
+  cp /root/.local/share/kiri/images.db /run/raw-store/images.db || { echo "copy-db-fail"; exit 1; }
+  mount --bind /root/.local/share/kiri/blobs /run/raw-store/blobs || { echo "bind-blobs-fail"; exit 1; }
+  mount -o remount,bind,ro /run/raw-store/blobs || { echo "ro-blobs-fail"; exit 1; }
+  mount --bind /var/lib/kiri/layers /run/raw-layers || { echo "bind-layers-fail"; exit 1; }
+  mount --bind /run/raw-var /var/lib/kiri || { echo "bind-var-fail"; exit 1; }
+  mount --bind /run/raw-layers /var/lib/kiri/layers || { echo "mount-layers-fail"; exit 1; }
+  ip link set lo up || { echo "lo-up-fail"; exit 1; }
+  export KIRI_DATA_DIR=/run/raw-store
+
+  hosts=$(/opt/kiri/kiri raw run --rm alpine sh -c 'ip -4 addr show eth0 | grep -q inet && grep -q host.docker.internal /etc/hosts && echo ok || echo fail' 2>/run/raw-hosts.err)
+  [ -n "$hosts" ] || hosts="err:$(head -n 1 /run/raw-hosts.err)"
+
+  (/opt/kiri/kiri raw run --rm -p 127.0.0.1:18238:8080 alpine sh -c 'printf raw-pong | nc -w 10 -l -p 8080' >/dev/null 2>/run/raw-fwd.err) &
+  pid=$!
+  fwd=fail
+  for _ in $(seq 40); do
+    got=$(nc -w 1 127.0.0.1 18238 </dev/null 2>/dev/null || true)
+    if [ "$got" = raw-pong ]; then
+      fwd=raw-pong
+      break
+    fi
+    sleep 0.2
+  done
+  if [ "$fwd" = raw-pong ]; then
+    wait "$pid" >/dev/null 2>&1 || true
+  else
+    kill "$pid" >/dev/null 2>&1 || true
+    wait "$pid" >/dev/null 2>&1 || true
+    fwd="fail:$(head -n 1 /run/raw-fwd.err)"
+  fi
+
+  none=$(/opt/kiri/kiri raw run --rm --network none alpine sh -c 'ip link show eth0 >/dev/null 2>&1 && echo has-eth0 || echo ok' 2>/run/raw-none.err)
+  [ -n "$none" ] || none="err:$(head -n 1 /run/raw-none.err)"
+
+  left=$(ip -o link | grep -c ' kirir' || true)
+  echo "hosts=$hosts fwd=$fwd none=$none left=$left"
+}
+
+if [ "${1:-}" = "--inner" ]; then
+  run_inner
+  exit 0
+fi
+
+[ -f /sys/fs/cgroup/cgroup.procs ] || { echo "no-cgroup2-isolation"; exit 1; }
+cg=/sys/fs/cgroup/kiri-raw-test
+mkdir -p "$cg" || { echo "mkdir-cg-fail"; exit 1; }
+sh -c 'echo $$ > "$1/cgroup.procs" && exec unshare --cgroup --mount --propagation private --net --fork sh /raw-run-bridge-net.sh --inner' _ "$cg"
+rmdir "$cg/kiri-host" "$cg/kiri" "$cg" 2>/dev/null || true
+SH
+t raw-run-bridge-net "hosts=ok fwd=raw-pong none=ok left=0" "apk add -q util-linux util-linux-misc iproute2 >/dev/null 2>&1; sh /raw-run-bridge-net.sh; rm -f /raw-run-bridge-net.sh"
 t udp "10.9.8.7" "docker run -d --name dns -p 15354:53/udp alpine sh -c 'apk add -q dnsmasq >/dev/null 2>&1; dnsmasq -k --address=/kiri.test/10.9.8.7' >/dev/null; for i in \$(seq 40); do out=\$(nslookup -port=15354 kiri.test 127.0.0.1 2>/dev/null) && break; sleep 0.5; done; echo \"\$out\" | grep -o 10.9.8.7"
 t ipv6-network "true" "docker network create --ipv6 --subnet fd00:4c:1::/64 lh6 >/dev/null && docker network inspect lh6 -f '{{.EnableIPv6}}'"
 t ipv6-ping "1 packets received" "docker run -d --name v6a --network lh6 nginx:alpine >/dev/null; docker run --rm --network lh6 alpine ping -6 -c 1 -W 2 v6a"
@@ -218,6 +367,8 @@ t isolated-names "Welcome to nginx" "for i in \$(seq 30); do docker run --rm --n
 t isolated-cleanup "gone" "docker rm -f lh-isohost lh-isoweb >/dev/null; docker network rm lh-plain lh-iso >/dev/null && echo gone"
 # A build's --add-host host-gateway is the bridge gateway, as for docker run (not the Mac VM's 198.19.248.254).
 t build-host-gateway "GW-OK" "gw=\$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'); mkdir -p /bhg && printf 'FROM $KIRI_REG/alpine:3.21\\nRUN grep -w hgw /etc/hosts\\n' > /bhg/Dockerfile && DOCKER_BUILDKIT=0 docker build --no-cache --add-host hgw:host-gateway /bhg 2>&1 | grep -q \"\$gw\" && echo GW-OK"
+# Chunked POST /build?version=2 spools the full upload before 200 OK (#1653).
+t testcontainers-build-chunked-v2 "ok build-chunked-v2" "python3 /testcontainers-api.py /root/.kiri/run/docker.sock build-chunked-v2"
 # A privileged container must not touch the host's /dev. The kernel has one
 # devtmpfs, so mount it, put ptmx back as the device it should be, run a
 # privileged container and look again: once, ptmx became a link into the

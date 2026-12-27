@@ -138,6 +138,7 @@ fn kiri(o: &Opts, warmup: usize) -> io::Result<Vec<Duration>> {
             user: "",
             hostname: &id,
             flags: run_flags::REMOVE | run_flags::NET_NONE,
+            net: Default::default(),
         };
         let r = guest.run(&req, |_, _| {})?;
         if r.code != 0 {

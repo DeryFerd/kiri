@@ -2,8 +2,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="brand/logo/kiri-horizontal-dark.svg">
-    <img src="brand/logo/kiri-horizontal-light.svg" alt="Kiri" width="300">
+    <source media="(prefers-color-scheme: dark)" srcset="brand/logo/kiri-logo-on-dark.svg">
+    <img src="brand/logo/kiri-logo-on-light.svg" alt="Kiri" width="260">
   </picture>
 </p>
 
@@ -31,7 +31,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/kiri-window.png" alt="Kiri 窗口：容器按 Compose 项目分组，显示状态、端口、本地域名和大小" width="900">
+  <img src="docs/images/kiri-window.png" alt="Kiri 0.3.4 窗口：九个示例容器，显示状态、端口、本地域名和大小" width="900">
 </p>
 
 </div>
@@ -289,13 +289,14 @@ bench/suite.sh                            # 完整的 Linux 对比测试
 ## Kiri 工作原理
 
 ```
-docker CLI ─┐
-compose ────┼─ Docker Engine API ─► kiri daemon ── vsock ──► guest agent (PID 1)
-buildx ─────┤                         管理虚拟机              clone3 → 容器
-kiri UI ────┘
+kiri CLI ─────────┐
+kiri UI ──────────┼─ Docker Engine API ─► kiri daemon ── vsock ──► guest agent (PID 1)
+docker, compose ──┘                       管理虚拟机               clone3 → 容器
+                                               │
+                                          Kiri Forge (kiri build)
 ```
 
-虚拟机使用定制的 10 MB 内核，其 PID 1 是一个约 900 KB 的 Rust agent。该 agent 通过一次 `clone3` 进入命名空间和 cgroup 来启动容器。没有 runc、没有 shim、也没有 dockerd。更多细节见 [docs/development.md](docs/development.md#architecture)。
+虚拟机使用定制的 10 MB 内核，其 PID 1 是一个约 900 KB 的 Rust agent。该 agent 通过一次 `clone3` 进入命名空间和 cgroup 来启动容器。没有 runc、没有 shim、也没有 dockerd。`kiri build` 由守护进程通过 Kiri 自己的构建引擎 [Kiri Forge](https://github.com/libracoder/kiri-forge) 执行；Forge 不支持的构建，以及 `docker build` 和 `docker buildx build`，使用 BuildKit。更多细节见 [docs/development.md](docs/development.md#architecture)。
 
 ---
 

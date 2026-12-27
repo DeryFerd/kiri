@@ -81,6 +81,51 @@ t("only another computer sharing: the item still shows, purple", () => {
   eq([text(b), b.classList.contains("ext-only"), b.title], ["1 external", true, "1 shared, on paul-desktop"], "ext only");
   sh.items.set(1, web); list([WEB, FLOWER, API]); renderStatus();
 });
+t("folded sidebar: one count on Share's corner instead of the globes, clear of the icon", () => {
+  const hadAnim = document.body.classList.contains("anim");
+  document.body.classList.remove("anim");
+  setRail(true);
+  const b = document.querySelector('nav [data-view="share"]'), icon = b.querySelector("svg.i"), aside = document.querySelector("aside");
+  eq(Math.round(aside.getBoundingClientRect().width), 60, "rail settled at 60px");
+  eq([b.title, b.getAttribute("aria-label")], ["Share · 3 shared · 2 on this Mac, 1 on paul-desktop", "Share · 3 shared · 2 on this Mac, 1 on paul-desktop"], "hover and accessible name immediately on fold");
+  shNav();
+  eq([text(b.querySelector(".sh-count")), b.querySelector(".sh-count").className, b.querySelector(".sh-count").getAttribute("aria-hidden"), getComputedStyle(b.querySelector(".sh-globes")).display], ["3", "sh-count", "true", "none"], "green count, aria-hidden, no globes");
+  list([WEB, FLOWER, ...Array.from({ length: 120 }, (_, i) => ({ ...API, name: `x${i}-ab12cd`, label: `x${i}` }))]); shNav();
+  const checkBounds = (label) => {
+    const c = b.querySelector(".sh-count").getBoundingClientRect(), i = icon.getBoundingClientRect(), side = aside.getBoundingClientRect();
+    const over = Math.max(0, Math.min(c.right, i.right) - Math.max(c.left, i.left)) * Math.max(0, Math.min(c.bottom, i.bottom) - Math.max(c.top, i.top));
+    // Leave room for the 4px outer ring of `.sh-count.wait` inside aside's 1px border.
+    eq([over < i.width * i.height / 4, c.left - 4 >= side.left + 1, c.right + 4 <= side.right - 1], [true, true, true], label);
+    return { c, i };
+  };
+  eq(text(b.querySelector(".sh-count")), "99+", "capped");
+  const ltr = checkBounds("LTR: a corner of the icon at most, inside the settled 60px rail");
+  eq(ltr.c.right > ltr.i.right, true, "LTR: badge sits on the icon's right corner");
+  document.documentElement.dir = "rtl";
+  const rtl = checkBounds("RTL: a corner of the icon at most, inside the settled 60px rail");
+  eq(rtl.c.left < rtl.i.left, true, "RTL: badge mirrors to the icon's left corner");
+  // Also verify at 16px text size in both LTR and RTL.
+  const prevFs = prefs.fontSize;
+  prefs.fontSize = 16; applyPrefs();
+  checkBounds("RTL 16px: inside settled 60px rail with <=25% icon overlap");
+  document.documentElement.dir = "ltr";
+  checkBounds("LTR 16px: inside settled 60px rail with <=25% icon overlap");
+  prefs.fontSize = prevFs; applyPrefs();
+  const web = sh.items.get(1);
+  sh.items.set(1, { ...web, state: "starting" }); list([]); shNav();
+  eq([b.querySelector(".sh-count").className, getComputedStyle(b.querySelector(".sh-count")).opacity], ["sh-count wait", "1"], "starting only: yellow ring without fading text opacity");
+  sh.items.delete(1);
+  list([API]); shNav();
+  eq(b.querySelector(".sh-count").className, "sh-count ext", "only another computer: purple");
+  sh.items.set(1, web); list([WEB, FLOWER, API]); shNav();
+  prefs.lang = "ar"; relang();
+  eq(b.title.includes("this Mac"), false, "relang refreshes folded Share tooltip in new language");
+  prefs.lang = "en"; relang();
+  setRail(false); shNav();
+  eq([getComputedStyle(b.querySelector(".sh-count")).display, getComputedStyle(b.querySelector(".sh-globes")).display !== "none", b.hasAttribute("title"), b.hasAttribute("aria-label")], ["none", true, false, false], "open: the globes again");
+  if (hadAnim) document.body.classList.add("anim");
+  try { localStorage.removeItem("kiri.rail"); } catch {}
+});
 t("a container whose port kiri share already shares is green Live with the CLI tag", () => {
   show("containers");
   const cell = [...document.querySelectorAll("tr.row")].find((r) => r.querySelector(".link")?.textContent === "flower").querySelector("td.col-share");

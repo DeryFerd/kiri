@@ -14,6 +14,7 @@
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -354,6 +355,43 @@ pub(crate) fn catalog_bundle_ref(entry: &serde_json::Value, chip: &str) -> Resul
     Ok((file, text(entry, "sha256")))
 }
 
+/// How long a plugin download may go without a single byte arriving. A slow
+/// download that is still moving carries on, however long it takes.
+const DOWNLOAD_STALL: Duration = Duration::from_secs(30);
+
+/// The longest a whole plugin download may take, so a server that sends a byte
+/// now and then can't hold it open for good. 32 MB at about 20 KB/s.
+pub const DOWNLOAD_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+fn download_agent(stall: Duration) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .tls_config(kiri_image::tls_config(&kiri_image::roots::trusted()))
+        .timeout_global(Some(DOWNLOAD_LIMIT))
+        .timeout_resolve(Some(stall))
+        .timeout_connect(Some(stall))
+        .max_redirects(3)
+        .build();
+    kiri_image::agent_from_config_with(config, stall)
+}
+
+/// Fetch `url`, refusing more than [`MAX_KPKG_COMPRESSED_BYTES`].
+fn fetch_bundle(agent: &ureq::Agent, plugin_id: &str, url: &str) -> Result<Vec<u8>, String> {
+    let mut resp = agent
+        .get(url)
+        .call()
+        .map_err(|e| format!("failed to download {plugin_id} bundle: {e}"))?;
+    let mut bytes = Vec::new();
+    resp.body_mut()
+        .as_reader()
+        .take(MAX_KPKG_COMPRESSED_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to download {plugin_id} bundle: {e}"))?;
+    if bytes.len() as u64 > MAX_KPKG_COMPRESSED_BYTES {
+        return Err(format!("{plugin_id} bundle exceeds maximum size limit"));
+    }
+    Ok(bytes)
+}
+
 /// Download a `.kpkg` bundle by plugin id from the verified official directory,
 /// verifying its size and expected SHA-256 (when listed), and return the raw bytes.
 pub fn download_catalog_bundle_bytes(plugin_id: &str) -> Result<Vec<u8>, String> {
@@ -372,27 +410,7 @@ pub fn download_catalog_bundle_bytes(plugin_id: &str) -> Result<Vec<u8>, String>
     let (raw_bundle, want_sha) = catalog_bundle_ref(entry, host_chip()).map_err(|e| format!("plugin \"{plugin_id}\" {e}"))?;
     let url = resolve_catalog_bundle_url(&raw_bundle)?;
 
-    let tls = kiri_image::tls_config(&kiri_image::roots::trusted());
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .tls_config(tls)
-        .timeout_global(Some(std::time::Duration::from_secs(30)))
-        .max_redirects(3)
-        .build()
-        .into();
-
-    let mut resp = agent
-        .get(&url)
-        .call()
-        .map_err(|e| format!("failed to download {plugin_id} bundle: {e}"))?;
-    let mut bytes = Vec::new();
-    resp.body_mut()
-        .as_reader()
-        .take(MAX_KPKG_COMPRESSED_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("failed to read {plugin_id} bundle: {e}"))?;
-    if bytes.len() as u64 > MAX_KPKG_COMPRESSED_BYTES {
-        return Err(format!("{plugin_id} bundle exceeds maximum size limit"));
-    }
+    let bytes = fetch_bundle(&download_agent(DOWNLOAD_STALL), plugin_id, &url)?;
     if let Some(want) = want_sha.as_deref() {
         use sha2::{Digest as _, Sha256};
         let mut h = Sha256::new();
@@ -730,6 +748,47 @@ fn from_hex(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serves `chunks` to one caller with `gap` before each, says there are
+    /// `extra` more bytes than it sends, then keeps the connection open for `hold`.
+    fn trickle(chunks: &'static [&'static [u8]], gap: Duration, extra: usize, hold: Duration) -> String {
+        use std::io::Write as _;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/p.kpkg", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut head = [0u8; 4096];
+            let _ = s.read(&mut head);
+            let len = chunks.iter().map(|c| c.len()).sum::<usize>() + extra;
+            write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n").unwrap();
+            for c in chunks {
+                std::thread::sleep(gap);
+                if s.write_all(c).is_err() {
+                    return;
+                }
+            }
+            std::thread::sleep(hold);
+        });
+        url
+    }
+
+    #[test]
+    fn a_slow_plugin_download_finishes_and_a_silent_one_stops() {
+        let stall = Duration::from_millis(1000);
+        // Slower than the stall limit as a whole, but something keeps arriving.
+        let url = trickle(&[b"aa", b"bb", b"cc", b"dd", b"ee", b"ff"], Duration::from_millis(300), 0, Duration::ZERO);
+        let t0 = std::time::Instant::now();
+        assert_eq!(fetch_bundle(&download_agent(stall), "slow", &url).unwrap(), b"aabbccddeeff");
+        assert!(t0.elapsed() > stall, "the download must outlast the stall limit to prove anything");
+
+        // Starts, then nothing more arrives.
+        let url = trickle(&[b"aa"], Duration::ZERO, 10, Duration::from_secs(20));
+        let t0 = std::time::Instant::now();
+        let e = fetch_bundle(&download_agent(stall), "silent", &url).unwrap_err();
+        assert!(t0.elapsed() < Duration::from_secs(10), "took {:?}", t0.elapsed());
+        // The window reads "download" as a connection problem and offers Try again.
+        assert!(e.contains("failed to download silent bundle"), "{e}");
+    }
 
     #[test]
     fn catalog_bundle_is_picked_for_this_chip() {

@@ -39,6 +39,10 @@ impl VirtioDevice for VirtioNet {
         2
     }
 
+    fn reset(&mut self) {
+        self.host.reset();
+    }
+
     fn read_config(&self, offset: u64, size: usize) -> u64 {
         let mut cfg = [0u8; 8];
         cfg[0..6].copy_from_slice(&self.mac);
@@ -68,17 +72,8 @@ impl VirtioDevice for VirtioNet {
                     buf.extend_from_slice(&[0u8; NET_HDR_LEN]);
                     buf.extend_from_slice(&frame);
 
-                    let mut off = 0usize;
-                    for d in chain {
-                        if off >= buf.len() {
-                            break;
-                        }
-                        let cap = (d.len as usize).min(buf.len() - off);
-                        if mem.write_bytes(d.addr, &buf[off..off + cap]).is_ok() {
-                            off += cap;
-                        }
-                    }
-                    q.push_used(mem, head, off as u32);
+                    let (written, _) = super::virtio::write_chain_checked(&chain, mem, &buf);
+                    q.push_used(mem, head, written);
                     signaled = true;
                 }
                 if signaled {

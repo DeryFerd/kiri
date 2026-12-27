@@ -1,91 +1,119 @@
 # How Kiri releases are built
 
-Kiri's source is all here. Releases are built from it by a private
-repository that holds only the build workflows. This page says what
-that repository does, what it doesn't, and how you can check what you
-download.
+Kiri releases are built from the source in this repository. A private release repository
+contains the build workflows and upload scripts, but no Kiri source code. This page
+describes the build process and how to verify a download.
 
-## Why the builds aren't public
+## Why release builds are private
 
-The release builds need our signing keys: Apple's Developer ID for the Mac,
-our Windows signing certificate, and the token that uploads to
-download.runkiri.com. Public CI runs code from anyone who opens a pull
-request, so machines that hold those keys can't be public CI runners. VS Code,
-IntelliJ and Chrome are built the same way: open source, released from the
-maker's own build machines.
+Release builds need credentials: an Apple Developer ID, and the token that uploads to
+download.runkiri.com. Public CI runs code from any pull request, so machines that hold these
+credentials do not run public jobs.
 
-## What a release is
+## Release process
 
-1. A version is tagged here as `vX.Y.Z`, signed by the maintainer.
-2. The private release repository checks out **this
-   repository at that tag**, with a read-only key. It has no source of its
-   own. The one change it makes is the version line in `Cargo.toml`, set
-   from the tag.
-3. It runs the scripts in this repository, the same ones anyone can read and
-   run:
-   - Mac: `cargo xtask guest`, `cargo xtask release` and `cargo xtask dmg`
-     (the VM's guest, the signed app, the disk image; all in `xtask/`), then
-     `python3 scripts/release-gate-mac.py target/Kiri.app` on Apple silicon
-     hardware (checks the bundled guest assets, initramfs repair and resize
-     tools, ext4 template superblock, and code signature, boots the packaged
-     app in an isolated `/tmp` sandbox to run `tests/disk-grow.py`, and writes
-     a JSON pass receipt), followed by Apple's notarisation (`xcrun notarytool`)
-   - Windows: `cargo xtask msi` (the installer, from `installer/windows`),
-     built on GitHub's own Windows runners by
-     `.github/workflows/release-windows.yml` in this repository and signed
-     there through SignPath (see "Where it runs")
-   - Linux: `scripts/ci/linux-build.sh` (all `.deb`, `.rpm`, and AppImage + `.zsync` assets),
-     then `packaging/linux/test-host.sh`, which installs them on Ubuntu and
-     Fedora and runs containers through them. A build that doesn't install
-     and run isn't released.
-4. The files are uploaded to download.runkiri.com, and the version goes
-   live (update feeds, website) only once the Mac, Windows and Linux builds
-   are all up. The upload scripts stay private, since they hold our
-   storage and signing setup; they upload and check files, nothing else.
+1. A maintainer tags a version in this repository as `vX.Y.Z` and signs the tag.
+2. The private release repository checks out this repository at that tag with a read-only
+   key. It makes one change: it sets the version in `Cargo.toml` from the tag.
+3. It runs the build scripts from this repository:
 
-The Rust dependencies come from this repository's `Cargo.lock`. The docker CLI, Compose and buildx are downloaded
-at versions and SHA-256s pinned in `packaging/`.
+   | Platform | Build | Checks before release |
+   |----------|-------|-----------------------|
+   | macOS | `cargo xtask guest`, `cargo xtask release`, `cargo xtask dmg` | `scripts/release-gate-mac.py`, then Apple notarization |
+   | Linux | `scripts/ci/linux-build.sh`: `.deb`, `.rpm`, and AppImage with `.zsync` | `packaging/linux/test-host.sh` |
+   | Windows | `cargo xtask msi`, run by [release-windows.yml](.github/workflows/release-windows.yml) in this repository | See [Windows installer](#windows-installer) |
 
-## Where it runs
+4. The files are uploaded to download.runkiri.com. The update feeds and website change only
+   after the macOS, Linux and Windows files are all available.
 
-On dedicated build machines that we control. They never run jobs from this
-public repository.
+The upload scripts are private because they contain storage and signing configuration. They
+only upload and check files.
 
-The Windows installer is the exception. SignPath Foundation, which provides
-its signing certificate, signs only what GitHub's own machines built from
-this repository, so `.github/workflows/release-windows.yml` builds it here
-from the release tag and sends it to SignPath. Each release's signing is
-approved by a maintainer in SignPath, and the workflow holds no signing key:
-the key stays with SignPath. That approval can take longer than a GitHub job
-may run, so the release run only submits the request. Once it's approved, a
-maintainer runs `.github/workflows/release-windows-collect.yml` on the same
-tag, which downloads the signed installer and its update feed entry. The
-private release repository then takes them from that run and uploads them
-with the Mac and Linux builds.
+### macOS release gate
 
-## Checking what you download
+`python3 scripts/release-gate-mac.py target/Kiri.app` runs on Apple silicon hardware. It:
 
-- **Mac:** `Kiri.app` is signed with our Developer ID and notarized by Apple.
-  Check it with `codesign --verify --deep --strict -v /Applications/Kiri.app`
-  and `spctl -a -vv /Applications/Kiri.app`.
-- **Linux:** every release has `SHA256SUMS-linux` next to its packages.
-  Check with `sha256sum -c --ignore-missing SHA256SUMS-linux`.
-- **Windows:** Authenticode signing through SignPath Foundation is being set
-  up. Until it's in place the installer is unsigned, and Windows SmartScreen
-  asks before running it.
-- **Updates:** Kiri checks every update's SHA-256 against the release feed
-  before installing it. On the Mac it also checks that the new app is signed
-  by the same Developer ID team as the running one, not just signed by
-  someone.
+- checks the bundled guest assets, the repair and resize tools in the initramfs, the ext4
+  template superblock and the code signature
+- starts the packaged app in an isolated folder under `/tmp` and runs `tests/disk-grow.py`
+- writes a JSON receipt when all checks pass
 
-## Building it yourself
+The app is then notarized with `xcrun notarytool`.
 
-Everything that builds a release is in `xtask/`, `scripts/` and `packaging/`, so you can build
-the same tag yourself (see `CONTRIBUTING.md`). Builds aren't byte-for-byte
-reproducible yet, so your files won't match ours bit for bit. Making the Linux
-packages reproducible is planned.
+### Linux package test
 
-## Reporting a problem
+`packaging/linux/test-host.sh` installs the packages on Ubuntu and Fedora and runs
+containers with them. A build that fails to install or run is not released.
 
-If a download doesn't match its checksum or signature, or you think a release
-was tampered with, please report it privately as `SECURITY.md` describes.
+### Dependencies
+
+Rust dependencies are locked in `Cargo.lock`. The Docker CLI, Compose, buildx and
+`kiri-forge` are downloaded at the versions and SHA-256 checksums pinned in
+`crates/kiri/src/cli_pins.rs`.
+
+## Build machines
+
+macOS and Linux releases are built on dedicated machines that the maintainers control. These
+machines never run jobs from this public repository.
+
+### Windows installer
+
+The Windows installer is built in this repository on GitHub-hosted runners. SignPath
+Foundation, which provides the signing certificate, signs only files built that way.
+
+1. [release-windows.yml](.github/workflows/release-windows.yml) builds the installer from the
+   release tag and submits a signing request to SignPath. The signing key stays with
+   SignPath.
+2. A maintainer approves the request in SignPath. Approval can take longer than a GitHub job
+   may run, so the first workflow does not wait for it.
+3. A maintainer runs
+   [release-windows-collect.yml](.github/workflows/release-windows-collect.yml) on the same
+   tag. It downloads the signed installer and its update feed entry.
+4. The private release repository uploads both files with the macOS and Linux builds.
+
+## Verify a download
+
+### macOS
+
+`Kiri.app` is signed with a Developer ID and notarized by Apple:
+
+```sh
+codesign --verify --deep --strict -v /Applications/Kiri.app
+spctl -a -vv /Applications/Kiri.app
+```
+
+### Linux
+
+Each release includes `SHA256SUMS-linux` next to its packages:
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS-linux
+```
+
+### Windows
+
+Authenticode signing through SignPath Foundation is being set up. Until it is in place, the
+installer is unsigned and Windows SmartScreen shows a warning before it runs.
+
+### Updates
+
+Kiri checks the SHA-256 of each update against the release feed before installing it. On
+macOS, it also requires the new app to be signed by the same Developer ID team as the running
+app.
+
+On Linux, Kiri does not update itself. `kiri update --check` reports whether a new version is
+available. Packages update through the system's package manager, and the AppImage through
+zsync.
+
+## Build a release yourself
+
+The build code is in `xtask/`, `scripts/` and `packaging/`, so you can build any tag. See
+[docs/development.md](docs/development.md).
+
+Builds are not yet byte-for-byte reproducible, so your files will differ from the published
+ones. Reproducible Linux packages are planned.
+
+## Report a problem
+
+If a download does not match its checksum or signature, or you suspect that a release was
+modified, report it privately as described in [SECURITY.md](SECURITY.md).
