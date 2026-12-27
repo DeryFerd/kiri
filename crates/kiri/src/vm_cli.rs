@@ -161,7 +161,12 @@ fn format_status(
     path: &Path,
     info: Option<&Value>,
 ) -> String {
-    let (configured_vmm, env_vmm, hvf_supported) = vmm;
+    let (configured_vmm, shell_env_vmm, hvf_supported) = vmm;
+    let env_vmm = if let Some(info) = info {
+        info["KiriVmBackendEnv"].as_str().and_then(engine::parse_vmm_setting)
+    } else {
+        shell_env_vmm
+    };
     let raw_vmm = env_vmm.or(configured_vmm);
     let effective_nested = env_nested.or(configured_nested).unwrap_or(false);
     let active_nested = effective_nested && nested_supported;
@@ -866,6 +871,33 @@ mod tests {
             Some(&json!({"KiriVmAwake": true, "KiriVmBackend": "vz", "KiriVmBackendEnv": "vz", "KiriVmUplink": {"mode": "dhcp"}})),
         );
         assert!(!daemon_env_vz.contains("restart Kiri"), "{daemon_env_vz}");
+
+        // When KIRI_VMM=vz is set only in the caller's shell (not in the running
+        // daemon), status must follow the daemon's environment and still show
+        // the fast-cores restart hint instead of falsely predicting a backend switch.
+        let shell_only_vmm_env = format_status(
+            (Some("auto"), Some("vz"), true),
+            None,
+            None,
+            (None, None),
+            None,
+            None,
+            true,
+            reason,
+            (Some(false), None),
+            path,
+            Some(&json!({
+                "KiriVmAwake": true,
+                "KiriVmBackend": "hvf",
+                "KiriVmUplink": {"mode": "dhcp", "nat": "userspace"},
+                "KiriFastCores": true
+            })),
+        );
+        assert!(shell_only_vmm_env.contains("VM backend: hvf (auto)\n"), "{shell_only_vmm_env}");
+        assert!(
+            shell_only_vmm_env.contains("restart Kiri to apply fast cores off"),
+            "{shell_only_vmm_env}"
+        );
 
         let env_auto = format_status((Some("vz"), Some("auto"), true), None, None, (None, None), None, None, true, reason, (None, None), path, None);
         assert!(env_auto.contains("VM backend: hvf (auto, set by KIRI_VMM)\n"), "{env_auto}");

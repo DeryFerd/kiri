@@ -14,10 +14,12 @@ import io
 import json
 import os
 import re
+import select
 import socket
 import sys
 import tarfile
 import time
+from datetime import datetime, timezone
 
 SOCK = sys.argv[1]
 IMAGE = "alpine:latest"
@@ -463,10 +465,122 @@ def check_buildx_bootstrap(rounds=20):
     return f"copy then start on one connection, {rounds} of {rounds}"
 
 
+def check_inspect_and_events():
+    # Container inspect must round-trip PublishAllPorts and ExtraHosts (with
+    # both `:` and `=` separators and `host-gateway`), and GET /events must
+    # accept RFC 3339 since/until timestamps and reject invalid ones.
+    c = Conn()
+    suffix = f"{os.getpid()}-{int(time.time() * 1000)}"
+    name = f"tc-api-inspect-events-{suffix}"
+    before = datetime.fromtimestamp(time.time() - 2, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cid = fresh(
+        c,
+        name,
+        ["true"],
+        ExposedPorts={"80/tcp": {}},
+        HostConfig={
+            "PublishAllPorts": True,
+            "ExtraHosts": [
+                "host.docker.internal:host-gateway",
+                "host.testcontainers.internal=198.19.248.254",
+                "tc.alias:10.0.0.9",
+            ],
+        },
+    )
+    try:
+        status, _, data = c.request("GET", f"/containers/{cid}/json")
+        assert status == 200, f"inspect {status} {data[:200]!r}"
+        hc = json.loads(data)["HostConfig"]
+        assert hc.get("PublishAllPorts") is True, f"PublishAllPorts={hc.get('PublishAllPorts')!r}"
+        hosts = hc.get("ExtraHosts") or []
+        assert "host.docker.internal:host-gateway" in hosts, f"ExtraHosts={hosts!r}"
+        assert "host.testcontainers.internal:198.19.248.254" in hosts, f"ExtraHosts={hosts!r}"
+        assert "tc.alias:10.0.0.9" in hosts, f"ExtraHosts={hosts!r}"
+        after = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        status, _, ev = c.request("GET", f"/events?since={before}&until={after}")
+        assert status == 200, f"events {status} {ev[:200]!r}"
+        events = [json.loads(line) for line in ev.decode().splitlines() if line.strip()]
+        assert any(e.get("id") == cid and e.get("Action") == "create" for e in events), f"create event missing in {events[:5]!r}"
+        status, _, bad = c.request("GET", "/events?until=not-a-timestamp")
+        assert status == 400, f"bad until expected 400, got {status} {bad[:200]!r}"
+    finally:
+        c.request("DELETE", f"/containers/{cid}?force=1")
+    return "PublishAllPorts, ExtraHosts, and RFC3339 /events round-trip"
+
+
+def check_build_chunked_v2():
+    # testcontainers-go uploads a chunked tar to POST /build and aborts if the
+    # server writes HTTP 200 OK before reading the full request body;
+    # testcontainers-node sends version=2 without a BuildKit /session.
+    suffix = f"{os.getpid()}-{int(time.time() * 1000)}"
+    base_repo = f"tc-api-base-{suffix}"
+    built_tag = f"tc-api-build-{suffix}:1"
+
+    # Unsupported BuildKit v2 parameters (such as outputs) must fail clearly
+    # with 400 (uses its own connection because error responses close it).
+    c_err = Conn(timeout=30)
+    try:
+        status, _, data = c_err.request("POST", "/build?version=2&outputs=%5B%5D", b"", "application/x-tar")
+        assert status == 400, f"version=2&outputs expected 400, got {status} {data[:200]!r}"
+    finally:
+        c_err.s.close()
+
+    c = Conn(timeout=180)
+    # Tag local alpine so BuildKit resolves the base image from Kiri's local mirror.
+    tagged = False
+    try:
+        status, _, data = c.request("POST", f"/images/{IMAGE}/tag?repo={base_repo}&tag=1")
+        assert status == 201, f"tag {status} {data[:200]!r}"
+        tagged = True
+
+        buf = io.BytesIO()
+        df = f'FROM {base_repo}:1\nCMD ["true"]\n'.encode()
+        with tarfile.open(fileobj=buf, mode="w") as tar:
+            info = tarfile.TarInfo("Dockerfile")
+            info.size = len(df)
+            tar.addfile(info, io.BytesIO(df))
+        payload = buf.getvalue()
+        mid = len(payload) // 2
+
+        head = (
+            f"POST /v1.32/build?version=2&session=tc-sess-{suffix}&t={built_tag} HTTP/1.1\r\n"
+            "Host: localhost:2375\r\n"
+            "Content-Type: application/x-tar\r\n"
+            "Transfer-Encoding: chunked\r\n\r\n"
+        ).encode()
+        chunk1 = b"%x\r\n%s\r\n" % (mid, payload[:mid])
+        chunk2 = b"%x\r\n%s\r\n0\r\n\r\n" % (len(payload) - mid, payload[mid:])
+        c.s.sendall(head + chunk1)
+        ready, _, _ = select.select([c.s], [], [], 0.2)
+        assert not ready, "server wrote response headers before chunked tar upload finished"
+        c.s.sendall(chunk2)
+
+        status, headers = c.head()
+        assert status == 200, f"build {status}"
+        if headers.get("transfer-encoding") == "chunked":
+            body = b"".join(c.chunks())
+        else:
+            body = c.take(int(headers.get("content-length", "0")))
+        text = body.decode(errors="replace")
+        assert "Successfully built" in text and '"error"' not in text, f"build output: {text[-400:]!r}"
+        # Keep-alive must still work on the same connection after a spooled build.
+        status, _, ping = c.request("GET", "/_ping")
+        assert status == 200 and ping == b"OK", f"post-build ping {status} {ping!r}"
+    finally:
+        c.s.close()
+        cleanup = Conn()
+        cleanup.request("DELETE", f"/images/{built_tag}?force=1")
+        if tagged:
+            cleanup.request("DELETE", f"/images/{base_repo}:1?force=1")
+        cleanup.s.close()
+    return "chunked version=2 build spooled before 200 OK and kept connection alive"
+
+
 CHECKS = {
     "version": check_version, "cmd": check_cmd, "keepalive": check_keepalive, "close": check_close,
     "follow": check_follow, "follow-created": check_follow_created, "timestamps": check_timestamps,
     "exec": check_exec, "endpoints": check_endpoints, "copy-after-start": check_copy_after_start,
+    "inspect-events": check_inspect_and_events, "build-chunked-v2": check_build_chunked_v2,
     "buildx-bootstrap": check_buildx_bootstrap,
 }
 

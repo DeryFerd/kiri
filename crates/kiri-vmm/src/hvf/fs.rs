@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use crate::Share;
 
 use super::mem::GuestMemory;
-use super::virtio::{ConcurrentVirtioDevice, Desc, VIRTIO_F_VERSION_1, VRING_DESC_F_WRITE, VirtQueue, VirtioDevice};
+use super::virtio::{ConcurrentVirtioDevice, Desc, VIRTIO_F_VERSION_1, VirtQueue, VirtioDevice};
 
 const FUSE_KERNEL_VERSION: u32 = 7;
 const FUSE_KERNEL_MINOR_VERSION: u32 = 31;
@@ -1927,7 +1927,7 @@ impl VirtioFs {
                         }
                     }
                     if valid & FATTR_MODE != 0 {
-                        let rc = unsafe { libc::fchmod(raw, (mode & 0o7777) as libc::mode_t) };
+                        let rc = unsafe { libc::fchmod(raw, (mode & 0o1777) as libc::mode_t) };
                         if rc != 0 {
                             return Err(macos_to_linux_errno(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)));
                         }
@@ -1967,7 +1967,7 @@ impl VirtioFs {
                     let leaf_cs = CString::new(leaf.as_bytes()).map_err(|_| LINUX_EINVAL)?;
                     if valid & FATTR_MODE != 0 {
                         let rc = unsafe {
-                            libc::fchmodat(pfd.as_raw_fd(), leaf_cs.as_ptr(), (mode & 0o7777) as libc::mode_t, libc::AT_SYMLINK_NOFOLLOW)
+                            libc::fchmodat(pfd.as_raw_fd(), leaf_cs.as_ptr(), (mode & 0o1777) as libc::mode_t, libc::AT_SYMLINK_NOFOLLOW)
                         };
                         if rc != 0 {
                             return Err(macos_to_linux_errno(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)));
@@ -2076,7 +2076,7 @@ impl VirtioFs {
                     parent_rel.join(name)
                 };
                 let leaf_cs = CString::new(name.as_bytes()).map_err(|_| LINUX_EINVAL)?;
-                let effective = (mode & !umask) & 0o7777;
+                let effective = (mode & !umask) & 0o1777;
                 if unsafe { libc::mkdirat(pfd.as_raw_fd(), leaf_cs.as_ptr(), effective as libc::mode_t) } != 0 {
                     return Err(macos_to_linux_errno(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)));
                 }
@@ -2122,15 +2122,13 @@ impl VirtioFs {
                     parent_rel.join(name)
                 };
                 let leaf_cs = CString::new(name.as_bytes()).map_err(|_| LINUX_EINVAL)?;
-                let effective = (mode & !umask) & 0o7777;
+                let effective = (mode & !umask) & 0o1777;
                 let ftype = mode & u32::from(libc::S_IFMT);
                 if ftype == u32::from(libc::S_IFIFO) {
-                    let rc = if let Some(mkfifoat) = mkfifoat_fn() {
-                        unsafe { mkfifoat(pfd.as_raw_fd(), leaf_cs.as_ptr(), effective as libc::mode_t) }
-                    } else {
-                        let full_cs = cstr_path(&self.roots[root_idx].dir.join(&child_rel))?;
-                        unsafe { libc::mkfifo(full_cs.as_ptr(), effective as libc::mode_t) }
+                    let Some(mkfifoat) = mkfifoat_fn() else {
+                        return Err(LINUX_ENOSYS);
                     };
+                    let rc = unsafe { mkfifoat(pfd.as_raw_fd(), leaf_cs.as_ptr(), effective as libc::mode_t) };
                     if rc != 0 {
                         return Err(macos_to_linux_errno(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)));
                     }
@@ -2608,7 +2606,7 @@ impl VirtioFs {
                 let writable = (base_flags & libc::O_ACCMODE) != libc::O_RDONLY;
                 let append = (flags & LINUX_O_APPEND) != 0;
                 let mflags = base_flags | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
-                let effective = (mode & !umask) & 0o7777;
+                let effective = (mode & !umask) & 0o1777;
                 let fd = unsafe { libc::openat(pfd.as_raw_fd(), leaf_cs.as_ptr(), mflags, effective as libc::c_uint) };
                 if fd < 0 {
                     return Err(macos_to_linux_errno(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)));
@@ -3154,17 +3152,13 @@ impl VirtioFs {
                 };
                 let raw = fd.as_raw_fd();
                 if mode == 0 {
-                    let st = fstat_fd(raw)?;
-                    if end_off > st.st_size && unsafe { libc::ftruncate(raw, end_off) } != 0 {
-                        return Err(macos_to_linux_errno(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)));
-                    }
-                    if let Ok(after) = fstat_fd(raw) {
-                        let mut guard = self.state();
-                        if guard.epoch == req_epoch {
-                            guard.refresh_host_key(of_nodeid, &after);
-                        }
-                    }
-                    return Ok(());
+                    // Do not fake mode-0 fallocate via fstat + ftruncate:
+                    // ftruncate races with concurrent host appends and does
+                    // not reserve physical blocks on Darwin. Return EOPNOTSUPP
+                    // so Linux callers (including posix_fallocate) fall back
+                    // cleanly, matching Virtualization.framework VirtioFS.
+                    let _ = (raw, of_nodeid, end_off);
+                    return Err(LINUX_EOPNOTSUPP);
                 }
                 if mode == (LINUX_FALLOC_FL_PUNCH_HOLE | LINUX_FALLOC_FL_KEEP_SIZE) {
                     let st = fstat_fd(raw)?;
@@ -3539,20 +3533,10 @@ impl VirtioDevice for VirtioFs {
         let mut signaled = false;
         while let Some(head) = q.pop_avail(mem) {
             let chain = q.collect_chain(mem, head);
-            let mut written = 0u32;
-            if let Some(reply) = self.execute_chain(queue_idx, &chain, mem, epoch) {
-                let mut off = 0usize;
-                for d in chain.iter().filter(|d| d.flags & VRING_DESC_F_WRITE != 0) {
-                    if off >= reply.len() {
-                        break;
-                    }
-                    let cap = (d.len as usize).min(reply.len() - off);
-                    if mem.write_bytes(d.addr, &reply[off..off + cap]).is_ok() {
-                        off += cap;
-                        written = written.saturating_add(cap as u32);
-                    }
-                }
-            }
+            let written = self
+                .execute_chain(queue_idx, &chain, mem, epoch)
+                .map(|reply| super::virtio::write_chain_checked(&chain, mem, &reply).0)
+                .unwrap_or(0);
             q.push_used(mem, head, written);
             signaled = true;
         }
@@ -5064,6 +5048,64 @@ mod tests {
             let child_alias = fs.state().inodes.get(child_ino).unwrap().primary_alias().unwrap().1.clone();
             assert_eq!(child_alias, parent_alias.join(name));
         }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn virtio_fs_fallocate_mode0_returns_eopnotsupp_and_modes_strip_suid_sgid() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("kiri-hvf-fs-hardening-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("grow.txt"), b"0123456789abcdef").unwrap();
+
+        let fs = VirtioFs::new(Share {
+            tag: "kiri-mac".to_owned(),
+            dirs: vec![ShareDir { name: "proj".to_owned(), dir: base.clone() }],
+        });
+        let init = fs.handle_fuse(&make_hdr(FUSE_INIT, 1, 0, &[7, 0, 0, 0, 31, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])).unwrap();
+        assert_eq!(i32::from_le_bytes(init[4..8].try_into().unwrap()), 0);
+
+        let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 2, 1, b"proj\0")).unwrap();
+        let proj_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+
+        // 1. FUSE_FALLOCATE mode 0 returns EOPNOTSUPP and never truncates host data.
+        let rep = fs.handle_fuse(&make_hdr(FUSE_LOOKUP, 3, proj_ino, b"grow.txt\0")).unwrap();
+        let grow_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        let rep = fs.handle_fuse(&make_hdr(FUSE_OPEN, 4, grow_ino, &2u32.to_le_bytes())).unwrap();
+        let gfh = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        let mut fbody = Vec::new();
+        fbody.extend_from_slice(&gfh.to_le_bytes());
+        fbody.extend_from_slice(&0u64.to_le_bytes());
+        fbody.extend_from_slice(&4u64.to_le_bytes());
+        fbody.extend_from_slice(&0u32.to_le_bytes()); // mode 0
+        fbody.extend_from_slice(&0u32.to_le_bytes());
+        let rep = fs.handle_fuse(&make_hdr(FUSE_FALLOCATE, 5, grow_ino, &fbody)).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), -LINUX_EOPNOTSUPP);
+        assert_eq!(std::fs::read(base.join("grow.txt")).unwrap(), b"0123456789abcdef");
+
+        // 2. FUSE_CREATE and FUSE_SETATTR strip S_ISUID (0o4000) and S_ISGID (0o2000).
+        let mut cbody = Vec::new();
+        cbody.extend_from_slice(&2u32.to_le_bytes()); // flags
+        cbody.extend_from_slice(&0o6755u32.to_le_bytes()); // mode with suid + sgid
+        cbody.extend_from_slice(&0u32.to_le_bytes()); // umask
+        cbody.extend_from_slice(&0u32.to_le_bytes()); // open_flags
+        cbody.extend_from_slice(b"suid.bin\0");
+        let rep = fs.handle_fuse(&make_hdr(FUSE_CREATE, 6, proj_ino, &cbody)).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        let suid_ino = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        let mode = std::fs::metadata(base.join("suid.bin")).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode & 0o6000, 0, "FUSE_CREATE must strip S_ISUID/S_ISGID: {mode:#o}");
+
+        let mut sbody = vec![0u8; 88];
+        sbody[0..4].copy_from_slice(&FATTR_MODE.to_le_bytes());
+        sbody[64..68].copy_from_slice(&0o7755u32.to_le_bytes());
+        let rep = fs.handle_fuse(&make_hdr(FUSE_SETATTR, 7, suid_ino, &sbody)).unwrap();
+        assert_eq!(i32::from_le_bytes(rep[4..8].try_into().unwrap()), 0);
+        let mode2 = std::fs::metadata(base.join("suid.bin")).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode2 & 0o6000, 0, "FUSE_SETATTR must strip S_ISUID/S_ISGID: {mode2:#o}");
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -1,348 +1,766 @@
 # Features
 
-What Kiri supports today, through the `kiri` Docker context.
+Reference for the features, settings and known issues of Kiri on `main`.
+
+The latest release is 0.3.4. Items marked **(unreleased)** are merged on `main`
+but are not part of 0.3.4.
+
+## Contents
+
+- [Platforms](#platforms)
+- [Containers](#containers)
+- [Resource limits and isolation](#resource-limits-and-isolation)
+- [macOS VM backends](#macos-vm-backends)
+- [Networking](#networking)
+- [Local domains](#local-domains)
+- [Storage](#storage)
+- [macOS bind mounts](#macos-bind-mounts)
+- [Images and registries](#images-and-registries)
+- [Proxy](#proxy)
+- [Builds](#builds)
+- [Vulnerability scanning](#vulnerability-scanning)
+- [Compose](#compose)
+- [Kubernetes](#kubernetes)
+- [Linux machines](#linux-machines)
+- [GPU passthrough (beta)](#gpu-passthrough-beta)
+- [USB devices (beta)](#usb-devices-beta)
+- [Persistent state](#persistent-state)
+- [Desktop application](#desktop-application)
+- [Host integration](#host-integration)
+- [Releases and updates](#releases-and-updates)
+- [Company certificates](#company-certificates)
+- [Known issues](#known-issues)
 
 ## Platforms
 
-Apple silicon and Intel Macs (macOS 12.3+), Windows 10 and 11 (x86-64 and Arm, through WSL 2), and Linux (.deb and .rpm, tested on Ubuntu and Fedora).
-## What works
+| Host | Requirements | Container kernel |
+|------|--------------|------------------|
+| macOS, Apple silicon | macOS 12.3 or later | Kiri's arm64 guest kernel in a VM |
+| macOS, Intel | macOS 12.3 or later | Kiri's x86-64 guest kernel in a VM |
+| Windows 10 and 11, x86-64 or Arm | WSL 2 | The WSL 2 kernel |
+| Linux, x86-64 or arm64 | `.deb`, `.rpm`, Nix flake, or AppImage (x86-64). Packages are tested on Ubuntu and Fedora | The host kernel (no VM) |
 
-- **Containers**: `run` (`--rm`, `-d`, `-it`, `-e`, `-u`, `-w`, `--name`,
+## Containers
+
+- **Lifecycle**: `run` (`--rm`, `-d`, `-it`, `-e`, `-u`, `-w`, `--name`,
   `--restart`, `--entrypoint`), `exec`, `logs`, `attach`, `stop`, `kill`,
-  `restart`, `rm`, `wait`, `rename`, `pause`/`unpause`, `update`, `stats`,
-  `top`, `diff`, `export`, `commit`, `cp` (both ways, running or not),
-  `container prune`; records survive a daemon restart; filters on every list;
-  healthchecks (`--health-cmd` and the other `--health-*` options, including
-  `--health-start-interval`; `ps --filter health=`)
-- **Limits and security**: `--memory`, `--cpus`, `--cpu-shares`,
-  `--pids-limit`, `--shm-size`; Docker's default capabilities and a default
-  seccomp filter; on Linux hosts with AppArmor enabled, `kiri-default`
-  AppArmor confinement (`--security-opt apparmor=unconfined|<profile>`);
-  `--cap-add`/`--cap-drop`, `--privileged`, `--read-only`,
-  `--security-opt seccomp=unconfined` and `no-new-privileges`. Even
-  privileged and unconfined containers keep the host boundary: no vsock
-  sockets (the way to the Mac) and no io_uring
-- **Networking**: a default bridge, user networks with DNS by name and
-  alias, `--internal` networks (isolated by nftables and embedded DNS, with
-  `-o com.docker.network.bridge.gateway_mode_ipv4=isolated` or
-  `inhibit_ipv4=true` leaving the host off the network),
-  `-o com.docker.network.bridge.enable_icc=false`,
-  `-o com.docker.network.bridge.host_binding_ipv4=<ip>`,
-  `network connect`/`disconnect` (as with Docker, a container can
-  leave any of its networks, its first one too: another of its networks
-  then gives its default route, and with none left it has no network, as
-  with `--network none`; to leave its first network a running container is
-  stopped first), `--network host|none`, `-p`/`-P`
-  (TCP and UDP) on all interfaces (as Docker does; `-p 127.0.0.1:8080:80`
-  keeps a port local), `--add-host`, `host.docker.internal` (on a Mac it
-  reaches the Mac's own 127.0.0.1 and ::1, over TCP and UDP; for untrusted workloads such as
-  CI jobs, `KIRI_HOST_LOOPBACK=off` in the daemon's environment turns that
-  off, and only Kiri's build mirror stays reachable there),
-  `--network container:<name>` (Compose `network_mode: service:x`; as with
-  Docker, if that container restarts, the ones sharing its network keep the
-  old, now empty namespace until they are restarted too), IPAM (`--subnet`,
-  `--gateway`, `--ip-range`, `--aux-address`), `--ip`, `--mac-address`,
-  `--dns`, `--dns-search`, `--dns-option`, `--domainname`, `--link`,
-  `--ipv6` (Compose `enable_ipv6`: an IPv6 subnet beside the IPv4 one, from
-  `--subnet` or a /64 of Kiri's own under fd00::/8; the default bridge stays
-  IPv4-only, as Docker's does), and
-  `http://<name>.kiri.local` once you turn it on (the app asks on first open;
-  Settings → Domains changes it), or `http://<name>.kiri.localhost` with no
-  setup. Compose services answer at `<service>.<project>.kiri.local`, and a
-  `dev.kiri.domain=api.myapp` label picks a container's own names; HTTPS too
-  (`https://<name>.kiri.local`), with Kiri's own certificate authority in
-  `~/.kiri/tls`, whose name constraints allow only `*.kiri.local` and
-  `*.kiri.localhost` (Settings → Domains → HTTPS asks macOS to trust it).
-  The routers' ports from the terminal: `kiri domains` shows them,
-  `kiri domains set --http 8080 --https 8443` moves them with no restart,
-  `kiri domains reset` puts back 80 and 443
-- **Storage**: named and anonymous volumes, bind mounts of Mac paths
-  (virtiofs), `--tmpfs`, `--mount`, `volume` commands; local volumes that
-  bind a folder (`driver_opts: {type: none, o: bind, device: /path}`);
-  local-driver volumes with `driver_opts` `type=nfs` mount a remote NFS
-  export — NFSv4 (minorversion 4.0 and 4.1) and NFSv3, honouring `addr=`,
-  `nfsvers=`, `hard`/`soft`, `timeo`, `retrans`, `ro`/`rw` and `noatime`;
-  LUKS / `dm-crypt` in the guest kernel (`CONFIG_DM_CRYPT`)
-- **Images**: `pull` (with `docker login` credentials), `push`, `tag`,
-  `save`, `load`, `history`, `search`, `image prune`, `system df`;
-  **amd64 images run through Rosetta**, `--platform` honoured
-- **Private registries**: Kiri's own `~/.kiri/daemon.json` takes Docker's
-  `insecure-registries` (hosts such as `registry.lan:5000`, or networks
-  such as `10.0.0.0/8`, reached with a self-signed certificate or plain
-  HTTP: HTTPS without checking the certificate first, then HTTP) and
-  `registry-mirrors` (Docker Hub pull-through mirrors, tried in order,
-  each over the scheme it is written with: `http://` straight over plain
-  HTTP, `https://` never down to it, as in Docker).
-  They apply to `pull`, `push`, `login` and `build`, only for the hosts
-  listed, and an edit applies without a restart. Docker Hub is always
-  reached directly over verified HTTPS, whatever the file lists or its
-  name resolves to, and a registry on this machine (`localhost` or a
-  loopback address; not a name under `.localhost`) is tried over HTTPS
-  without a certificate check, then HTTP, as in Docker. Where
-  Kiri is stricter than Docker: a network covers registries named by an
-  address in it (`10.1.2.3:5000`), not host names that resolve into it
-  (list those by name), and must be a private range or a small one (a
-  /16 or longer for IPv4, /48 for IPv6); a plain-HTTP (`http://`) mirror
-  is used only when its host is listed as insecure too; a pull signed in
-  to Docker Hub asks the mirrors only for official (`library/`) images; a
-  mirror that fails mid-pull, or serves an image for another platform,
-  hands the pull to the next mirror and then Docker Hub, and an image a
-  mirror served records which; a plain-HTTP token service is asked only
-  on the registry's own host and port; and no redirect goes from HTTPS down to
-  plain HTTP except to a listed host. BuildKit's settings name hosts, not
-  networks, so a network reaches `docker build` for a registry once an
-  image from it has been pulled (until then such a `FROM` fails rather
-  than going unchecked): pull from a new registry in a listed network once,
-  or list it by name. The lists, like Kiri's other settings, are changed
-  from this machine (the window, `kiri registry` or the file). Containers
-  can't change Kiri's settings through the engine's API, even with its
-  socket. As with Docker, a container you give writable host folders can
-  change your files there, Kiri's settings among them, and a container
-  that can create containers with `--privileged`, `--pid=host`,
-  `SYS_ADMIN`, `--device` or a mount of the host's root is as good as root
-  on this machine. A daemon.json larger than
-  256 KiB, or not a regular file, is ignored, and at most 256 hosts and
-  16 mirrors are read. Settings → Registries and `kiri registry
-  insecure|mirror add|remove` edit the same file; Docker Desktop's
-  daemon.json is never read or changed. A registry with a self-signed
-  certificate is reached only once it is listed, as with Docker
-- **Proxy**: Settings → Network and `kiri proxy` (`status`, `set`, `system`,
-  `off`, `import PATH`, `example`) manage the daemon's `proxy.json`
-  (`~/.kiri/proxy.json` on macOS or a user-run daemon;
-  `/var/lib/kiri-daemon/.kiri/proxy.json` under Linux `kiri.service` and
-  Windows WSL). Changes apply at once without restarting `kiri.service`, and
-  startup logs report the `proxy.json` path, active proxy settings (with
-  credentials stripped), and any validation problems
-- **Builds**: `docker build` / `buildx build` through BuildKit running in a
-  Kiri container (buildx's docker-container driver), stopped when idle;
-  `--platform` for one platform at a time; on Apple silicon, amd64 build
-  steps run through Rosetta too
-  - **Forge, Kiri's own build engine** (`kiri build`): builds the image
-    inside Kiri's engine, reading the folder in place, with no BuildKit.
-    Forge is a library of its own,
-    [kiri-forge](https://github.com/libracoder/kiri-forge). A build it can't
-    do yet goes to BuildKit, with a line saying why. It is **off by
-    default**: `kiri build` uses BuildKit, as before. Three ways to turn it
-    on: `kiri builder use forge` (or Settings → Builds → "Build with
-    Forge"), which stays on; `KIRI_NATIVE_BUILD=1` in a terminal; or
-    `kiri build --builder forge` for one build (`kiri`, its name before,
-    is still taken in both places). The first one given wins:
-    `--builder`, then `KIRI_NATIVE_BUILD`, then the setting, so
-    `--builder buildkit` or `KIRI_NATIVE_BUILD=0` picks BuildKit even when
-    it is on. `kiri builder` shows which one builds. Plain `docker build`
-    is unchanged: `kiri build-with docker|kiri` only chooses which engine's
-    BuildKit `docker build` runs on (another engine's, or Kiri's), and
-    never turns on Forge. Its limits, each an error that names
-    it: a Dockerfile is read and planned first in a separate process with
-    no network, no file access and at most 1 GiB of memory and 5 minutes;
-    up to 10,000 stages, 100,000 instructions, 512 image lookups, 16 rounds
-    of ONBUILD triggers and 256 MiB of expanded text per build; at most 8
-    stages build at once, and as many builds at once as the engine has
-    CPUs (2 to 8; `KIRI_NATIVE_BUILDS` changes it), the rest waiting in
-    line
-- **Vulnerability scanning**: `kiri scan <image>` (or an image's Security
-  tab in the window) finds known CVEs in an image with Grype, on Mac,
-  Windows and Linux — also what every build's page shows. Nothing leaves
-  your machine: Grype reads the image through an OCI layout of Kiri's own
-  store, and the first scan downloads Grype and its database (about
-  230 MB, 3 GB unpacked), kept for every scan after. The last 20 scans of
-  an image are kept, with `--history` and `--json`, and finding
-  descriptions link their advisories
-- **Compose**: `up` (with `--build` and `--wait`), `down`, `ps`, `logs`,
-  `exec`, `build:`, healthchecks, `depends_on` conditions
-  (`service_healthy`, `service_completed_successfully`), `platform:`,
-  multiple networks, events; a project's **Variables** tab (turned on
-  there, off by default) defines `KEY=VALUE` pairs that Kiri hands to every
-  `docker compose` run of that project, so `${NAME}` in the file resolves to
-  them. They take precedence over the folder's `.env` and `--env-file`, are
-  kept with the opened-file list in Kiri's state folder in plain text, and
-  are cleared when the project is removed or forgotten
-- **USB devices (beta)**: the USB tab hands a device (a serial adapter, a
-  Zigbee stick, a development board) to your containers on Mac, Windows and
-  Linux, and shows where it is inside Linux with the `--device` line to
-  copy. On a Mac, a device that drops off the bus while attached (the board
-  resets, or the Mac sleeps) is attached again when it comes back
-- **Mac integration**: container files at `~/Kiri` in Finder (read-only
-  NFS, always current), SSH agent forwarding at
-  `/run/host-services/ssh-auth.sock`
-- **Memory**: a balloon gives unused memory back while running, and the VM
-  sleeps after 60 s idle (the daemon stays at ~15 MB; waking takes ~0.15 s)
-- **The window**: containers, images, volumes and networks, with Compose
-  projects grouped (start, stop, restart or remove a whole project); each
-  container has its own page with details, live logs (find, level filter),
-  a command line (and "Open in Terminal" for a full shell) and its files
-  (preview, Save to Downloads, Show in Finder); Settings for fonts, text
-  size, starting at sign-in, stopping the engine when Kiri quits, the VM's
-  CPUs, memory, swap and disk image size (`~/.kiri/vm.json`, used from the VM's
-  next start; `KIRI_CPUS`, `KIRI_MEMORY_MIB`, `KIRI_SWAP_MIB` and `KIRI_DISK_GB`
-  override it; the disk grows online on boot and never shrinks) and local names
-- **Menu bar**: Kiri stays in the menu bar (or the tray on Windows and Linux)
-  when its window closes, with the VM's state, running containers (click one
-  to open it) and Start/Stop (`kiri engine start | stop | restart | status [--json]`
-  controls and inspects the engine from the terminal without waking a sleeping VM);
-  Settings → Appearance → Closing the window can
-  either keep the window hidden or free its page's memory until opened again
-- **Kubernetes**: `kiri k8s start` — a single-node k3s cluster in one
-  container, ready in ~20 s, as the `kiri` kubectl context
-- **Linux machines**: `kiri machine create dev --distro ubuntu` and
-  `kiri machine shell dev` — your user, sudo, and `/Users` at the same path;
-  with `--image`, an image user that already has your uid and a home of its
-  own outside `/Users` keeps its name and home (a machine brought over from
-  OrbStack); `docker container prune` and `docker system prune` leave a stopped machine
-  alone (`kiri machine delete` removes it)
-- **The app**: `cargo xtask app` builds `Kiri.app` with the `docker` CLI,
-  Compose and buildx inside; opening it runs `kiri setup` (docker context,
-  LaunchAgent, build builder, and linking Compose and buildx into
-  `~/.docker/cli-plugins` only when no plugin of that name is already
-  installed, leaving other engines' plugins untouched and removing any earlier
-  Kiri entry from `cliPluginsExtraDirs`; `kiri setup --uninstall` removes
-  Kiri's plugin links) and the window; `kiri update` installs new
-  releases after checking their SHA-256 and signature. After 14 days without
-  the window on screen (macOS and Windows), the automatic check downloads a
-  newer release by itself behind a whole-window "update first" screen and
-  asks before it restarts (Settings › About or `kiri update --when-away off`)
-- **Linux hosts**: the same `kiri` with no VM — the agent runs on the host's
-  kernel (`cargo xtask linux`, `contrib/linux/kiri.service`); arm64 and
-  x86-64; `tests/linux-host.sh` checks it. Packaged as `.deb` and `.rpm`
-  (`packaging/linux`): `kiri` with the docker CLI, Compose and buildx, or
-  `kiri-lite` for the engine alone. Membership of the `kiri` group is
-  root-equivalent, exactly like the `docker` group
-- **Windows**: the x86-64 Linux build in a WSL2 distro, and `kiri-win.exe`,
-  which serves the API on `npipe:////./pipe/kiri` (the `kiri` docker
-  context) and carries it into WSL over one `wsl.exe … kiri bridge`, so it
-  needs no change to WSL's or Windows' network settings (`cargo xtask
-  msi` builds `target/Kiri-<version>-x86_64.msi`, a per-user installer
-  around `target/kiri-windows-x86_64`; `kiri.ps1` in that folder installs
-  the same without an MSI). Not TCP:
-  WSL's localhost relay drops half-closes, and `docker run` loses its
-  output. Settings → Resources → WSL integration exposes per-distro engine
-  sockets under `/mnt/wsl/kiri/sockets/<distro>/docker.sock` (linked from
-  `/var/run/docker.sock` and a `kiri` Docker context when no `dockerd` is
-  running in that distro) and translates bind mounts from each enabled WSL 2
-  distro's Linux filesystem through `/mnt/wsl/kiri/roots/<distro>` (off by
-  default; Windows paths like `\\wsl.localhost\<distro>\…` work too)
+  `restart`, `rm`, `wait`, `rename`, `pause`, `unpause`, `update`, `stats`,
+  `top`, `diff`, `export`, `commit`, `container prune`.
+- **Copy**: `cp` in both directions, for running and stopped containers.
+- **Health checks**: `--health-cmd` and the other `--health-*` options,
+  including `--health-start-interval`, and `ps --filter health=`.
+- **Filters**: supported on every list endpoint.
+- **API**: Docker Engine API 1.48 (minimum 1.24).
+- Container records persist across daemon restarts. See
+  [Persistent state](#persistent-state).
+- **Standalone raw mode (`kiri raw run`)**: runs a single container in its own
+  guest without the daemon (`kiri raw run [--rm] [-e KEY=VALUE]...
+  [-p [HOST_IP:]HOST_PORT:GUEST_PORT]... [--network bridge|host|none] IMAGE
+  [COMMAND...]`), defaulting to bridged networking with outbound internet, DNS,
+  and repeatable `-p` TCP port forwarding (binding `127.0.0.1` by default).
 
-Kubernetes LoadBalancer services are published on `localhost`, and
-`kiri machine create NAME --systemd` boots systemd as the machine's init.
+## Resource limits and isolation
 
-## Releases
+- **Limits**: `--memory`, `--cpus`, `--cpu-shares`, `--pids-limit`, `--shm-size`.
+- **Capabilities**: Docker's default set, `--cap-add`, `--cap-drop`, `--privileged`.
+- **Seccomp**: a default filter, or `--security-opt seccomp=unconfined`.
+- **AppArmor**: on Linux hosts with AppArmor enabled, containers run under the
+  `kiri-default` profile. Override it with
+  `--security-opt apparmor=unconfined|<profile>`.
+- **Other options**: `--read-only`, `--security-opt no-new-privileges`.
+- **Always enforced**: privileged and unconfined containers still cannot open
+  vsock sockets (the host transport on macOS), and `io_uring` stays blocked by
+  default. Workloads that need `io_uring` (such as Apache Iggy or TigerBeetle)
+  can opt in per container with `--security-opt io_uring=allow` (or
+  `io_uring:allow`) or label `kiri.io_uring=true`. On macOS, the guest kernel
+  also blocks `IORING_OP_SOCKET(AF_VSOCK)` with `EAFNOSUPPORT` (verified at
+  runtime by `kiri-init`, failing closed on older kernels). On Linux hosts,
+  `io_uring` opt-in requires either kernel-level `AF_VSOCK` denial or Kiri's
+  default AppArmor profile with enforced `deny network vsock,` (`abi/3.0`),
+  failing closed otherwise (for example, under `--privileged` or
+  `apparmor=unconfined` on a host kernel with `AF_VSOCK` enabled). Note that
+  operations submitted through `io_uring` bypass syscall-level rules in custom
+  seccomp profiles.
 
-The app and DMGs are signed with a Developer ID and notarized. Releases and
-the update feeds are at `https://download.runkiri.com`, and every file and
-feed names its architecture: `Kiri-<version>-arm64.dmg`, `Kiri-<version>-arm64.tar.gz`
-and `latest-mac-arm64.json` for Apple silicon (`-x86_64` for Intel Macs),
-`Kiri-<version>-x86_64.msi` / `-arm64.msi` with `latest-windows-x86_64.json` /
-`latest-windows-arm64.json` for Windows. Each app reads only its own feed, and
-each platform is published on its own. Two DMGs: `Kiri-<version>-arm64.dmg`
-bundles the docker CLI, Compose and buildx; `Kiri-Lite-<version>-arm64.dmg`
-(`cargo xtask app-lite`) leaves them out and downloads the same pinned
-versions on first launch (`crates/kiri/src/cli_pins.rs`, checked by SHA-256)
-unless the Mac already has a docker CLI.
+### Control sockets
+
+`docker.sock` and `cri.sock` (CRI and the containerd API) are created with these
+permissions:
+
+| Host | Path | Access |
+|------|------|--------|
+| macOS | `~/.kiri/run/` | The user running the daemon. `cri.sock` is mode `0600` |
+| Linux, packaged | `/run/kiri/` | Root and members of the `kiri` group |
+| Linux, Kubernetes node mode | `/run/kiri/cri.sock` | Root only |
+
+Membership of the `kiri` group is root-equivalent, as with the `docker` group.
+
+On `main` **(unreleased)**, `cri.sock` applies the same live group check as
+`docker.sock`. The daemon checks group membership on each new connection and
+closes open connections of accounts removed from the group.
+
+### Hardening on `main` (unreleased)
+
+- **Linux cgroups**: agent recovery inside a delegated cgroup keeps the parent
+  cgroup's resource limits, and parent cgroup recreation preserves strict
+  controller enforcement. Fallback to `/sys/fs/cgroup/kiri` is refused by
+  default for delegated cgroups and for ancestors with finite hard limits; set
+  `KIRI_STRICT_CGROUP=1` to enforce this everywhere, or `KIRI_STRICT_CGROUP=0`
+  to allow root fallback.
+- **Build context isolation**: on Linux, `POST /kiri/build` verifies that both
+  the client and the persistent `kiri-forge` worker match the daemon's mount
+  namespace and root, hot-swapping mismatched workers and falling back cleanly
+  when a client sees a different folder.
+- **Inter-container traffic**: `enable_icc=false` also drops traffic routed
+  between containers through the bridge gateway.
+- **Internal networks**: on Linux hosts and WSL 2, containers on `--internal`
+  networks cannot reach ports that Kiri publishes on the host.
+- **Guest relay**: guest-initiated vsock connections are limited in total and per
+  port. Connections to the containerd vsock port must complete their handshake
+  within a deadline.
+- **Plugin secrets**: secrets are stored in the macOS Keychain when it is
+  available, or in a mode `0600` file. A plugin update that adds elevated access,
+  or that is unsigned, does not receive the previously stored secrets.
+- **Build URL fetches**: Forge checks `ADD <url>`, URL contexts and every
+  redirect against a destination policy. See [Host access](#host-access).
+- **Local domains**: the router rejects cross-site write requests and
+  cross-site WebSocket upgrades.
+
+## macOS VM backends
+
+On macOS, containers run in one Linux VM. Kiri has two VM backends:
+
+| Backend | Framework | Requirements |
+|---------|-----------|--------------|
+| `hvf` | Hypervisor.framework, with Kiri's own virtual machine monitor | Apple silicon and macOS 15 or later (hardware GICv3) |
+| `vz` | Apple Virtualization.framework | Any supported Mac |
+
+In 0.3.4, `vz` is the default and `hvf` is opt-in through `KIRI_VMM=hvf`.
+
+On `main` **(unreleased)**, the default setting is `auto`. It selects `hvf` when
+the Mac supports it. It selects `vz` on Intel Macs, on macOS versions earlier than
+15, and when nested virtualization is enabled. A saved `hvf` setting falls back to
+`vz` on an unsupported Mac.
+
+| Capability | `hvf` | `vz` |
+|------------|-------|------|
+| amd64 containers on Apple silicon | Not supported | Supported through Rosetta |
+| Nested virtualization (`/dev/kvm`) | Not supported | Apple M3 or later, macOS 15 or later |
+| VM network | Userspace NAT (always) | macOS shared NAT by default, userspace NAT optional |
+| Memory returned to macOS | While the VM runs, and when it stops | When the VM stops |
+| Fast cores setting | Supported | No effect |
+
+**To run amd64 containers on Apple silicon, use the `vz` backend with Rosetta
+installed.** Under `hvf`, an amd64 container fails with `exec format error`:
+
+```sh
+softwareupdate --install-rosetta
+kiri vm set --vmm vz
+kiri engine restart
+```
+
+### `hvf` implementation
+
+- The block device runs on a dedicated I/O thread, and shared folders run on a
+  pool of four worker threads. Host file I/O does not block vCPU threads.
+- Freed guest memory is returned to macOS while the VM runs, through the virtio
+  balloon and free page reporting.
+- The userspace NAT handles DHCP, TCP, UDP, DNS and ICMP echo with standard macOS
+  sockets. It does not use macOS Internet Sharing or bind port 53 on the Mac.
+- vCPU, block, shared folder, network and vsock threads run at
+  `QOS_CLASS_USER_INITIATED`, so macOS prefers the performance cores for them
+  when the Mac is under load. Disable this with `--fast-cores off`.
+
+### VM settings
+
+```text
+kiri vm [status]
+kiri vm set [--vmm auto|hvf|vz] [--shared-nat on|off] [--userspace-nat on|off]
+            [--nested-virtualization on|off] [--fast-cores on|off]
+```
+
+`kiri vm status` prints the configured and running values. `kiri vm set` writes
+`~/.kiri/vm.json`, and changes apply at the next VM start (`kiri engine restart`).
+Environment variables in the daemon's environment override the file.
+
+| Option | `vm.json` key | Environment variable | Default |
+|--------|---------------|----------------------|---------|
+| `--vmm` (unreleased) | `vmm` | `KIRI_VMM` | `auto` |
+| `--shared-nat` | `shared_nat` | `KIRI_SHARED_NAT` | `on` (`vz` only) |
+| `--userspace-nat` | `userspace_nat` | `KIRI_USERSPACE_NAT` | `off` (always on with `hvf`) |
+| `--nested-virtualization` | `nested_virtualization` | `KIRI_NESTED_VIRTUALIZATION` | `off` |
+| `--fast-cores` (unreleased) | `fast_cores` | `KIRI_FAST_CORES` | `on` (`hvf` only) |
+
+Settings › Resources sets the VM's CPUs, memory, swap and disk size in the same
+file. `KIRI_CPUS`, `KIRI_MEMORY_MIB`, `KIRI_SWAP_MIB` and `KIRI_DISK_GB` override
+them. The disk grows online at boot and never shrinks.
+
+### Nested virtualization
+
+`kiri vm set --nested-virtualization on` exposes `/dev/kvm` to Linux workloads in
+the VM. It requires an Apple M3 or later, macOS 15 or later, and the `vz` backend.
+With `--vmm auto`, enabling it selects `vz`. With `--vmm hvf`, it is refused.
+
+On Linux, containers use the host's `/dev/kvm`. On Windows, set
+`nestedVirtualization=true` in `.wslconfig` and restart WSL.
+
+### Idle behavior
+
+- The VM stops after 60 seconds with no running containers, `exec` sessions or API
+  requests (`KIRI_IDLE_SECS`, `0` disables it). The daemon then uses about 15 MB of
+  memory.
+- The VM restarts on the next request, in about 0.15 seconds.
+- `kiri engine start | stop | restart | status [--json]` controls the engine.
+  `status` does not wake a stopped VM.
+
+## Networking
+
+- **Networks**: a default bridge, user-defined networks with DNS by container name
+  and alias, `--network host|none|container:<name>`, `network connect` and
+  `network disconnect`.
+- **Published ports**: `-p` and `-P` for TCP and UDP, on all interfaces by default.
+  `-p 127.0.0.1:8080:80` restricts a port to loopback.
+- **IPAM**: `--subnet`, `--gateway`, `--ip-range`, `--aux-address`, `--ip`,
+  `--mac-address`. `kiri addresses set CIDR` sets the pool for new networks.
+- **DNS and hosts**: `--dns`, `--dns-search`, `--dns-option`, `--domainname`,
+  `--add-host`, `--link`.
+- **IPv6**: `--ipv6` (Compose `enable_ipv6`) adds an IPv6 subnet from `--subnet`,
+  or a generated `/64` in `fd00::/8`. The default bridge is IPv4-only, as in Docker.
+- **Isolation**: `--internal` networks are isolated by nftables rules and the
+  embedded DNS server. These bridge options are supported:
+  - `com.docker.network.bridge.enable_icc=false`
+  - `com.docker.network.bridge.host_binding_ipv4=<ip>`
+  - `com.docker.network.bridge.gateway_mode_ipv4=isolated` or
+    `inhibit_ipv4=true`, which give the host no address on an internal network
+
+Behavior to note:
+
+- **Disconnecting networks**: a container can be disconnected from any of its
+  networks. Another attached network then provides the default route. With no
+  networks left, the container behaves as with `--network none`. Stop a running
+  container before disconnecting its first network.
+- **Shared namespaces**: with `--network container:<name>` (Compose
+  `network_mode: service:x`), restart the dependent containers after the target
+  container restarts. Until then they keep the old, empty network namespace. This
+  matches Docker.
+
+### Host access
+
+`host.docker.internal` resolves to the host. On macOS it reaches services on the
+Mac's `127.0.0.1` and `::1`, over TCP and UDP.
+
+For untrusted workloads such as CI jobs, set `KIRI_HOST_LOOPBACK=off` in the
+daemon's environment. Containers then cannot reach host loopback services through
+`host.docker.internal`, or through the VM gateway with userspace NAT. Kiri's build
+mirror remains reachable. The daemon reads the variable once, at startup.
+
+On `main` **(unreleased)**, the setting also applies to Forge's `ADD <url>`
+instructions, URL build contexts and redirects, including requests sent through a
+proxy. Forge always refuses link-local, cloud metadata and VM gateway addresses,
+and the ports of the local domain router, whatever the setting.
+
+## Local domains
+
+| Name | Setup |
+|------|-------|
+| `http://<name>.kiri.localhost` | None |
+| `http://<name>.kiri.local` | Enable in the first-launch prompt or Settings › Domains |
+| `<service>.<project>.kiri.local` | Compose services, once `kiri.local` is enabled |
+
+- The label `dev.kiri.domain=api.myapp` sets a container's names explicitly.
+- Selecting `kiri.local` changes the preferred suffix Kiri displays (and
+  manages `/etc/resolver/kiri.local` on macOS); `*.kiri.localhost` continues to
+  route to the same containers. On macOS, browsers that block `.local` lookups
+  (such as Microsoft Edge) need Local Network permission under System Settings ›
+  Privacy & Security › Local Network.
+- HTTPS certificates are issued by a local certificate authority in `~/.kiri/tls`.
+  Its name constraints allow only `*.kiri.local` and `*.kiri.localhost`. Settings ›
+  Domains › HTTPS adds it to the macOS trust settings.
+- `kiri domains` prints the router ports. `kiri domains set --http 8080 --https 8443`
+  changes them without a restart, and `kiri domains reset` restores the defaults
+  (80 and 443).
+
+## Storage
+
+- **Volumes**: named and anonymous volumes, and the `volume` commands.
+- **Mounts**: bind mounts, `--tmpfs` and `--mount`.
+- **Bind volumes**: local volumes with
+  `driver_opts: {type: none, o: bind, device: /path}`.
+- **NFS volumes**: local volumes with `type=nfs`. Kiri supports NFSv3, NFSv4.0 and
+  NFSv4.1 with `addr=`, `nfsvers=`, `hard`, `soft`, `timeo`, `retrans`, `ro`, `rw`
+  and `noatime`.
+- **Encryption**: the macOS guest kernel includes `dm-crypt` for LUKS volumes.
+- **Disk usage**: `kiri storage status` prints the data location and usage.
+  `kiri storage reclaim` returns unused VM disk space to the host.
+
+## macOS bind mounts
+
+Host folders are shared with the VM over virtiofs.
+
+- **Metadata cache**: while FSEvents monitors every active bind source, the guest
+  holds a 15-second cache lease on file metadata, renewed every 5 seconds. A
+  change on the Mac invalidates the affected entries. Network volumes (SMB, NFS,
+  WebDAV) keep the default 1-second timeout, because FSEvents does not report
+  changes made by other hosts. `KIRI_NO_BIND_CACHE=1` disables the lease.
+- **File events**: changes on the Mac raise inotify events in containers, so
+  file watchers and hot reload work.
+- **Ownership**: `chown` and `chgrp` in a container are stored in the
+  `trusted.kiri.owner` extended attribute of the file on the Mac, and persist
+  across VM restarts. The file's owner on the Mac does not change.
+- **POSIX ACLs**: writes to `system.posix_acl_*` attributes return `EOPNOTSUPP`, so
+  `cp -p`, `cp -a` and `sed -i` fall back to file modes.
+
+## Images and registries
+
+- **Commands**: `pull`, `push`, `tag`, `save`, `load`, `history`, `search`,
+  `image prune`, `system df`. `save` and `history` accept `--platform`.
+- **Credentials**: `docker login` credentials are used for pulls and pushes. Kiri
+  includes `docker-credential-osxkeychain` for the macOS Keychain and, on `main`
+  **(unreleased)**, `docker-credential-wincred` for Windows Credential Manager.
+- **Foreign architectures**:
+  - Apple silicon: amd64 images run through Rosetta with the `vz` backend only. See
+    [macOS VM backends](#macos-vm-backends).
+  - Intel Macs: amd64 images run natively. Images without an amd64 variant are
+    refused.
+  - Linux and WSL 2: foreign images require a registered `binfmt_misc` emulator.
+
+### Insecure registries and mirrors
+
+`~/.kiri/daemon.json` accepts Docker's `insecure-registries` and
+`registry-mirrors`. Both apply to `pull`, `push`, `login` and `build`, and changes
+take effect without a restart. Edit the file directly, or use Settings ›
+Registries or `kiri registry insecure|mirror add|remove`. Kiri does not read or
+modify Docker Desktop's `daemon.json`.
+
+- **`insecure-registries`** takes hosts (`registry.lan:5000`) or networks
+  (`10.0.0.0/8`). Kiri tries HTTPS without certificate verification, then HTTP.
+- **`registry-mirrors`** takes Docker Hub pull-through mirrors, tried in order. Each
+  mirror is contacted only over the scheme it is listed with.
+- **Docker Hub** is always contacted over verified HTTPS, whatever the file lists.
+- **Loopback registries** (`localhost` or a loopback address) are tried over
+  unverified HTTPS, then HTTP, as in Docker. Names under `.localhost` are excluded.
+- **Self-signed registries** must be listed, as in Docker.
+
+Kiri is stricter than Docker in these cases:
+
+- A network entry matches registries addressed by IP (`10.1.2.3:5000`), not host
+  names that resolve into the network. The network must be a private range, or `/16`
+  or longer for IPv4 and `/48` or longer for IPv6.
+- An `http://` mirror is used only when its host is also listed as insecure.
+- Pulls authenticated to Docker Hub use mirrors only for official (`library/`)
+  images.
+- If a mirror fails during a pull, or serves an image for another platform, Kiri
+  tries the next mirror and then Docker Hub. The image records which mirror
+  served it.
+- An HTTP token service is contacted only on the registry's own host and port.
+- Redirects from HTTPS to HTTP are followed only to listed hosts.
+
+Limits: Kiri ignores a `daemon.json` that is larger than 256 KiB or is not a
+regular file. It reads at most 256 hosts and 16 mirrors.
+
+BuildKit's configuration names hosts, not networks. A registry covered only by a
+network entry is available to `docker build` after an image has been pulled from it
+once. Until then the `FROM` fails. To avoid this, list the registry by name.
+
+Containers cannot change these settings through the engine API, even with access to
+its socket. A container with a writable mount of the settings folder can edit the
+file. A container that can create privileged containers has root-equivalent access,
+as in Docker.
+
+## Proxy
+
+Settings › Network and `kiri proxy` (`status`, `set`, `system`, `off`,
+`import PATH`, `example`) manage `proxy.json`:
+
+| Daemon | Path |
+|--------|------|
+| macOS, or a daemon run by a user | `~/.kiri/proxy.json` |
+| Linux `kiri.service` and Windows (WSL 2) | `/var/lib/kiri-daemon/.kiri/proxy.json` |
+
+Changes apply without a restart. At startup the daemon logs the file path, the
+active settings without credentials, and any validation errors.
+
+## Builds
+
+| Command | Builder |
+|---------|---------|
+| `kiri build` | Forge by default. Unsupported builds use BuildKit |
+| `docker build`, `docker buildx build` | BuildKit in a Kiri container |
+
+The BuildKit container starts on demand and stops when idle. `--platform` accepts
+one platform per build. On Apple silicon, amd64 build steps in Kiri's BuildKit
+container use Rosetta with `vz`, and BuildKit's bundled QEMU with `hvf`.
+
+`kiri build-with docker|kiri` selects whether plain `docker build` uses the BuildKit
+of the current Docker context's engine or Kiri's. It does not enable Forge.
+
+### Forge
+
+Forge is Kiri's build engine, developed in
+[kiri-forge](https://github.com/libracoder/kiri-forge). It ships with Kiri as the
+`kiri-forge` executable. It reads the build context in place and writes the image
+to Kiri's store without BuildKit. If Forge does not support a build, `kiri build`
+prints the reason and uses BuildKit.
+
+Select the builder with one of these, in order of precedence:
+
+1. `kiri build --builder forge|buildkit` for one build.
+2. `KIRI_NATIVE_BUILD=1` (Forge) or `KIRI_NATIVE_BUILD=0` (BuildKit).
+3. `kiri builder use forge|buildkit`, or Settings › Builds.
+
+`kiri builder` prints the active builder and the Forge version.
+`kiri builder check` and `kiri builder update` manage Forge updates separately from
+Kiri. The former builder name `kiri` is accepted as an alias of `forge`.
+
+Forge parses and plans each Dockerfile in a separate process with no network or
+file access. Exceeding a limit returns an error that names it:
+
+| Limit | Value |
+|-------|-------|
+| Planner memory and time | 1 GiB, 5 minutes |
+| Stages per build | 10,000 |
+| Instructions per build | 100,000 |
+| Image lookups per build | 512 |
+| Rounds of `ONBUILD` triggers | 16 |
+| Expanded text per build | 256 MiB |
+| Stages built concurrently | 8 |
+| Concurrent builds | The engine's CPU count, from 2 to 8 (`KIRI_NATIVE_BUILDS`). Others are queued |
+
+## Vulnerability scanning
+
+`kiri scan <image>`, or an image's Security tab, reports known CVEs using Grype on
+macOS, Windows and Linux. Build pages show the same results.
+
+- Images are scanned locally and are not uploaded.
+- The first scan downloads Grype and its database (about 230 MB, 3 GB unpacked).
+- Kiri keeps the last 20 scans of each image. `--history` lists them, and `--json`
+  prints machine-readable output.
+
+## Compose
+
+- **Commands**: `up` (including `--build` and `--wait`), `down`, `ps`, `logs`,
+  `exec` and events.
+- **File features**: `build:`, `platform:`, health checks, multiple networks, and
+  `depends_on` conditions (`service_healthy`, `service_completed_successfully`).
+- **Variables**: a project's Variables tab, disabled by default, defines
+  `KEY=VALUE` pairs passed to every `docker compose` command for that project. They
+  override `.env` and `--env-file`. Kiri stores them as plain text in its state
+  folder, and deletes them when the project is removed or forgotten.
+
+## Kubernetes
+
+- `kiri k8s start` runs a single-node k3s cluster in one container, ready in about
+  20 seconds, and adds the `kiri` kubectl context.
+- LoadBalancer services are published on `localhost`.
+- `kiri k8s set` configures LAN access, TLS names, the API port, the k3s version and
+  extra k3s arguments.
+- On Linux, Kiri can also run as a node's CRI runtime. See
+  [Kiri as a Linux Kubernetes Node Runtime](kubernetes-node.md).
+
+## Linux machines
+
+`kiri machine create dev --distro ubuntu` creates a persistent Linux environment,
+and `kiri machine shell dev` opens a shell in it.
+
+- Each machine has your user name, `sudo`, and on macOS `/Users` at the same path.
+- `--home local` puts your home directory on the machine's own disk instead of
+  sharing the host home (`/home/<you>` on macOS, `/var/home/<you>` on Linux).
+  File names that differ only in case stay distinct, git and builds stay off the
+  shared folder, and your host dotfiles are not loaded. `/Users` (`/home` on
+  Linux) remains mounted, the home persists across stop and start, and
+  `--home host` is the default. On Windows the machine user is `root` (`/root`
+  is already on the machine's disk).
+- `--systemd` runs systemd as the machine's init process.
+- `--image` uses a custom image. If the image has a user with your UID and a home
+  directory outside `/Users`, that user keeps its name and home directory.
+- `docker container prune` and `docker system prune` skip stopped machines. Use
+  `kiri machine delete NAME` to remove one.
+
+## GPU passthrough (beta)
+
+Containers request GPUs with `--gpus` or a Container Device Interface (CDI) name
+(`--device vendor/class=name`). GPU support is enabled by default. Use
+`kiri gpu enable | disable`, or Settings › GPU, to change it.
+
+| Host | Mechanism |
+|------|-----------|
+| macOS, Apple silicon | A Unix socket at `/run/kiri/gpu.sock` in the container, relayed to a GPU bridge on the Mac |
+| Windows (WSL 2) | `/dev/dxg` and the WSL driver libraries, for CUDA and DirectX, or a CDI spec without hooks when the distribution provides one |
+| Linux | CDI specs in `/etc/cdi` and `/var/run/cdi`. Kiri does not run CDI hooks |
+
+Intel Macs are not supported.
+
+**macOS.** The container gets an API socket, not a GPU device or CUDA. The bridge
+provides:
+
+- `GET /v1/info`: GPU information.
+- `POST /v1/metal/compute`: runs Metal compute shaders on the Mac.
+- `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`: a proxy
+  to an OpenAI-compatible inference server on the Mac, such as Ollama, llama.cpp or
+  LM Studio. Only loopback `http://` addresses are accepted.
+
+**Linux.** `sudo kiri gpu setup` writes a CDI spec without hooks to
+`/etc/cdi/kiri-*.yaml` for NVIDIA, AMD and Intel GPUs. `--dry-run` prints it
+without writing.
+
+**Kubernetes.** `kiri gpu dra-plugin` runs a kubelet plugin for Kubernetes 1.37
+Dynamic Resource Allocation (DRA). `kiri gpu dra-manifest` prints the matching
+`DeviceClass` and `ResourceSlice` manifests.
+
+```text
+kiri gpu [status] [--json]
+kiri gpu enable | disable
+kiri gpu setup [--output PATH] [--dry-run] [--force]
+kiri gpu inference --url URL | --detect | --off
+kiri gpu dra-plugin [OPTIONS]
+kiri gpu dra-manifest [--node NAME] [--driver DRIVER]
+kiri gpu test [--json]
+```
+
+## USB devices (beta)
+
+The USB tab and `kiri usb attach DEVICE` attach a host USB device, such as a serial
+adapter, Zigbee adapter or development board, to the Linux environment that runs
+containers. The tab shows the device path and the matching `--device` option.
+
+On macOS, Kiri reattaches a device that disconnects while attached, for example
+after a board reset or system sleep.
+
+## Persistent state
+
+On `main` **(unreleased)**, Kiri stores its metadata in two embedded
+[redb](https://github.com/cberner/redb) databases, both created with mode `0600`:
+
+| Database | Location | Contents | Replaces |
+|----------|----------|----------|----------|
+| `state.db` | Data folder (`~/Library/Application Support/Kiri` on macOS, `/var/lib/kiri-daemon/.local/share/kiri` for the packaged Linux daemon, `~/.local/share/kiri` for non-packaged Linux/WSL runs, or `KIRI_DATA_DIR`; `/var/lib/kiri` holds the agent's layers, containers and volumes) | Containers, user networks, volumes and volume sizes | `containers.json`, `networks.json`, `volumes.json`, `volume-sizes.json` |
+| `images.db` | Data folder (beside `state.db`) | Image index and guest store ID | `images.json`, `guest-store-id` |
+
+- **Migration**: the first start imports the existing JSON files automatically.
+  Kiri does not modify or delete them, so 0.3.4 can still read them after a
+  downgrade. Records added by 0.3.4 are merged at the next upgrade.
+- **Crash recovery**: updates are transactional. After an unclean shutdown the
+  databases are repaired when they are opened.
+- **Corruption**: Kiri copies a damaged database to `state.db.corrupt-*` or
+  `images.db.corrupt-*`, then creates a replacement. While a copy exists,
+  `docker info` shows a warning, and prunes and unforced removals of volumes and
+  images are refused. Remove the copy after recovering its data to clear this state.
+
+Settings remain in JSON files, such as `vm.json`, `gpu.json`, `proxy.json` and
+`daemon.json`.
+
+## Desktop application
+
+- **Views**: containers, images, volumes, networks and builds, with Compose projects
+  grouped. Start, stop, restart or remove a project as a unit.
+- **Container pages**: details, live logs with search and level filters, a terminal,
+  and a file browser with preview and download. On macOS the file browser can also
+  open Finder.
+- **Settings**: appearance, startup at sign-in, engine shutdown on quit, VM
+  resources, networking, domains, registries, builds, storage and GPU.
+- **Menu bar and tray**: shows the engine state and running containers, with start
+  and stop controls. Kiri keeps running here after its window closes. A setting
+  controls whether the hidden window's page stays in memory.
+- **Languages**: 42 on every platform.
+
+## Host integration
+
+### macOS
+
+- **Finder**: container files are mounted read-only at `~/Kiri` over NFS.
+- **SSH agent**: forwarded at `/run/host-services/ssh-auth.sock`.
+- **Setup**: the first launch runs `kiri setup`, which creates the Docker context,
+  the LaunchAgent and the build builder. It links Compose and buildx into
+  `~/.docker/cli-plugins` only when no plugin with that name exists.
+  `kiri setup --uninstall` removes Kiri's plugin links.
+
+### Linux
+
+- Containers run on the host kernel, and the agent runs as a host process.
+- The `kiri` package includes the Docker CLI, Compose and buildx. `kiri-lite`
+  contains the engine only.
+- To run the engine from a source build, use `cargo xtask linux` and
+  `contrib/linux/kiri.service`.
+
+### Windows
+
+- The Linux engine runs in a WSL 2 distribution. `kiri-win.exe` serves the Docker API
+  on `npipe:////./pipe/kiri` (the `kiri` Docker context) and relays it over one
+  `wsl.exe` process running `kiri bridge`. No WSL or Windows network settings are
+  changed.
+- Kiri uses a named pipe instead of TCP because WSL's localhost relay drops
+  half-closed connections, which truncates `docker run` output.
+- Settings › Resources › WSL integration, disabled by default, exposes the engine to
+  other WSL 2 distributions at `/mnt/wsl/kiri/sockets/<distro>/docker.sock`. When no
+  `dockerd` runs in a distribution, Kiri also links `/var/run/docker.sock` and
+  creates a `kiri` Docker context there. Bind mounts from that distribution's file
+  system are translated through `/mnt/wsl/kiri/roots/<distro>`. Windows paths such as
+  `\\wsl.localhost\<distro>\...` are also accepted.
+- The MSI is a per-user installer. `kiri.ps1` in the Windows bundle installs the same
+  files without it.
+
+## Releases and updates
+
+Release files and update feeds are published at `https://download.runkiri.com`.
+File names include the architecture:
+
+| Platform | Files | Feed |
+|----------|-------|------|
+| macOS, Apple silicon | `Kiri-<version>-arm64.dmg`, `.tar.gz` | `latest-mac-arm64.json` |
+| macOS, Intel | `Kiri-<version>-x86_64.dmg`, `.tar.gz` | `latest-mac-x86_64.json` |
+| Windows, x86-64 | `Kiri-<version>-x86_64.msi` | `latest-windows-x86_64.json` |
+| Windows, Arm | `Kiri-<version>-arm64.msi` | `latest-windows-arm64.json` |
+| Linux, x86-64 | `.deb`, `.rpm`, `.AppImage` | `latest-linux-x86_64.json` |
+| Linux, arm64 | `.deb`, `.rpm` | `latest-linux-aarch64.json` |
+
+- **Lite DMG**: `Kiri-Lite-<version>-<arch>.dmg` omits the Docker CLI, Compose and
+  buildx. If the Mac has no Docker CLI, the first launch downloads the versions
+  pinned in `crates/kiri/src/cli_pins.rs` and verifies their SHA-256.
+- **macOS**: the app and DMGs are signed with a Developer ID and notarized.
+  `kiri update` verifies the SHA-256 and signature of a release, then installs it.
+- **Windows**: updates are installed from the Kiri window.
+- **Linux**: `kiri update --check` reports new versions. Install the new package to
+  update.
+- **After 14 days without opening the window** (macOS and Windows): Kiri downloads
+  the newest release at the next launch and requests confirmation before
+  restarting. Disable this in Settings › About, or with
+  `kiri update --when-away off`.
+
+See [RELEASES.md](../RELEASES.md) for the build process and verification commands.
 
 ## Company certificates
 
-Kiri trusts the root certificates of the operating system and the Mozilla set that Kiri bundles. This applies to pulls, pushes, `docker login`, the update check, CLI and grype downloads, and Kiri Share. A registry signed by a company root certificate works when the system trusts that certificate.
+Kiri trusts the operating system's root certificates and a bundled Mozilla root set.
+This applies to pulls, pushes, `docker login`, update checks, CLI and Grype
+downloads, and Kiri Share. A registry signed by a company root certificate works
+when the operating system trusts that certificate.
 
-- **macOS**: Kiri reads the trust settings of the user, admin and system keychains. Mark the root certificate as trusted, for example: `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ca.pem`
+- **macOS**: Kiri reads the user, admin and system trust settings. To trust a root
+  certificate:
+  `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ca.pem`
 - **Linux**: Kiri reads the system CA bundle, for example in `/etc/ssl/certs`.
-- **Windows**: pulls run in the engine in WSL 2, away from the Windows certificate store, so the Kiri window copies the store into the engine: the root certificates of the current user (which include the machine's and those Group Policy adds) that the bundled set lacks, and the certificates in the Disallowed store (as well as bundled roots disabled for Server Authentication). It sends them when the engine starts and every minute while Kiri runs, and the engine keeps them for its next start. Kiri Share uses the Windows certificate store of the current user. Trust the company root certificate in Windows, for example `certutil -user -addstore Root ca.cer`; pulls trust it within a minute.
+- **Windows**: the engine runs in WSL 2 and cannot read the Windows certificate store.
+  While Kiri runs, it copies the current user's trusted roots (including machine and
+  Group Policy roots) and the distrusted certificates to the engine, at engine start
+  and every minute. The engine keeps them for its next start. To trust a root
+  certificate: `certutil -user -addstore Root ca.cer`. Kiri Share reads the current
+  user's Windows store directly.
 
-A root certificate that an administrator distrusts stays distrusted, even though the bundled Mozilla set has it:
+### Distrusted certificates
 
-- **macOS**: "Never Trust" in the user or admin trust settings. Settings in the system domain are not read.
-- **Windows**: the certificates in the Disallowed store (and bundled roots disabled for Server Authentication in `ROOT`), for Kiri Share and for pulls in the engine (only the engine in WSL accepts Windows roots, and only from Kiri on Windows; a native Linux engine, containers, and other WSL distros are refused). A re-issued copy of a distrusted self-issued root, with the same subject and public key, is distrusted too; a distrusted cross-certificate leaves the self-signed root it shares a key with trusted.
-- **Linux**: there is no list of distrusted certificates to read. A Mozilla root certificate that you remove from the system bundle (for example with `!` in `/etc/ca-certificates.conf`) is still trusted through the bundled set.
+A root certificate distrusted by an administrator stays distrusted, even if the
+Mozilla set contains it:
+
+- **macOS**: certificates set to "Never Trust" in the user or admin trust settings.
+  The system domain is not read.
+- **Windows**: certificates in the Disallowed store, and bundled roots disabled for
+  Server Authentication in `ROOT`. This covers Kiri Share and pulls in the engine.
+  - A reissued copy of a distrusted self-issued root, with the same subject and
+    public key, is also distrusted. A distrusted cross-certificate does not affect
+    the self-signed root that shares its key.
+  - Only the engine in WSL accepts Windows roots, and only from Kiri on Windows.
+    Requests from containers and other WSL distributions are refused.
+- **Linux**: there is no list of distrusted certificates. A Mozilla root removed from
+  the system bundle, for example with `!` in `/etc/ca-certificates.conf`, is still
+  trusted through the bundled set.
 
 Kiri does not check online revocation (CRL or OCSP).
 
-NOTE: If `SSL_CERT_FILE` or `SSL_CERT_DIR` is set, Kiri reads the root certificates there instead of the system store, as OpenSSL does. The bundled Mozilla set stays in use, so these variables add root certificates and cannot limit trust to a private CA only. Kiri writes a warning when this occurs, and a company CA trusted in the keychain or system store is then not trusted.
+### Overrides
 
-If the system store causes a problem, set `KIRI_TLS_ROOTS=webpki`. Kiri then trusts only the bundled Mozilla set, as before: nothing is read from the system, so the roots an administrator distrusted are trusted again too. The Kiri app and the daemon do not read your shell environment; set the variable for them and restart Kiri:
+- **`SSL_CERT_FILE` and `SSL_CERT_DIR`** replace the system store as the source of
+  additional roots, as in OpenSSL. The Mozilla set stays active, so these variables
+  cannot restrict trust to a private CA. Kiri logs a warning, and a company CA
+  trusted only in the system store is no longer trusted.
+- **`KIRI_TLS_ROOTS=webpki`** trusts only the bundled Mozilla set. It also ignores the
+  administrator's distrust settings.
+- **`KIRI_SHARE_CA`** names a PEM file of additional roots for a Kiri Share edge only. A
+  file that cannot be parsed is an error.
+
+The app and the daemon do not read your shell environment. Set variables as follows,
+then restart Kiri:
 
 - **macOS**: `launchctl setenv KIRI_TLS_ROOTS webpki`
-- **Linux**: `sudo systemctl edit kiri`, add `Environment=KIRI_TLS_ROOTS=webpki` under `[Service]`, then `sudo systemctl restart kiri`.
-
-To trust a private certificate authority at a Kiri Share edge only, set `KIRI_SHARE_CA` to a PEM file of extra root certificates. Kiri adds them to the trusted roots for that edge only; a file that does not parse is an error, not a silent skip.
+- **Linux**: run `sudo systemctl edit kiri`, add
+  `Environment=KIRI_TLS_ROOTS=webpki` under `[Service]`, then run
+  `sudo systemctl restart kiri`.
 
 ## Known issues
 
-- **Mac: an attached USB device leaves your containers while the Mac
-  sleeps.** macOS takes USB devices off the bus when it sleeps, so a device
-  such as `/dev/ttyACM0` is gone from containers until the Mac wakes. Kiri
-  then attaches it again by itself. Kiri doesn't keep the Mac awake for a
-  device, since that would drain a laptop's battery. For a long job that
-  runs unattended (flashing boards, logging a serial port), keep the Mac
-  awake while it runs: `caffeinate -s` in a terminal (on power), or turn on
-  "Prevent automatic sleeping when the display is off" in System Settings
-  (Battery › Options on a laptop, Energy on a desktop Mac).
+### amd64 containers fail with `exec format error` on Apple silicon
 
-- **`docker build --add-host name:host-gateway` fails on a docker-container
-  builder** with `host-gateway is not supported by the docker-container
-  driver`. buildx refuses `host-gateway` for every builder except one using
-  the docker driver, and a builder made with `--driver docker-container`
-  is not one, so the build stops before Kiri sees it (Docker's own
-  docker-container builders do the same). Kiri's built-in builder, the
-  docker driver on Kiri's socket, supports it: Kiri adds the worker label
-  buildx reads (`org.mobyproject.buildkit.worker.moby.host-gateway-ip`) to
-  BuildKit's `ListWorkers` reply. On a docker-container builder, use the
-  address itself (`--add-host name:172.18.0.1` on Windows and Linux, the
-  default bridge's gateway; `198.19.248.254` on a Mac) or
-  `DOCKER_BUILDKIT=0`, where Kiri maps `host-gateway` itself.
+The `hvf` backend does not support Rosetta. Select the `vz` backend and install
+Rosetta, as described in [macOS VM backends](#macos-vm-backends).
 
-- **`docker build --platform linux/amd64,linux/arm64` fails** with
-  `docker exporter does not currently support exporting manifest lists`:
-  Kiri's builder loads one platform into Kiri per build. Build each
-  platform with its own `--platform`, or write all of them to an OCI
-  archive with `-o type=oci,dest=image.tar` and load it with
-  `docker load -i image.tar`; Kiri reads OCI image-layout archives.
+### USB devices disconnect while a Mac sleeps
 
-- **A build that cannot reach a registry says `not found`.** When BuildKit
-  cannot reach the registry (for example, no DNS in the builder), a base
-  image from a registry fails with `failed to resolve source metadata for
-  docker.io/library/alpine:3.15: docker.io/library/alpine:3.15: not found`,
-  even if `docker pull` already fetched that tag or digest
-  (`FROM alpine:3.13@sha256:...`). Kiri's builder asks Kiri's image mirror
-  first; the mirror serves only images no registry has (built, loaded,
-  committed, or tagged into another repository) and answers 404 for
-  registry tags and digests so BuildKit resolves them from the registry.
-  When the registry then can't be reached, BuildKit reports the mirror's
-  "not found" instead of the network error. A docker-container builder
-  with no mirror shows the real cause (`dial tcp: lookup
-  registry-1.docker.io ...`). The builder runs on the default bridge, so
-  check from a container there:
-  `docker run --rm alpine nslookup registry-1.docker.io`.
+macOS disconnects USB devices during sleep, so a device such as `/dev/ttyACM0` is
+unavailable to containers until the Mac wakes. Kiri then reattaches it. Kiri does not
+prevent sleep. For unattended work, run `caffeinate -s` while on power, or enable
+"Prevent automatic sleeping when the display is off" in System Settings (Battery ›
+Options on a laptop, Energy on a desktop).
 
-- **`type=cifs` (SMB) volumes don't mount yet.** Kiri's guest kernel has no
-  CIFS client, so a local-driver volume with `driver_opts: {type: cifs}`
-  fails the same way NFS-backed volumes did before NFS support landed.
-  SMB support is a separate change.
+### `--add-host name:host-gateway` fails with a docker-container builder
 
-- **`kiri build` from a git address is built by BuildKit, not by
-  Forge.** A build whose context is a git address (`kiri build
-  https://…/project.git`) or whose Dockerfile has `ADD <git address>` goes
-  to BuildKit for now, with a line saying why. Everything else is built
-  by Forge as before. Forge will fetch git addresses itself in a later
-  release.
+buildx returns `host-gateway is not supported by the docker-container driver` for
+every builder created with `--driver docker-container`, including Docker's. Use one
+of these instead:
 
-- **Mac: ICMP (`ping`) from containers to external hosts can receive no
-  replies.** Kiri's macOS VM uses Apple's `VZNATNetworkDeviceAttachment`
-  (`vmnet` shared NAT). When shared NAT is turned off, the VM has no `eth0`
-  NIC, so outbound TCP and DNS are relayed through the Mac host over vsock
-  while ICMP has no external relay or NAT path. When a VPN tunnel or network
-  extension is active, Kiri relays routed TCP destinations and DNS over vsock
-  while ICMP still goes out `eth0` instead of the tunnel. On some macOS 15+
-  configurations, `InternetSharing` also drops guest ICMP echo packets even
-  when TCP and DNS work. Use TCP or HTTP probes for reachability checks inside
-  macOS containers for now (#1413).
+- The `docker` driver on Kiri's socket, which supports `host-gateway`.
+- An explicit address: `198.19.248.254` on macOS, or the default bridge gateway on
+  Linux and Windows. Print the gateway with
+  `docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}'`.
+- `DOCKER_BUILDKIT=0`. Kiri then resolves `host-gateway` itself.
 
-- **Linux: a stale user fontconfig cache (`~/.cache/fontconfig`) can stall
-  WebKit2GTK on first window launch.** On some Ubuntu-based desktops, stale
-  `~/.cache/fontconfig/*.cache-*` files cause WebKit2GTK's `WebKitWebProcess`
-  to spin in user space before first paint. If the local window page has not
-  loaded after 5 seconds while `~/.cache/fontconfig` is populated, `kiri ui`
-  logs a warning to `~/.kiri/logs/ui.log`, records a bypass stamp, and
-  restarts the window with an isolated cache in `~/.kiri/cache/ui` without
-  deleting your files (`kiri doctor` notes the active bypass). Run
-  `fc-cache -rf` (or move `~/.cache/fontconfig` aside) to rebuild your user
-  fontconfig cache for all desktop apps; Kiri retires the bypass automatically
-  once the cache changes.
+### Multi-platform builds cannot be loaded directly
+
+`docker build --platform linux/amd64,linux/arm64` fails with `docker exporter does
+not currently support exporting manifest lists`. Build each platform separately, or
+write an OCI archive with `-o type=oci,dest=image.tar` and load it with
+`docker load -i image.tar`.
+
+### BuildKit reports `not found` when a registry is unreachable
+
+If the builder cannot reach a registry, for example because DNS fails, BuildKit
+reports `failed to resolve source metadata for <image>: <image>: not found`, even if
+the image was already pulled.
+
+BuildKit queries Kiri's image mirror first. The mirror serves only images that exist
+in no registry (built, loaded, committed or retagged) and returns 404 for others.
+When the registry then fails, BuildKit reports the mirror's 404 instead of the
+network error. The builder uses the default bridge, so test DNS from there:
+
+```sh
+docker run --rm alpine nslookup registry-1.docker.io
+```
+
+### SMB volumes are not supported on macOS
+
+The guest kernel has no CIFS client, so local volumes with
+`driver_opts: {type: cifs}` fail to mount.
+
+### Forge does not build from Git sources
+
+`kiri build https://.../project.git` and Dockerfiles containing `ADD <git address>`
+use BuildKit. `kiri build` prints the reason.
+
+### ICMP can fail with shared NAT on macOS
+
+This affects the `vz` backend with shared NAT. On some macOS 15 and later
+configurations, macOS Internet Sharing drops ICMP echo packets from the VM while TCP
+and DNS work ([#1413](https://github.com/libracoder/kiri/issues/1413)). Switch to
+userspace NAT with `kiri vm set --userspace-nat on`, then `kiri engine restart`.
+
+Userspace NAT relays ICMP echo itself. When shared NAT is off, or a VPN route or
+network extension is active, Kiri relays IPv4 echo requests through the Mac.
+
+### A stale fontconfig cache can block the Linux window
+
+On some Ubuntu-based desktops, stale files in `~/.cache/fontconfig` cause WebKitGTK
+to loop before it renders the window. If the page has not loaded after 5 seconds,
+`kiri ui` logs a warning to `~/.kiri/logs/ui.log` and restarts the window with an
+isolated cache in `~/.kiri/cache/ui`. Your files are not deleted, and `kiri doctor`
+reports the active workaround.
+
+To fix the cache for all applications, run `fc-cache -rf`. Kiri stops using the
+isolated cache when the user cache changes.

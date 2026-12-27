@@ -17,15 +17,16 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Write as _};
+use std::ops::Bound;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use redb::backends::FileBackend;
 use redb::{
-    CommitError, Database, DatabaseError, Durability, ReadOnlyDatabase, ReadableDatabase, ReadableTable,
-    StorageError, TableDefinition, TableError, TransactionError,
+    BackendError, CommitError, Database, DatabaseError, Durability, ReadOnlyDatabase, ReadableDatabase, ReadableTable,
+    StorageBackend, StorageError, TableDefinition, TableError, TransactionError,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -148,12 +149,283 @@ pub enum OpenOutcome {
     },
 }
 
+/// Persistence level requested for container table writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveDurability {
+    /// Non-durable in-memory commit (`Durability::None`), flushed later by
+    /// `kiri-sync`. Used for high-frequency container status updates.
+    Deferred,
+    /// Publishes all modified pages and the new header slot to the OS page
+    /// cache (`Durability::Immediate`) while handing off physical `fdatasync`
+    /// to `kiri-sync`. Survives immediate `SIGKILL`; at most one header slot
+    /// is ever unsynced on disk so power loss always retains a synced prior
+    /// slot. Used for container `create` and `remove` when `kiri-sync` is
+    /// running.
+    PageCache,
+    /// Full synchronous `Durability::Immediate` + `fdatasync` before return.
+    /// Used when `kiri-sync` is not running and for explicit durability calls.
+    Immediate,
+}
+
+/// How the caller should wake `kiri-sync` after a container save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncWake {
+    /// Nothing pending for `kiri-sync`.
+    None,
+    /// A `Durability::None` commit is pending; debounce before syncing.
+    Debounced,
+    /// A `PageCache` header slot was published; run `fdatasync` right away on
+    /// the background syncer so the next lifecycle write does not wait inline.
+    Immediate,
+}
+
+/// `redb` [`StorageBackend`] wrapper around [`FileBackend`] that lets
+/// [`SaveDurability::PageCache`] commits publish all pages and the updated
+/// header slot to the OS page cache while handing off the physical `fdatasync`
+/// to `kiri-sync`.
+///
+/// Safety invariants:
+/// 1. **Single unsynced slot:** Every `Durability::Immediate` transaction calls
+///    [`Self::flush_sync`] before beginning (via [`begin_immediate_write`]), so
+///    the current primary header slot is guaranteed on physical disk before
+///    `redb` overwrites the secondary slot. At most one header slot is ever
+///    unsynced.
+/// 2. **File growth and shrink barriers:** Growing the file (`set_len` larger
+///    than current length) sets `needs_growth_sync`, forcing the next
+///    `sync_data()` to run physically even inside a `DeferSyncGuard` so no
+///    header can ever point past durable EOF. Shrinking the file (`set_len`
+///    smaller than current length) flushes any unsynced slot first so
+///    truncation cannot discard pages referenced by the synced prior slot.
+/// 3. **Freed-page write barrier:** `redb` frees superseded pages immediately
+///    post-commit. Any [`StorageBackend::write`] while a slot is unsynced
+///    (whether during post-commit cleanup, cache eviction during
+///    `Durability::None`, or a `Database::close` cleanup commit) flushes the
+///    unsynced slot first so reused pages cannot overwrite the synced prior
+///    slot before the new slot is durable.
+/// 4. **Permanent I/O failure latch:** Any failed physical `sync_data()` sets
+///    `io_failed` permanently; every subsequent `write`, `set_len`, `sync_data`
+///    and `flush_sync` fails closed with `"Previous I/O error"`, preventing
+///    subsequent commits or `Database::close` from overwriting the last good
+///    slot after a writeback failure.
+/// 5. **Close serialization:** [`StorageBackend::close`] serializes with
+///    [`Self::flush_sync`] under `sync_mu` so a late background sync never
+///    touches a closed backend.
+#[derive(Debug)]
+struct DeferredSyncBackend {
+    inner: FileBackend,
+    defer_sync: AtomicBool,
+    needs_growth_sync: AtomicBool,
+    written_epoch: AtomicU64,
+    synced_epoch: AtomicU64,
+    sync_mu: Mutex<()>,
+    closed: AtomicBool,
+    io_failed: AtomicBool,
+    #[cfg(test)]
+    fail_next_sync: AtomicBool,
+    #[cfg(test)]
+    physical_syncs: AtomicU64,
+}
+
+impl DeferredSyncBackend {
+    fn new(file: File) -> Arc<Self> {
+        Arc::new(Self {
+            inner: FileBackend::new(file),
+            defer_sync: AtomicBool::new(false),
+            needs_growth_sync: AtomicBool::new(false),
+            written_epoch: AtomicU64::new(0),
+            synced_epoch: AtomicU64::new(0),
+            sync_mu: Mutex::new(()),
+            closed: AtomicBool::new(false),
+            io_failed: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_next_sync: AtomicBool::new(false),
+            #[cfg(test)]
+            physical_syncs: AtomicU64::new(0),
+        })
+    }
+
+    fn has_unsynced(&self) -> bool {
+        self.written_epoch.load(Ordering::Acquire) != self.synced_epoch.load(Ordering::Acquire)
+    }
+
+    fn is_io_failed(&self) -> bool {
+        self.io_failed.load(Ordering::Acquire)
+    }
+
+    fn check_not_failed(&self) -> Result<(), BackendError> {
+        if self.io_failed.load(Ordering::Acquire) {
+            return Err(BackendError::Io(io::Error::other(
+                "Previous I/O error: state.db sync failed",
+            )));
+        }
+        Ok(())
+    }
+
+    /// Caller must hold `self.sync_mu`. Executes a physical `fdatasync`,
+    /// latching `io_failed` permanently on failure.
+    fn sync_inner_locked(&self) -> Result<(), BackendError> {
+        self.check_not_failed()?;
+        #[cfg(test)]
+        if self.fail_next_sync.swap(false, Ordering::AcqRel) {
+            self.io_failed.store(true, Ordering::Release);
+            return Err(BackendError::Io(io::Error::other(
+                "injected state.db sync failure",
+            )));
+        }
+        let target = self.written_epoch.load(Ordering::Acquire);
+        if let Err(e) = self.inner.sync_data() {
+            self.io_failed.store(true, Ordering::Release);
+            return Err(e);
+        }
+        self.needs_growth_sync.store(false, Ordering::Release);
+        self.synced_epoch.store(target, Ordering::Release);
+        #[cfg(test)]
+        self.physical_syncs.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn flush_sync_backend(&self) -> Result<bool, BackendError> {
+        self.check_not_failed()?;
+        if !self.has_unsynced() {
+            return Ok(false);
+        }
+        let _g = self.sync_mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_not_failed()?;
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let target = self.written_epoch.load(Ordering::Acquire);
+        if self.synced_epoch.load(Ordering::Acquire) == target {
+            return Ok(false);
+        }
+        self.sync_inner_locked()?;
+        Ok(true)
+    }
+
+    fn flush_sync(&self) -> io::Result<bool> {
+        self.flush_sync_backend().map_err(backend_err_to_io)
+    }
+}
+
+struct DeferSyncGuard<'a>(&'a DeferredSyncBackend);
+
+impl<'a> DeferSyncGuard<'a> {
+    fn new(backend: &'a DeferredSyncBackend) -> Self {
+        backend.defer_sync.store(true, Ordering::Release);
+        Self(backend)
+    }
+}
+
+impl Drop for DeferSyncGuard<'_> {
+    fn drop(&mut self) {
+        self.0.defer_sync.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Debug)]
+struct SharedBackend(Arc<DeferredSyncBackend>);
+
+impl StorageBackend for SharedBackend {
+    fn len(&self) -> Result<u64, BackendError> {
+        self.0.inner.len()
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
+        self.0.inner.read(offset, out)
+    }
+
+    fn set_len(&self, len: u64) -> Result<(), BackendError> {
+        self.0.check_not_failed()?;
+        let cur_len = self.0.inner.len()?;
+        if len < cur_len && self.0.has_unsynced() {
+            self.0.flush_sync_backend()?;
+        }
+        self.0.inner.set_len(len)?;
+        if len > cur_len {
+            self.0.needs_growth_sync.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn sync_data(&self) -> Result<(), BackendError> {
+        self.0.check_not_failed()?;
+        let deferring = self.0.defer_sync.load(Ordering::Acquire);
+        if deferring && !self.0.needs_growth_sync.load(Ordering::Acquire) {
+            self.0.written_epoch.fetch_add(1, Ordering::AcqRel);
+            return Ok(());
+        }
+        let _g = self.0.sync_mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.0.sync_inner_locked()
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
+        self.0.check_not_failed()?;
+        if self.0.has_unsynced() {
+            self.0.flush_sync_backend()?;
+        }
+        self.0.inner.write(offset, data)
+    }
+
+    fn close(&self) -> Result<(), BackendError> {
+        let _g = self.0.sync_mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.0.closed.store(true, Ordering::Release);
+        self.0.inner.close()
+    }
+
+    fn try_lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<bool, BackendError> {
+        self.0.inner.try_lock_range(start, end)
+    }
+
+    fn try_lock_shared_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<bool, BackendError> {
+        self.0.inner.try_lock_shared_range(start, end)
+    }
+
+    fn lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<(), BackendError> {
+        self.0.inner.lock_range(start, end)
+    }
+
+    fn lock_shared_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<(), BackendError> {
+        self.0.inner.lock_shared_range(start, end)
+    }
+
+    fn unlock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<(), BackendError> {
+        self.0.inner.unlock_range(start, end)
+    }
+
+    fn query_lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<bool, BackendError> {
+        self.0.inner.query_lock_range(start, end)
+    }
+}
+
+type RwDb = (Database, Arc<DeferredSyncBackend>);
+
+fn begin_immediate_write(
+    db: &Database,
+    backend: &DeferredSyncBackend,
+) -> io::Result<redb::WriteTransaction> {
+    if backend.flush_sync()? {
+        note_sync();
+    }
+    let mut tx = db.begin_write().map_err(tx_err_to_io)?;
+    tx.set_durability(Durability::Immediate).map_err(set_dur_err_to_io)?;
+    Ok(tx)
+}
+
+fn backend_err_to_io(e: BackendError) -> io::Error {
+    match e {
+        BackendError::Io(ioe) => ioe,
+        BackendError::Other(other) => io::Error::other(other),
+        BackendError::Unsupported => io::Error::new(io::ErrorKind::Unsupported, "unsupported storage backend operation"),
+        other => io::Error::other(other.to_string()),
+    }
+}
+
 #[derive(Default)]
 enum DbHandle {
     #[default]
     None,
     ReadOnly(ReadOnlyDatabase),
-    ReadWrite(Database),
+    ReadWrite(Database, Arc<DeferredSyncBackend>),
 }
 
 impl DbHandle {
@@ -162,7 +434,11 @@ impl DbHandle {
     }
 
     fn is_writable(&self) -> bool {
-        matches!(self, DbHandle::ReadWrite(_))
+        matches!(self, DbHandle::ReadWrite(_, _))
+    }
+
+    fn is_io_failed(&self) -> bool {
+        matches!(self, DbHandle::ReadWrite(_, b) if b.is_io_failed())
     }
 
     fn close_and_clear(&mut self) {
@@ -171,8 +447,9 @@ impl DbHandle {
             DbHandle::ReadOnly(ro) => {
                 let _ = ro.close();
             }
-            DbHandle::ReadWrite(db) => {
+            DbHandle::ReadWrite(db, backend) => {
                 let _ = db.close();
+                drop(backend);
             }
         }
     }
@@ -221,6 +498,10 @@ struct Inner {
     /// Copies produced by deferred `retry_corrupt_recovery` or unreadable-row
     /// quarantine waiting to be merged into `Engine`'s damage view.
     recovered_copies: Vec<PathBuf>,
+    /// Unreadable legacy rollback JSON errors observed during boot (for
+    /// example `EACCES` or `EIO` reading `volumes.json` or `networks.json`),
+    /// merged into `Engine`'s damage view so cleanup stays conservative.
+    legacy_read_errors: Vec<String>,
     /// Set whenever a `Durability::None` commit succeeded since the last
     /// `Durability::Immediate` commit.
     dirty_since_sync: bool,
@@ -323,13 +604,13 @@ impl StateDb {
         match fs::metadata(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 match create_and_publish_new_db(&path, false, None) {
-                    Ok(db) => {
+                    Ok((db, backend)) => {
                         let migrated = read_migrated_flags(&db)?;
                         Ok((
                             Arc::new(Self::from_inner(
                                 path,
                                 Inner {
-                                    db: DbHandle::ReadWrite(db),
+                                    db: DbHandle::ReadWrite(db, backend),
                                     migrated,
                                     ..Default::default()
                                 },
@@ -353,14 +634,14 @@ impl StateDb {
             Ok(meta) => {
                 let file_id = Some((meta.dev(), meta.ino()));
                 match open_existing_rw_db(&path) {
-                    Ok(db) => {
+                    Ok((db, backend)) => {
                         verify_and_init_tables(&db)?;
                         let migrated = read_migrated_flags(&db)?;
                         Ok((
                             Arc::new(Self::from_inner(
                                 path,
                                 Inner {
-                                    db: DbHandle::ReadWrite(db),
+                                    db: DbHandle::ReadWrite(db, backend),
                                     migrated,
                                     ..Default::default()
                                 },
@@ -459,14 +740,14 @@ impl StateDb {
         {
             match revalidate_corrupt_under_lock(path)? {
                 Revalidated::StillCorrupt => {}
-                Revalidated::Repaired(db) => {
+                Revalidated::Repaired((db, backend)) => {
                     verify_and_init_tables(&db)?;
                     let migrated = read_migrated_flags(&db)?;
                     return Ok((
                         Arc::new(Self::from_inner(
                             path.to_path_buf(),
                             Inner {
-                                db: DbHandle::ReadWrite(db),
+                                db: DbHandle::ReadWrite(db, backend),
                                 migrated,
                                 ..Default::default()
                             },
@@ -513,13 +794,13 @@ impl StateDb {
         };
         let root = path.parent().unwrap_or(Path::new("."));
         match build_and_swap_recovery_db(path, root) {
-            Ok(db) => {
+            Ok((db, backend)) => {
                 let migrated = read_migrated_flags(&db)?;
                 Ok((
                     Arc::new(Self::from_inner(
                         path.to_path_buf(),
                         Inner {
-                            db: DbHandle::ReadWrite(db),
+                            db: DbHandle::ReadWrite(db, backend),
                             migrated,
                             ..Default::default()
                         },
@@ -595,6 +876,20 @@ impl StateDb {
         (copies, pending, g.pending_corrupt_db)
     }
 
+    /// Records a non-`NotFound` error reading a legacy rollback `.json` file
+    /// at boot so `Engine` keeps damage protection active instead of treating
+    /// an unreadable file as unchanged.
+    pub fn record_legacy_read_error(&self, msg: String) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.legacy_read_errors.push(msg);
+    }
+
+    /// Takes any legacy rollback JSON read errors recorded at boot.
+    pub fn take_legacy_read_errors(&self) -> Vec<String> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut g.legacy_read_errors)
+    }
+
     /// Records the legacy `.json` SHA-256 fingerprint and seen IDs/names read
     /// at boot so deferred or read-only saves commit them atomically on the
     /// next writable transaction for that table.
@@ -622,7 +917,7 @@ impl StateDb {
         let (fp, ids_bytes) = match &g.db {
             DbHandle::None => return Ok(None),
             DbHandle::ReadOnly(ro) => (read_meta_bytes_ro(ro, &fp_key)?, read_meta_bytes_ro(ro, &ids_key)?),
-            DbHandle::ReadWrite(db) => (read_meta_bytes(db, &fp_key)?, read_meta_bytes(db, &ids_key)?),
+            DbHandle::ReadWrite(db, _) => (read_meta_bytes(db, &fp_key)?, read_meta_bytes(db, &ids_key)?),
         };
         let (Some(fp), Some(ids_bytes)) = (fp, ids_bytes) else {
             return Ok(None);
@@ -660,9 +955,8 @@ impl StateDb {
         }
         let next_map: Option<HashMap<String, Vec<u8>>> =
             entries.map(|e| e.iter().cloned().collect());
-        self.run_write_with_retry(&mut g, |db, inner| {
-            let mut tx = db.begin_write().map_err(tx_err_to_io)?;
-            tx.set_durability(Durability::Immediate).map_err(set_dur_err_to_io)?;
+        self.run_write_with_retry(&mut g, |db, backend, inner, _| {
+            let tx = begin_immediate_write(db, backend)?;
             {
                 if let Some(next) = next_map.as_ref() {
                     let preserved = inner.preserved_keys_for(kind);
@@ -688,7 +982,6 @@ impl StateDb {
                 }
             }
             tx.commit().map_err(commit_err_to_io)?;
-            note_sync();
             Ok(())
         })?;
         g.dirty_since_sync = false;
@@ -736,7 +1029,7 @@ impl StateDb {
                 if meta.len() > 0 {
                     match revalidate_corrupt_under_lock(&self.path) {
                         Ok(Revalidated::StillCorrupt) => {}
-                        Ok(Revalidated::Repaired(valid_db)) => {
+                        Ok(Revalidated::Repaired((valid_db, _))) => {
                             let _ = valid_db.close();
                             return Err(io::Error::other(
                                 "state.db is now readable (repaired by another process); restart required",
@@ -755,10 +1048,10 @@ impl StateDb {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 // Only continue if we already saved the corrupt copy earlier;
                 // otherwise we cannot tell what happened to the file.
-                if g.corrupt_copy_saved.is_none()
+                if !g.corrupt_copy_saved.as_ref().is_some_and(|p| p.is_file())
                     && kiri_image::jsonfile::kept_copies(&self.path)
                         .ok()
-                        .and_then(|v| v.into_iter().last())
+                        .and_then(|v| v.into_iter().filter(|p| p.is_file()).last())
                         .is_none()
                 {
                     return Err(e);
@@ -768,32 +1061,35 @@ impl StateDb {
         }
 
         let copy = match g.corrupt_copy_saved.clone() {
-            Some(existing) => existing,
-            None => match copy_corrupt_db(&self.path) {
-                Ok(c) => {
-                    g.corrupt_copy_saved = Some(c.clone());
-                    c
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    match kiri_image::jsonfile::kept_copies(&self.path)
-                        .ok()
-                        .and_then(|v| v.into_iter().last())
-                    {
-                        Some(existing) => {
-                            g.corrupt_copy_saved = Some(existing.clone());
-                            existing
-                        }
-                        None => return Err(e),
+            Some(existing) if existing.is_file() => existing,
+            _ => {
+                g.corrupt_copy_saved = None;
+                match copy_corrupt_db(&self.path) {
+                    Ok(c) => {
+                        g.corrupt_copy_saved = Some(c.clone());
+                        c
                     }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        match kiri_image::jsonfile::kept_copies(&self.path)
+                            .ok()
+                            .and_then(|v| v.into_iter().filter(|p| p.is_file()).last())
+                        {
+                            Some(existing) => {
+                                g.corrupt_copy_saved = Some(existing.clone());
+                                existing
+                            }
+                            None => return Err(e),
+                        }
+                    }
+                    Err(e) => return Err(e),
                 }
-                Err(e) => return Err(e),
-            },
+            }
         };
         let root = self.path.parent().unwrap_or(Path::new("."));
-        let db = build_and_swap_recovery_db(&self.path, root)?;
+        let (db, backend) = build_and_swap_recovery_db(&self.path, root)?;
         let migrated = read_migrated_flags(&db)?;
         g.db.close_and_clear();
-        g.db = DbHandle::ReadWrite(db);
+        g.db = DbHandle::ReadWrite(db, backend);
         g.io_reset = false;
         g.migrated = migrated;
         g.pending_corrupt_db = false;
@@ -817,10 +1113,10 @@ impl StateDb {
             return Ok(());
         }
         match open_existing_rw_db(&self.path) {
-            Ok(db) => {
+            Ok((db, backend)) => {
                 verify_and_init_tables(&db)?;
                 let migrated = read_migrated_flags(&db)?;
-                g.db = DbHandle::ReadWrite(db);
+                g.db = DbHandle::ReadWrite(db, backend);
                 g.migrated = migrated;
                 g.io_reset = false;
                 Ok(())
@@ -873,11 +1169,10 @@ impl StateDb {
                 _ => None,
             };
             if let Some(def) = tbl_def {
-                let DbHandle::ReadWrite(db) = &g.db else {
+                let DbHandle::ReadWrite(db, backend) = &g.db else {
                     return Err(io::Error::other("state.db is not writable"));
                 };
-                let mut tx = db.begin_write().map_err(tx_err_to_io)?;
-                tx.set_durability(Durability::Immediate).map_err(set_dur_err_to_io)?;
+                let tx = begin_immediate_write(db, backend)?;
                 {
                     let mut live = tx.open_table(def).map_err(tbl_err_to_io)?;
                     if live.get(key.as_str()).map_err(storage_err_to_io)?.is_some_and(|v| v.value() == raw.as_slice()) {
@@ -885,7 +1180,6 @@ impl StateDb {
                     }
                 }
                 tx.commit().map_err(commit_err_to_io)?;
-                note_sync();
                 g.dirty_since_sync = false;
             }
             g.preserved_unreadable.remove(&(kind.clone(), key.clone()));
@@ -940,12 +1234,12 @@ impl StateDb {
                 }
                 Ok(_) => open_existing_rw_db(&self.path)
                     .map_err(db_err_to_io)
-                    .and_then(|db| verify_and_init_tables(&db).map(|()| db)),
+                    .and_then(|(db, backend)| verify_and_init_tables(&db).map(|()| (db, backend))),
             };
             match opened {
-                Ok(db) => {
+                Ok((db, backend)) => {
                     let migrated = read_migrated_flags(&db)?;
-                    g.db = DbHandle::ReadWrite(db);
+                    g.db = DbHandle::ReadWrite(db, backend);
                     g.migrated = migrated;
                     g.io_reset = false;
                 }
@@ -971,15 +1265,16 @@ impl StateDb {
     fn run_write_with_retry<T>(
         &self,
         g: &mut Inner,
-        mut op: impl FnMut(&Database, &Inner) -> io::Result<T>,
+        mut op: impl FnMut(&Database, &DeferredSyncBackend, &Inner, bool) -> io::Result<T>,
     ) -> io::Result<T> {
         for attempt in 0..2 {
             self.ensure_writable_locked(g)?;
             let res = self.flush_preserved_unreadable_locked(g).and_then(|()| {
-                let DbHandle::ReadWrite(db) = &g.db else {
+                let DbHandle::ReadWrite(db, backend) = &g.db else {
                     return Err(io::Error::other("state.db is not open"));
                 };
-                op(db, g)
+                backend.check_not_failed().map_err(backend_err_to_io)?;
+                op(db, backend, g, attempt > 0)
             });
             match res {
                 Ok(v) => return Ok(v),
@@ -1010,7 +1305,7 @@ impl StateDb {
         match &g.db {
             DbHandle::None => Ok(false),
             DbHandle::ReadOnly(ro) => read_migrated_flag_ro(ro, key),
-            DbHandle::ReadWrite(db) => read_migrated_flag(db, key),
+            DbHandle::ReadWrite(db, _) => read_migrated_flag(db, key),
         }
     }
 
@@ -1029,17 +1324,15 @@ impl StateDb {
             _ => None,
         };
         let mut written_copy: Option<PathBuf> = None;
-        let exported = if let (DbHandle::ReadWrite(db), Some(tbl_def)) = (&g.db, table) {
+        let exported = if let (DbHandle::ReadWrite(db, backend), Some(tbl_def)) = (&g.db, table) {
             write_corrupt_row_copy(&self.path, kind, key, raw).and_then(|copy| {
                 written_copy = Some(copy.clone());
-                let mut tx = db.begin_write().map_err(tx_err_to_io)?;
-                tx.set_durability(Durability::Immediate).map_err(set_dur_err_to_io)?;
+                let tx = begin_immediate_write(db, backend)?;
                 {
                     let mut live = tx.open_table(tbl_def).map_err(tbl_err_to_io)?;
                     let _ = live.remove(key).map_err(storage_err_to_io)?;
                 }
                 tx.commit().map_err(commit_err_to_io)?;
-                note_sync();
                 Ok(copy)
             })
         } else {
@@ -1103,7 +1396,7 @@ impl StateDb {
         let out = match &g.db {
             DbHandle::None => return Ok(Vec::new()),
             DbHandle::ReadOnly(ro) => read_bytes_table_ro(ro, CONTAINERS)?,
-            DbHandle::ReadWrite(db) => read_bytes_table(db, CONTAINERS)?,
+            DbHandle::ReadWrite(db, _) => read_bytes_table(db, CONTAINERS)?,
         };
         g.last_containers = Some(out.iter().cloned().collect());
         Ok(out)
@@ -1130,9 +1423,8 @@ impl StateDb {
         if !g.db.is_writable() && !g.io_reset {
             return Ok(());
         }
-        self.run_write_with_retry(&mut g, |db, inner| {
-            let mut tx = db.begin_write().map_err(tx_err_to_io)?;
-            tx.set_durability(Durability::Immediate).map_err(set_dur_err_to_io)?;
+        self.run_write_with_retry(&mut g, |db, backend, inner, _| {
+            let tx = begin_immediate_write(db, backend)?;
             {
                 let mut tbl = tx.open_table(CONTAINERS).map_err(tbl_err_to_io)?;
                 clear_bytes_table(&mut tbl)?;
@@ -1147,7 +1439,6 @@ impl StateDb {
                 }
             }
             tx.commit().map_err(commit_err_to_io)?;
-            note_sync();
             Ok(())
         })?;
         g.dirty_since_sync = false;
@@ -1159,17 +1450,20 @@ impl StateDb {
 
     /// Saves container records incrementally.
     ///
-    /// Commits with `Durability::None` when `kiri-sync` is active
-    /// (`immediate == false`) so container creates, status updates, and
-    /// removes never wait on an inline `fsync` (matching the background
-    /// syncer contract). Commits with `Durability::Immediate` when marking
-    /// `KEY_CONTAINERS` migrated for the first time, when flushing this
-    /// table's pending `META_BYTES`, or when `immediate == true` (no
-    /// background syncer).
+    /// - [`SaveDurability::Deferred`]: commits with `Durability::None` (no
+    ///   disk I/O inline) and asks the caller to wake `kiri-sync` with
+    ///   [`SyncWake::Debounced`]. Used for high-frequency status updates.
+    /// - [`SaveDurability::PageCache`]: publishes all modified pages and the
+    ///   new header slot to the OS page cache via `Durability::Immediate`
+    ///   while handing off physical `fdatasync` to `kiri-sync`
+    ///   ([`SyncWake::Immediate`]). Survives immediate `SIGKILL` without
+    ///   stalling `create`/`remove` on disk sync.
+    /// - [`SaveDurability::Immediate`]: full synchronous `Durability::Immediate`
+    ///   + `fdatasync` before returning.
     ///
-    /// Returns `Ok(true)` if a `Durability::None` commit needs the syncer,
-    /// `Ok(false)` if nothing changed or the commit was already durable.
-    pub fn save_containers(&self, entries: &[(String, Vec<u8>)], immediate: bool) -> io::Result<bool> {
+    /// First-time migration markers and pending `META_BYTES` flushes always
+    /// commit with full synchronous `fdatasync`.
+    pub fn save_containers(&self, entries: &[(String, Vec<u8>)], mode: SaveDurability) -> io::Result<SyncWake> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.closed {
             return Err(io::Error::other("state.db is closed"));
@@ -1179,26 +1473,57 @@ impl StateDb {
         if !needs_marker_pre
             && !g.pending_corrupt_db
             && !g.io_reset
+            && !g.db.is_io_failed()
+            && !(mode != SaveDurability::Deferred && g.dirty_since_sync)
             && g.pending_meta_bytes[TableKind::Containers as usize].is_empty()
             && g.preserved_unreadable.is_empty()
             && let Some(prev) = g.last_containers.as_ref()
             && *prev == next
         {
-            return Ok(false);
+            return match mode {
+                SaveDurability::Deferred => Ok(SyncWake::None),
+                SaveDurability::PageCache => {
+                    if let DbHandle::ReadWrite(_, backend) = &g.db
+                        && backend.has_unsynced()
+                    {
+                        Ok(SyncWake::Immediate)
+                    } else {
+                        Ok(SyncWake::None)
+                    }
+                }
+                SaveDurability::Immediate => {
+                    if let DbHandle::ReadWrite(_, backend) = &g.db {
+                        match backend.flush_sync() {
+                            Ok(true) => note_sync(),
+                            Ok(false) => {}
+                            Err(e) => {
+                                g.reset_after_io_error();
+                                return Err(e);
+                            }
+                        }
+                    }
+                    Ok(SyncWake::None)
+                }
+            };
         }
-        let mut used_immediate = immediate;
-        self.run_write_with_retry(&mut g, |db, inner| {
+        let mut wake = SyncWake::None;
+        let mut clear_dirty = false;
+        self.run_write_with_retry(&mut g, |db, backend, inner, retrying| {
             let needs_marker = !inner.migrated_flag(TableKind::Containers);
             let pending_meta = &inner.pending_meta_bytes[TableKind::Containers as usize];
             let has_pending_meta = !pending_meta.is_empty();
             let prev = inner.last_containers.as_ref();
-            let durable_now = immediate || needs_marker || has_pending_meta;
-            used_immediate = durable_now;
+            let durable_tx = mode != SaveDurability::Deferred || needs_marker || has_pending_meta || retrying;
+            let defer_fsync = mode == SaveDurability::PageCache && !needs_marker && !has_pending_meta && !retrying;
             let preserved = inner.preserved_keys_for(TableKind::Containers);
 
-            let mut tx = db.begin_write().map_err(tx_err_to_io)?;
-            tx.set_durability(if durable_now { Durability::Immediate } else { Durability::None })
-                .map_err(set_dur_err_to_io)?;
+            let tx = if durable_tx {
+                begin_immediate_write(db, backend)?
+            } else {
+                let mut tx = db.begin_write().map_err(tx_err_to_io)?;
+                tx.set_durability(Durability::None).map_err(set_dur_err_to_io)?;
+                tx
+            };
             {
                 let mut tbl = tx.open_table(CONTAINERS).map_err(tbl_err_to_io)?;
                 write_bytes_diff(&mut tbl, prev, &next, &preserved)?;
@@ -1213,22 +1538,33 @@ impl StateDb {
                     }
                 }
             }
-            tx.commit().map_err(commit_err_to_io)?;
-            if durable_now {
-                note_sync();
+            if defer_fsync {
+                let _defer = DeferSyncGuard::new(backend);
+                tx.commit().map_err(commit_err_to_io)?;
+                clear_dirty = true;
+                wake = SyncWake::Immediate;
+            } else {
+                tx.commit().map_err(commit_err_to_io)?;
+                if durable_tx {
+                    note_sync();
+                    clear_dirty = true;
+                    wake = SyncWake::None;
+                } else {
+                    clear_dirty = false;
+                    wake = SyncWake::Debounced;
+                }
             }
             Ok(())
         })?;
         g.set_migrated_flag(TableKind::Containers, true);
         g.pending_meta_bytes[TableKind::Containers as usize].clear();
         g.last_containers = Some(next);
-        if used_immediate {
+        if clear_dirty {
             g.dirty_since_sync = false;
-            Ok(false)
         } else {
             g.dirty_since_sync = true;
-            Ok(true)
         }
+        Ok(wake)
     }
 
     /// Loads all volume records `(name, json_bytes)` and seeds the diff cache.
@@ -1240,7 +1576,7 @@ impl StateDb {
         let out = match &g.db {
             DbHandle::None => return Ok(Vec::new()),
             DbHandle::ReadOnly(ro) => read_bytes_table_ro(ro, VOLUMES)?,
-            DbHandle::ReadWrite(db) => read_bytes_table(db, VOLUMES)?,
+            DbHandle::ReadWrite(db, _) => read_bytes_table(db, VOLUMES)?,
         };
         g.last_volumes = Some(out.iter().cloned().collect());
         Ok(out)
@@ -1267,9 +1603,8 @@ impl StateDb {
         if !g.db.is_writable() && !g.io_reset {
             return Ok(());
         }
-        self.run_write_with_retry(&mut g, |db, inner| {
-            let mut tx = db.begin_write().map_err(tx_err_to_io)?;
-            tx.set_durability(Durability::Immediate).map_err(set_dur_err_to_io)?;
+        self.run_write_with_retry(&mut g, |db, backend, inner, _| {
+            let tx = begin_immediate_write(db, backend)?;
             {
                 let mut tbl = tx.open_table(VOLUMES).map_err(tbl_err_to_io)?;
                 clear_bytes_table(&mut tbl)?;
@@ -1284,7 +1619,6 @@ impl StateDb {
                 }
             }
             tx.commit().map_err(commit_err_to_io)?;
-            note_sync();
             Ok(())
         })?;
         g.dirty_since_sync = false;
@@ -1306,6 +1640,7 @@ impl StateDb {
         if g.migrated_flag(TableKind::Volumes)
             && !g.pending_corrupt_db
             && !g.io_reset
+            && !g.db.is_io_failed()
             && g.pending_meta_bytes[TableKind::Volumes as usize].is_empty()
             && g.preserved_unreadable.is_empty()
             && let Some(prev) = g.last_volumes.as_ref()
@@ -1313,14 +1648,13 @@ impl StateDb {
         {
             return Ok(false);
         }
-        self.run_write_with_retry(&mut g, |db, inner| {
+        self.run_write_with_retry(&mut g, |db, backend, inner, _| {
             let needs_marker = !inner.migrated_flag(TableKind::Volumes);
             let pending_meta = &inner.pending_meta_bytes[TableKind::Volumes as usize];
             let has_pending_meta = !pending_meta.is_empty();
             let prev = inner.last_volumes.as_ref();
             let preserved = inner.preserved_keys_for(TableKind::Volumes);
-            let mut tx = db.begin_write().map_err(tx_err_to_io)?;
-            tx.set_durability(Durability::Immediate).map_err(set_dur_err_to_io)?;
+            let tx = begin_immediate_write(db, backend)?;
             {
                 let mut tbl = tx.open_table(VOLUMES).map_err(tbl_err_to_io)?;
                 write_bytes_diff(&mut tbl, prev, &next, &preserved)?;
@@ -1336,7 +1670,6 @@ impl StateDb {
                 }
             }
             tx.commit().map_err(commit_err_to_io)?;
-            note_sync();
             Ok(())
         })?;
         g.dirty_since_sync = false;
@@ -1355,7 +1688,7 @@ impl StateDb {
         let out = match &g.db {
             DbHandle::None => return Ok(HashMap::new()),
             DbHandle::ReadOnly(ro) => read_u64_table_ro(ro, VOLUME_SIZES)?,
-            DbHandle::ReadWrite(db) => read_u64_table(db, VOLUME_SIZES)?,
+            DbHandle::ReadWrite(db, _) => read_u64_table(db, VOLUME_SIZES)?,
         };
         g.last_volume_sizes = Some(out.clone());
         Ok(out)
@@ -1368,9 +1701,8 @@ impl StateDb {
         if !g.db.is_writable() && !g.io_reset {
             return Ok(());
         }
-        self.run_write_with_retry(&mut g, |db, _| {
-            let mut tx = db.begin_write().map_err(tx_err_to_io)?;
-            tx.set_durability(Durability::Immediate).map_err(set_dur_err_to_io)?;
+        self.run_write_with_retry(&mut g, |db, backend, _, _| {
+            let tx = begin_immediate_write(db, backend)?;
             {
                 let mut tbl = tx.open_table(VOLUME_SIZES).map_err(tbl_err_to_io)?;
                 clear_u64_table(&mut tbl)?;
@@ -1381,7 +1713,6 @@ impl StateDb {
                 meta.insert(KEY_VOLUME_SIZES, 1u64).map_err(storage_err_to_io)?;
             }
             tx.commit().map_err(commit_err_to_io)?;
-            note_sync();
             Ok(())
         })?;
         g.dirty_since_sync = false;
@@ -1401,19 +1732,25 @@ impl StateDb {
         if g.migrated_flag(TableKind::VolumeSizes)
             && !g.pending_corrupt_db
             && !g.io_reset
+            && !g.db.is_io_failed()
             && let Some(prev) = g.last_volume_sizes.as_ref()
             && prev == sizes
         {
             return Ok(false);
         }
         let mut used_immediate = false;
-        self.run_write_with_retry(&mut g, |db, inner| {
+        self.run_write_with_retry(&mut g, |db, backend, inner, retrying| {
             let needs_marker = !inner.migrated_flag(TableKind::VolumeSizes);
-            used_immediate = needs_marker;
+            let durable_now = needs_marker || retrying;
+            used_immediate = durable_now;
             let prev = inner.last_volume_sizes.as_ref();
-            let mut tx = db.begin_write().map_err(tx_err_to_io)?;
-            tx.set_durability(if needs_marker { Durability::Immediate } else { Durability::None })
-                .map_err(set_dur_err_to_io)?;
+            let tx = if durable_now {
+                begin_immediate_write(db, backend)?
+            } else {
+                let mut tx = db.begin_write().map_err(tx_err_to_io)?;
+                tx.set_durability(Durability::None).map_err(set_dur_err_to_io)?;
+                tx
+            };
             {
                 let mut tbl = tx.open_table(VOLUME_SIZES).map_err(tbl_err_to_io)?;
                 write_u64_diff(&mut tbl, prev, sizes)?;
@@ -1423,7 +1760,7 @@ impl StateDb {
                 }
             }
             tx.commit().map_err(commit_err_to_io)?;
-            if needs_marker {
+            if durable_now {
                 note_sync();
             }
             Ok(())
@@ -1448,7 +1785,7 @@ impl StateDb {
         let out = match &g.db {
             DbHandle::None => return Ok(Vec::new()),
             DbHandle::ReadOnly(ro) => read_bytes_table_ro(ro, NETWORKS)?,
-            DbHandle::ReadWrite(db) => read_bytes_table(db, NETWORKS)?,
+            DbHandle::ReadWrite(db, _) => read_bytes_table(db, NETWORKS)?,
         };
         g.last_networks = Some(out.iter().cloned().collect());
         Ok(out)
@@ -1475,9 +1812,8 @@ impl StateDb {
         if !g.db.is_writable() && !g.io_reset {
             return Ok(());
         }
-        self.run_write_with_retry(&mut g, |db, inner| {
-            let mut tx = db.begin_write().map_err(tx_err_to_io)?;
-            tx.set_durability(Durability::Immediate).map_err(set_dur_err_to_io)?;
+        self.run_write_with_retry(&mut g, |db, backend, inner, _| {
+            let tx = begin_immediate_write(db, backend)?;
             {
                 let mut tbl = tx.open_table(NETWORKS).map_err(tbl_err_to_io)?;
                 clear_bytes_table(&mut tbl)?;
@@ -1492,7 +1828,6 @@ impl StateDb {
                 }
             }
             tx.commit().map_err(commit_err_to_io)?;
-            note_sync();
             Ok(())
         })?;
         g.dirty_since_sync = false;
@@ -1514,6 +1849,7 @@ impl StateDb {
         if g.migrated_flag(TableKind::Networks)
             && !g.pending_corrupt_db
             && !g.io_reset
+            && !g.db.is_io_failed()
             && g.pending_meta_bytes[TableKind::Networks as usize].is_empty()
             && g.preserved_unreadable.is_empty()
             && let Some(prev) = g.last_networks.as_ref()
@@ -1521,14 +1857,13 @@ impl StateDb {
         {
             return Ok(false);
         }
-        self.run_write_with_retry(&mut g, |db, inner| {
+        self.run_write_with_retry(&mut g, |db, backend, inner, _| {
             let needs_marker = !inner.migrated_flag(TableKind::Networks);
             let pending_meta = &inner.pending_meta_bytes[TableKind::Networks as usize];
             let has_pending_meta = !pending_meta.is_empty();
             let prev = inner.last_networks.as_ref();
             let preserved = inner.preserved_keys_for(TableKind::Networks);
-            let mut tx = db.begin_write().map_err(tx_err_to_io)?;
-            tx.set_durability(Durability::Immediate).map_err(set_dur_err_to_io)?;
+            let tx = begin_immediate_write(db, backend)?;
             {
                 let mut tbl = tx.open_table(NETWORKS).map_err(tbl_err_to_io)?;
                 write_bytes_diff(&mut tbl, prev, &next, &preserved)?;
@@ -1544,7 +1879,6 @@ impl StateDb {
                 }
             }
             tx.commit().map_err(commit_err_to_io)?;
-            note_sync();
             Ok(())
         })?;
         g.dirty_since_sync = false;
@@ -1554,17 +1888,63 @@ impl StateDb {
         Ok(true)
     }
 
-    /// Flushes all pending `Durability::None` commits to disk with an
-    /// immediate commit (`fsync`). No-op if nothing non-durable is pending.
+    /// Runs `fdatasync` for any header slot already published to the OS page
+    /// cache by [`SaveDurability::PageCache`], without taking a `redb` write
+    /// transaction or holding `StateDb::inner` across disk I/O.
+    pub fn flush_slot_sync(&self) -> io::Result<bool> {
+        let backend = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.closed {
+                return Ok(false);
+            }
+            match &g.db {
+                DbHandle::ReadWrite(_, backend) if backend.has_unsynced() || backend.is_io_failed() => {
+                    Arc::clone(backend)
+                }
+                _ => return Ok(false),
+            }
+        };
+        let synced = backend.flush_sync()?;
+        if synced {
+            note_sync();
+        }
+        Ok(synced)
+    }
+
+    /// Flushes all pending `Durability::None` commits and any unsynced
+    /// `PageCache` header slot to physical disk (`fdatasync`). No-op if
+    /// everything is already durable on disk.
     pub fn sync(&self) -> io::Result<bool> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.closed || !g.dirty_since_sync {
+        if g.closed {
             return Ok(false);
         }
+        if !g.dirty_since_sync {
+            let backend = match &g.db {
+                DbHandle::ReadWrite(_, backend) if backend.has_unsynced() || backend.is_io_failed() => {
+                    Arc::clone(backend)
+                }
+                _ => return Ok(false),
+            };
+            drop(g);
+            return match backend.flush_sync() {
+                Ok(true) => {
+                    note_sync();
+                    Ok(true)
+                }
+                Ok(false) => Ok(false),
+                Err(e) => {
+                    let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if matches!(&g.db, DbHandle::ReadWrite(_, cur) if Arc::ptr_eq(cur, &backend)) {
+                        g.reset_after_io_error();
+                    }
+                    Err(e)
+                }
+            };
+        }
         let res = match &g.db {
-            DbHandle::ReadWrite(db) => (|| -> io::Result<()> {
-                let mut tx = db.begin_write().map_err(tx_err_to_io)?;
-                tx.set_durability(Durability::Immediate).map_err(set_dur_err_to_io)?;
+            DbHandle::ReadWrite(db, backend) => (|| -> io::Result<()> {
+                let tx = begin_immediate_write(db, backend)?;
                 tx.commit().map_err(commit_err_to_io)?;
                 note_sync();
                 Ok(())
@@ -1585,23 +1965,33 @@ impl StateDb {
         }
     }
 
-    /// Atomically flushes any pending non-durable commits, marks `StateDb`
-    /// permanently closed (so late saves cannot reopen it or re-acquire its
-    /// file lock), and releases the underlying database handle.
+    /// Atomically flushes any pending non-durable commits and unsynced
+    /// `PageCache` header slot, marks `StateDb` permanently closed (so late
+    /// saves cannot reopen it or re-acquire its file lock), and releases the
+    /// underlying database handle.
     pub fn close(&self) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.closed {
             return;
         }
         g.closed = true;
-        if g.dirty_since_sync
-            && let DbHandle::ReadWrite(db) = &g.db
-            && let Ok(mut tx) = db.begin_write()
-            && tx.set_durability(Durability::Immediate).is_ok()
-            && tx.commit().is_ok()
-        {
-            note_sync();
-            g.dirty_since_sync = false;
+        if let DbHandle::ReadWrite(db, backend) = &g.db {
+            if g.dirty_since_sync {
+                let flush = begin_immediate_write(db, backend)
+                    .and_then(|tx| tx.commit().map_err(commit_err_to_io));
+                match flush {
+                    Ok(()) => {
+                        g.dirty_since_sync = false;
+                    }
+                    Err(e) => {
+                        crate::diag::error!("final state.db flush on close failed", error = e);
+                    }
+                }
+            } else if backend.has_unsynced()
+                && let Err(e) = backend.flush_sync()
+            {
+                crate::diag::error!("final state.db flush on close failed", error = e);
+            }
         }
         g.db.close_and_clear();
     }
@@ -1614,7 +2004,7 @@ impl StateDb {
         match &g.db {
             DbHandle::None => Ok(Vec::new()),
             DbHandle::ReadOnly(ro) => read_bytes_table_ro(ro, CONTAINERS),
-            DbHandle::ReadWrite(db) => read_bytes_table(db, CONTAINERS),
+            DbHandle::ReadWrite(db, _) => read_bytes_table(db, CONTAINERS),
         }
     }
 
@@ -1625,7 +2015,7 @@ impl StateDb {
         match &g.db {
             DbHandle::None => Ok(HashMap::new()),
             DbHandle::ReadOnly(ro) => read_u64_table_ro(ro, VOLUME_SIZES),
-            DbHandle::ReadWrite(db) => read_u64_table(db, VOLUME_SIZES),
+            DbHandle::ReadWrite(db, _) => read_u64_table(db, VOLUME_SIZES),
         }
     }
 
@@ -1643,7 +2033,7 @@ impl StateDb {
     pub fn inject_raw_row_for_test(&self, kind: &str, key: &str, raw: &[u8]) -> io::Result<()> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.ensure_writable_locked(&mut g)?;
-        let DbHandle::ReadWrite(db) = &g.db else {
+        let DbHandle::ReadWrite(db, backend) = &g.db else {
             return Err(io::Error::other("state.db is not open"));
         };
         let def = match kind {
@@ -1652,8 +2042,7 @@ impl StateDb {
             "networks" => NETWORKS,
             _ => return Err(io::Error::other("unknown table")),
         };
-        let mut tx = db.begin_write().map_err(tx_err_to_io)?;
-        tx.set_durability(Durability::Immediate).map_err(set_dur_err_to_io)?;
+        let tx = begin_immediate_write(db, backend)?;
         {
             let mut tbl = tx.open_table(def).map_err(tbl_err_to_io)?;
             tbl.insert(key, raw).map_err(storage_err_to_io)?;
@@ -1676,7 +2065,7 @@ fn table_kind_for_key(migration_key: &str) -> Option<TableKind> {
 
 enum Revalidated {
     StillCorrupt,
-    Repaired(Database),
+    Repaired(RwDb),
     RepairedReadOnly(ReadOnlyDatabase, io::Error),
 }
 
@@ -1774,11 +2163,19 @@ fn create_init_file(path: &Path) -> io::Result<(PathBuf, File)> {
     ))
 }
 
-/// Opens an existing non-empty `state.db` read-write and, ONLY after open
-/// succeeds, strips group/other permission bits (`mode & 0o600`) without ever
-/// broadening read-only permissions.
-fn open_existing_rw_db(path: &Path) -> Result<Database, DatabaseError> {
-    let db = Database::builder().set_check_integrity_on_open(true).open(path)?;
+/// Opens an existing non-empty `state.db` read-write with
+/// [`DeferredSyncBackend`] and, ONLY after open succeeds, strips group/other
+/// permission bits (`mode & 0o600`) without ever broadening read-only
+/// permissions.
+fn open_existing_rw_db(path: &Path) -> Result<RwDb, DatabaseError> {
+    let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
+    if file.metadata()?.len() == 0 {
+        return Err(StorageError::Corrupted("state.db is empty (0 bytes)".into()).into());
+    }
+    let backend = DeferredSyncBackend::new(file);
+    let db = Database::builder()
+        .set_check_integrity_on_open(true)
+        .create_with_backend(SharedBackend(Arc::clone(&backend)))?;
     if let Ok(meta) = fs::metadata(path) {
         let mode = meta.permissions().mode() & 0o777;
         if (mode & 0o077) != 0 {
@@ -1788,7 +2185,7 @@ fn open_existing_rw_db(path: &Path) -> Result<Database, DatabaseError> {
             }
         }
     }
-    Ok(db)
+    Ok((db, backend))
 }
 
 /// Builds a fully-initialized `0o600` database in a side `.init` file, closes
@@ -1798,7 +2195,7 @@ fn create_and_publish_new_db(
     path: &Path,
     mark_all_migrated: bool,
     legacy_root: Option<&Path>,
-) -> io::Result<Database> {
+) -> io::Result<RwDb> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let (init_path, file) = create_init_file(path)?;
     let built = (|| -> io::Result<()> {
@@ -1840,15 +2237,15 @@ fn create_and_publish_new_db(
         }
     }
 
-    let db = open_existing_rw_db(path).map_err(db_err_to_io)?;
+    let (db, backend) = open_existing_rw_db(path).map_err(db_err_to_io)?;
     verify_and_init_tables(&db)?;
-    Ok(db)
+    Ok((db, backend))
 }
 
 /// Builds a fully-initialized, all-migrated `0o600` recovery database in a
 /// side `.init` file and atomically renames it over the damaged `path` so
 /// there is never an instant where `state.db` is missing or unmarked.
-fn build_and_swap_recovery_db(path: &Path, root: &Path) -> io::Result<Database> {
+fn build_and_swap_recovery_db(path: &Path, root: &Path) -> io::Result<RwDb> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let (init_path, file) = create_init_file(path)?;
     let built = (|| -> io::Result<()> {
@@ -1947,7 +2344,6 @@ fn verify_and_init_tables(db: &Database) -> io::Result<()> {
             let _ = tx.open_table(NETWORKS).map_err(tbl_err_to_io)?;
         }
         tx.commit().map_err(commit_err_to_io)?;
-        note_sync();
     }
     Ok(())
 }
@@ -2283,6 +2679,7 @@ fn is_deferrable_boot_err(e: &io::Error) -> bool {
             Some(
                 libc::ENOSPC
                     | libc::EDQUOT
+                    | libc::EFBIG
                     | libc::EROFS
                     | libc::EACCES
                     | libc::EPERM
@@ -2396,7 +2793,7 @@ mod tests {
 
         // Identical save is a no-op (zero writes, zero syncs).
         let syncs_before = syncs_here();
-        assert!(!db.save_containers(&c1, false).unwrap());
+        assert_eq!(db.save_containers(&c1, SaveDurability::Deferred).unwrap(), SyncWake::None);
         assert_eq!(syncs_here(), syncs_before);
 
         // Updating an existing container's payload (same ID set) uses
@@ -2405,31 +2802,116 @@ mod tests {
             ("id1".to_owned(), br#"{"id":"id1","n":1}"#.to_vec()),
             ("id2".to_owned(), br#"{"id":"id2","n":99}"#.to_vec()),
         ];
-        assert!(db.save_containers(&c2, false).unwrap(), "status update queues syncer");
+        assert_eq!(
+            db.save_containers(&c2, SaveDurability::Deferred).unwrap(),
+            SyncWake::Debounced,
+            "status update queues debounced syncer"
+        );
         assert_eq!(syncs_here(), syncs_before, "status update must not fsync inline");
         assert!(db.sync().unwrap(), "sync flushes pending Durability::None commit");
         assert!(!db.sync().unwrap(), "second sync is a no-op");
 
-        // Adding/removing an ID with the background syncer active (`immediate == false`)
-        // also uses Durability::None (no inline fsync) and signals the syncer so
-        // container create/remove paths never wait on disk.
+        // Deferred saves use Durability::None (no inline fsync) and signal the
+        // background syncer.
         let syncs_before_create = syncs_here();
         let c3 = vec![
             ("id2".to_owned(), br#"{"id":"id2","n":99}"#.to_vec()),
             ("id3".to_owned(), br#"{"id":"id3","n":3}"#.to_vec()),
         ];
-        assert!(db.save_containers(&c3, false).unwrap(), "create/remove queues syncer");
-        assert_eq!(syncs_here(), syncs_before_create, "create/remove must not fsync inline");
-        assert!(db.sync().unwrap(), "sync flushes pending create/remove commit");
-        assert_eq!(syncs_here(), syncs_before_create + 1);
+        assert_eq!(
+            db.save_containers(&c3, SaveDurability::Deferred).unwrap(),
+            SyncWake::Debounced,
+            "deferred save queues syncer"
+        );
+        assert_eq!(syncs_here(), syncs_before_create, "deferred save must not fsync inline");
+        // An immediate save of the exact same snapshot while dirty_since_sync
+        // is set MUST flush the pending Durability::None commit instead of
+        // returning early without syncing.
+        assert_eq!(
+            db.save_containers(&c3, SaveDurability::Immediate).unwrap(),
+            SyncWake::None,
+            "immediate save of identical dirty snapshot flushes"
+        );
+        assert_eq!(syncs_here(), syncs_before_create + 1, "immediate save must flush prior deferred commit");
+        assert!(!db.sync().unwrap(), "dirty_since_sync must be cleared after immediate flush");
 
-        // With `immediate == true` (no syncer), saves commit durably inline.
+        // PageCache saves publish to the OS page cache without blocking inline
+        // on fdatasync, and wake the syncer immediately.
+        let syncs_before_pc = syncs_here();
+        let c3_pc = vec![
+            ("id2".to_owned(), br#"{"id":"id2","n":99}"#.to_vec()),
+            ("id3".to_owned(), br#"{"id":"id3","n":30}"#.to_vec()),
+        ];
+        assert_eq!(
+            db.save_containers(&c3_pc, SaveDurability::PageCache).unwrap(),
+            SyncWake::Immediate,
+            "page-cache save requests immediate background fdatasync"
+        );
+        assert_eq!(syncs_here(), syncs_before_pc, "first page-cache save must not fsync inline");
+        // A second back-to-back PageCache save before the syncer finishes MUST
+        // flush the prior unsynced slot first so at most one slot is ever unsynced.
+        let c3_pc2 = vec![
+            ("id2".to_owned(), br#"{"id":"id2","n":99}"#.to_vec()),
+            ("id3".to_owned(), br#"{"id":"id3","n":31}"#.to_vec()),
+        ];
+        assert_eq!(
+            db.save_containers(&c3_pc2, SaveDurability::PageCache).unwrap(),
+            SyncWake::Immediate
+        );
+        assert_eq!(
+            syncs_here(),
+            syncs_before_pc + 1,
+            "back-to-back page-cache save must flush the prior unsynced slot first"
+        );
+        // flush_slot_sync completes the deferred fdatasync for the second slot.
+        assert!(db.flush_slot_sync().unwrap(), "flush_slot_sync flushes unsynced slot");
+        assert_eq!(syncs_here(), syncs_before_pc + 2);
+        assert!(!db.flush_slot_sync().unwrap(), "second flush_slot_sync is a no-op");
+
+        // Another deferred save is flushed by sync().
+        let syncs_before_sync = syncs_here();
+        let c3b = vec![
+            ("id2".to_owned(), br#"{"id":"id2","n":100}"#.to_vec()),
+            ("id3".to_owned(), br#"{"id":"id3","n":3}"#.to_vec()),
+        ];
+        assert_eq!(
+            db.save_containers(&c3b, SaveDurability::Deferred).unwrap(),
+            SyncWake::Debounced,
+            "deferred save queues syncer"
+        );
+        assert_eq!(syncs_here(), syncs_before_sync, "deferred save must not fsync inline");
+        assert!(db.sync().unwrap(), "sync flushes pending deferred commit");
+        assert_eq!(syncs_here(), syncs_before_sync + 1);
+
+        // `retry_corrupt_recovery` must not reuse a cached backup path that is a directory.
+        let fake_dir = dir.join("state.db.corrupt-dir-test");
+        fs::create_dir(&fake_dir).unwrap();
+        {
+            let mut g = db.inner.lock().unwrap();
+            g.db = DbHandle::None;
+            g.pending_corrupt_db = true;
+            g.corrupt_copy_saved = Some(fake_dir.clone());
+        }
+        fs::write(dir.join(FILE_NAME), b"corrupt-state-db").unwrap();
+        let recovered = db.retry_corrupt_recovery().unwrap().unwrap();
+        assert_ne!(recovered, fake_dir, "cached directory must not be reused as a corrupt backup file");
+        assert!(recovered.is_file(), "fresh corrupt backup must be a regular file");
+        fs::remove_file(&recovered).unwrap();
+        fs::remove_dir(&fake_dir).unwrap();
+        // Re-seed containers into the recreated state.db before continuing.
+        assert_eq!(db.save_containers(&c3b, SaveDurability::Immediate).unwrap(), SyncWake::None);
+
+        // With `SaveDurability::Immediate` (no syncer), saves commit durably inline.
         let syncs_before_imm = syncs_here();
         let c4 = vec![
             ("id2".to_owned(), br#"{"id":"id2","n":99}"#.to_vec()),
             ("id3".to_owned(), br#"{"id":"id3","n":4}"#.to_vec()),
         ];
-        assert!(!db.save_containers(&c4, true).unwrap(), "immediate save is already durable");
+        assert_eq!(
+            db.save_containers(&c4, SaveDurability::Immediate).unwrap(),
+            SyncWake::None,
+            "immediate save is already durable"
+        );
         assert_eq!(syncs_here(), syncs_before_imm + 1, "immediate save synced inline");
 
         // Reopen and verify persisted state.
@@ -2515,7 +2997,7 @@ mod tests {
         db.migrate_containers(&[("c1".into(), b"{}".to_vec())], None, &["c1".into()]).unwrap();
         db.close();
 
-        assert!(db.save_containers(&[("c2".into(), b"{}".to_vec())], true).is_err());
+        assert!(db.save_containers(&[("c2".into(), b"{}".to_vec())], SaveDurability::Immediate).is_err());
         assert!(db.save_volumes(&[("v1".into(), b"{}".to_vec())]).is_err());
         assert!(db.save_networks(&[("n1".into(), b"{}".to_vec())]).is_err());
         assert!(db.save_volume_sizes(&HashMap::from([("v1".into(), 1)])).is_err());
@@ -2633,7 +3115,7 @@ mod tests {
                 ("c1".into(), br#"{"id":"c1"}"#.to_vec()),
                 ("c2".into(), br#"{"id":"c2"}"#.to_vec()),
             ],
-            true,
+            SaveDurability::Immediate,
         )
         .unwrap();
         assert!(db.is_writable());
@@ -2807,7 +3289,7 @@ mod tests {
                     ("keep".into(), br#"{"id":"keep"}"#.to_vec()),
                     ("after-efbig".into(), br#"{"id":"after-efbig"}"#.to_vec()),
                 ],
-                true,
+                SaveDurability::Immediate,
             )
             .unwrap();
             db.close();
@@ -2856,7 +3338,7 @@ mod tests {
             // without extending the file past `cur_len`.
             {
                 let mut g = db.inner.lock().unwrap();
-                if let DbHandle::ReadWrite(ref mut inner_db) = g.db {
+                if let DbHandle::ReadWrite(ref mut inner_db, _) = g.db {
                     let _ = inner_db.compact(redb::CompactionMode::Balanced);
                 }
             }
@@ -2976,9 +3458,10 @@ mod tests {
     }
 
     /// Child-process helper for SIGKILL durability check: verifies that
-    /// container creation and removal survive immediate `SIGKILL` after the
-    /// background syncer flushes (`save_containers(..., false)` + `sync()`)
-    /// as well as when saved with `immediate = true`.
+    /// container creation and removal survive immediate `SIGKILL` after
+    /// `SaveDurability::PageCache` (WITHOUT calling `sync()` or `fdatasync`),
+    /// after `SaveDurability::Deferred` + `sync()`, and after
+    /// `SaveDurability::Immediate`.
     #[test]
     fn container_save_survives_sigkill_after_sync_or_immediate() {
         if let Ok(mode) = std::env::var("KIRI_STATEDB_SIGKILL_MODE") {
@@ -2986,16 +3469,30 @@ mod tests {
             let db = StateDb::open(&dir).unwrap();
             let mut rows = db.load_containers().unwrap();
             match mode.as_str() {
+                "create-pagecache" => {
+                    rows.push(("pc-ctr".into(), br#"{"id":"pc-ctr"}"#.to_vec()));
+                    let before = syncs_here();
+                    let wake = db.save_containers(&rows, SaveDurability::PageCache).unwrap();
+                    assert_eq!(wake, SyncWake::Immediate, "page-cache create must defer fdatasync to syncer");
+                    assert_eq!(syncs_here(), before, "page-cache create must not fsync inline");
+                }
+                "remove-pagecache" => {
+                    rows.retain(|(k, _)| k != "pc-ctr");
+                    let before = syncs_here();
+                    let wake = db.save_containers(&rows, SaveDurability::PageCache).unwrap();
+                    assert_eq!(wake, SyncWake::Immediate, "page-cache remove must defer fdatasync to syncer");
+                    assert_eq!(syncs_here(), before, "page-cache remove must not fsync inline");
+                }
                 "create-syncer" => {
                     rows.push(("new-ctr".into(), br#"{"id":"new-ctr"}"#.to_vec()));
-                    let needs_syncer = db.save_containers(&rows, false).unwrap();
-                    assert!(needs_syncer, "create with syncer must defer fsync");
+                    let wake = db.save_containers(&rows, SaveDurability::Deferred).unwrap();
+                    assert_eq!(wake, SyncWake::Debounced, "create with deferred durability must queue syncer");
                     assert!(db.sync().unwrap(), "syncer flush must commit durably");
                 }
                 "remove-immediate" => {
                     rows.retain(|(k, _)| k != "old-ctr");
-                    let needs_syncer = db.save_containers(&rows, true).unwrap();
-                    assert!(!needs_syncer, "immediate save must commit durably");
+                    let wake = db.save_containers(&rows, SaveDurability::Immediate).unwrap();
+                    assert_eq!(wake, SyncWake::None, "immediate save must commit durably");
                 }
                 other => panic!("unknown mode {other}"),
             }
@@ -3007,21 +3504,57 @@ mod tests {
 
         let dir = temp_dir("sigkill");
         let db = StateDb::open(&dir).unwrap();
-        db.migrate_containers(&[("old-ctr".into(), br#"{"id":"old-ctr"}"#.to_vec())], None, &["old-ctr".into()]).unwrap();
+        // Pre-warm pages so the steady-state PageCache SIGKILL checks do not
+        // trigger one-time initial file growth (which intentionally syncs).
+        db.migrate_containers(
+            &[
+                ("old-ctr".into(), br#"{"id":"old-ctr"}"#.to_vec()),
+                ("warmup".into(), vec![b'w'; 8192]),
+            ],
+            None,
+            &["old-ctr".into()],
+        )
+        .unwrap();
+        db.save_containers(
+            &[("old-ctr".into(), br#"{"id":"old-ctr"}"#.to_vec())],
+            SaveDurability::Immediate,
+        )
+        .unwrap();
         db.close();
         drop(db);
 
         let exe = std::env::current_exe().unwrap();
-        let status = std::process::Command::new(&exe)
-            .arg("--exact")
-            .arg("daemon::statedb::tests::container_save_survives_sigkill_after_sync_or_immediate")
-            .arg("--nocapture")
-            .env("KIRI_STATEDB_SIGKILL_DIR", &dir)
-            .env("KIRI_STATEDB_SIGKILL_MODE", "create-syncer")
-            .status()
-            .unwrap();
-        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        let run_child = |mode: &str| {
+            let status = std::process::Command::new(&exe)
+                .arg("--exact")
+                .arg("daemon::statedb::tests::container_save_survives_sigkill_after_sync_or_immediate")
+                .arg("--nocapture")
+                .env("KIRI_STATEDB_SIGKILL_DIR", &dir)
+                .env("KIRI_STATEDB_SIGKILL_MODE", mode)
+                .status()
+                .unwrap();
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
+        };
 
+        // 1. PageCache create survives SIGKILL with zero inline fdatasync and no sync().
+        run_child("create-pagecache");
+        let db_pc1 = StateDb::open(&dir).unwrap();
+        let mut loaded: Vec<String> = db_pc1.load_containers().unwrap().into_iter().map(|(k, _)| k).collect();
+        loaded.sort();
+        assert_eq!(loaded, vec!["old-ctr", "pc-ctr"]);
+        db_pc1.close();
+        drop(db_pc1);
+
+        // 2. PageCache remove survives SIGKILL with zero inline fdatasync (no ghost resurrection).
+        run_child("remove-pagecache");
+        let db_pc2 = StateDb::open(&dir).unwrap();
+        let loaded: Vec<String> = db_pc2.load_containers().unwrap().into_iter().map(|(k, _)| k).collect();
+        assert_eq!(loaded, vec!["old-ctr"]);
+        db_pc2.close();
+        drop(db_pc2);
+
+        // 3. Deferred + sync() survives SIGKILL.
+        run_child("create-syncer");
         let db2 = StateDb::open(&dir).unwrap();
         let mut loaded: Vec<String> = db2.load_containers().unwrap().into_iter().map(|(k, _)| k).collect();
         loaded.sort();
@@ -3029,20 +3562,151 @@ mod tests {
         db2.close();
         drop(db2);
 
-        let status = std::process::Command::new(&exe)
-            .arg("--exact")
-            .arg("daemon::statedb::tests::container_save_survives_sigkill_after_sync_or_immediate")
-            .arg("--nocapture")
-            .env("KIRI_STATEDB_SIGKILL_DIR", &dir)
-            .env("KIRI_STATEDB_SIGKILL_MODE", "remove-immediate")
-            .status()
-            .unwrap();
-        assert_eq!(status.signal(), Some(libc::SIGKILL));
-
+        // 4. Immediate remove survives SIGKILL.
+        run_child("remove-immediate");
         let db3 = StateDb::open(&dir).unwrap();
         let loaded: Vec<String> = db3.load_containers().unwrap().into_iter().map(|(k, _)| k).collect();
         assert_eq!(loaded, vec!["new-ctr"]);
         db3.close();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deferred_backend_syncs_growth_blocks_post_commit_writes_and_latches_sync_errors() {
+        let dir = temp_dir("deferred-backend-invariants");
+        let db_path = dir.join(FILE_NAME);
+        let db = StateDb::open(&dir).unwrap();
+        let seed = vec![("c0".to_owned(), br#"{"id":"c0"}"#.to_vec())];
+        db.migrate_containers(&seed, None, &["c0".into()]).unwrap();
+
+        // 1. File growth during a PageCache commit MUST execute a physical
+        //    sync so the new file size is durable before the header references
+        //    pages beyond the old EOF.
+        let initial_len = fs::metadata(&db_path).unwrap().len();
+        let backend_ref = {
+            let g = db.inner.lock().unwrap();
+            let DbHandle::ReadWrite(_, b) = &g.db else { panic!("expected rw db") };
+            Arc::clone(b)
+        };
+        let big_payload = vec![b'x'; 512 * 1024];
+        let mut grown_rows = seed.clone();
+        grown_rows.push(("big".to_owned(), big_payload));
+        let phys_before_grow = backend_ref.physical_syncs.load(Ordering::Acquire);
+        let wake = db.save_containers(&grown_rows, SaveDurability::PageCache).unwrap();
+        assert_eq!(wake, SyncWake::Immediate);
+        assert!(
+            fs::metadata(&db_path).unwrap().len() > initial_len,
+            "large PageCache write should grow state.db"
+        );
+        assert!(
+            backend_ref.physical_syncs.load(Ordering::Acquire) > phys_before_grow,
+            "file growth during PageCache commit must run a physical sync"
+        );
+        assert!(db.flush_slot_sync().unwrap(), "final header slot still flushes cleanly");
+
+        // 1b. Explicitly exercise growth followed by sync_data() INSIDE an
+        //     active DeferSyncGuard (as happens when redb grows during commit):
+        //     the growth sync MUST execute physically while the following
+        //     non-growth sync still defers.
+        {
+            let shared = SharedBackend(Arc::clone(&backend_ref));
+            let before_len = shared.len().unwrap();
+            let before_phys = backend_ref.physical_syncs.load(Ordering::Acquire);
+            {
+                let _defer = DeferSyncGuard::new(&backend_ref);
+                shared.set_len(before_len + 4096).unwrap();
+                shared.sync_data().unwrap();
+                assert_eq!(
+                    backend_ref.physical_syncs.load(Ordering::Acquire),
+                    before_phys + 1,
+                    "growth sync_data inside DeferSyncGuard must run physically"
+                );
+                assert!(!backend_ref.has_unsynced());
+                shared.sync_data().unwrap();
+                assert_eq!(
+                    backend_ref.physical_syncs.load(Ordering::Acquire),
+                    before_phys + 1,
+                    "subsequent non-growth sync_data inside DeferSyncGuard must still defer"
+                );
+                assert!(backend_ref.has_unsynced());
+            }
+            assert!(db.flush_slot_sync().unwrap());
+            shared.set_len(before_len).unwrap();
+        }
+
+        // 2. Direct StorageBackend::write outside DeferSyncGuard while a slot
+        //    is unsynced MUST flush the unsynced slot first so freed pages from
+        //    the prior slot cannot be overwritten before fdatasync completes.
+        let mut rows2 = seed.clone();
+        rows2.push(("c1".to_owned(), br#"{"id":"c1"}"#.to_vec()));
+        let phys_before_pc = backend_ref.physical_syncs.load(Ordering::Acquire);
+        assert_eq!(db.save_containers(&rows2, SaveDurability::PageCache).unwrap(), SyncWake::Immediate);
+        assert_eq!(
+            backend_ref.physical_syncs.load(Ordering::Acquire),
+            phys_before_pc,
+            "non-growing PageCache commit defers fdatasync"
+        );
+        {
+            assert!(backend_ref.has_unsynced());
+            let shared = SharedBackend(Arc::clone(&backend_ref));
+            let file_len = shared.len().unwrap();
+            let mut probe = [0u8; 4];
+            shared.read(file_len - 4, &mut probe).unwrap();
+            shared.write(file_len - 4, &probe).unwrap();
+            assert!(!backend_ref.has_unsynced(), "write outside DeferSyncGuard must flush prior slot first");
+            assert_eq!(backend_ref.physical_syncs.load(Ordering::Acquire), phys_before_pc + 1);
+        }
+
+        // 3. A failed background flush_slot_sync MUST permanently latch
+        //    io_failed so write/set_len/sync_data/flush_sync all fail closed
+        //    and StateDb::close leaves the on-disk bytes untouched.
+        let mut rows3 = rows2.clone();
+        rows3.push(("c2".to_owned(), br#"{"id":"c2"}"#.to_vec()));
+        assert_eq!(db.save_containers(&rows3, SaveDurability::PageCache).unwrap(), SyncWake::Immediate);
+        backend_ref.fail_next_sync.store(true, Ordering::Release);
+        assert!(db.flush_slot_sync().is_err(), "injected sync failure must return Err");
+        assert!(backend_ref.is_io_failed(), "failed physical sync must permanently latch io_failed");
+        let shared = SharedBackend(Arc::clone(&backend_ref));
+        let cur_len = shared.len().unwrap();
+        assert!(shared.write(0, &[0u8; 4]).is_err(), "write must fail closed after io_failed");
+        assert!(shared.set_len(cur_len + 4096).is_err(), "set_len must fail closed after io_failed");
+        assert!(shared.sync_data().is_err(), "sync_data must fail closed after io_failed");
+        assert!(backend_ref.flush_sync().is_err(), "flush_sync must fail closed after io_failed");
+
+        // Closing after io_failed must leave state.db byte-for-byte unchanged
+        // (no closing commit over the good slot) and release locks cleanly.
+        let bytes_before_close = fs::read(&db_path).unwrap();
+        db.close();
+        drop(db);
+        assert_eq!(
+            fs::read(&db_path).unwrap(),
+            bytes_before_close,
+            "StateDb::close after io_failed must not write any bytes to state.db"
+        );
+
+        // 4. Retrying a PageCache or Deferred write after an io_failed latch
+        //    reopens cleanly and commits with full inline fdatasync (never
+        //    deferring the recovery write).
+        let db2 = StateDb::open(&dir).unwrap();
+        let mut rows4 = db2.load_containers().unwrap();
+        rows4.push(("c3".to_owned(), br#"{"id":"c3"}"#.to_vec()));
+        assert_eq!(db2.save_containers(&rows4, SaveDurability::PageCache).unwrap(), SyncWake::Immediate);
+        {
+            let g = db2.inner.lock().unwrap();
+            let DbHandle::ReadWrite(_, b) = &g.db else { panic!("expected rw db") };
+            b.fail_next_sync.store(true, Ordering::Release);
+        }
+        assert!(db2.flush_slot_sync().is_err());
+        let mut rows5 = rows4.clone();
+        rows5.push(("c4".to_owned(), br#"{"id":"c4"}"#.to_vec()));
+        let syncs_before_retry = syncs_here();
+        assert_eq!(
+            db2.save_containers(&rows5, SaveDurability::PageCache).unwrap(),
+            SyncWake::None,
+            "retry after io_failed must commit with full inline fdatasync"
+        );
+        assert!(syncs_here() > syncs_before_retry, "retry must execute inline fdatasync");
+        db2.close();
         let _ = fs::remove_dir_all(&dir);
     }
 }

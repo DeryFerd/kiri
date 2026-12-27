@@ -107,7 +107,15 @@ jobs:
           fi
           git show HEAD^1:scripts/ci/check-pr-gates.py > "$RUNNER_TEMP/check-pr-gates.py" 2>/dev/null \
             || cp scripts/ci/check-pr-gates.py "$RUNNER_TEMP/check-pr-gates.py"
-          python3 -I "$RUNNER_TEMP/check-regressions.py" --repo "$PWD"
+          if grep -q -- '--changed' "$RUNNER_TEMP/check-regressions.py"; then
+            set -- --repo "$PWD" --changed HEAD^1 HEAD
+            if grep -q -- '--require-prefix' "$RUNNER_TEMP/check-regressions.py"; then
+              set -- "$@" --require-prefix 'crates/kiri/src/ui/compose.rs::'
+            fi
+            python3 -I "$RUNNER_TEMP/check-regressions.py" "$@"
+          else
+            python3 -I "$RUNNER_TEMP/check-regressions.py" --repo "$PWD"
+          fi
           set -- --repo "$PWD" --base HEAD^1 --head HEAD
           if [ "$NO_REGRESSION" = true ]; then
             set -- "$@" --skip-issue-check
@@ -201,7 +209,8 @@ jobs:
           # The regular workspace tests omit the Linux window. Run its
           # registered Compose checks offline, including the Unix pipe cases.
           # A removed, ignored or renamed test must not silently run zero times.
-          mapfile -t checks < <(sed -n 's|^crates/kiri/src/ui/compose\.rs::\([[:alnum:]_]*\)\t.*|ui::compose::tests::\1|p' tests/regressions.tsv)
+          python3 tests/lib/check-regressions.py --repo "$PWD" --list-prefix 'crates/kiri/src/ui/compose.rs::' > "$RUNNER_TEMP/compose-checks.txt"
+          mapfile -t checks < <(sed 's|^crates/kiri/src/ui/compose\.rs::|ui::compose::tests::|' "$RUNNER_TEMP/compose-checks.txt")
           (( ${#checks[@]} > 0 )) || { echo "No Compose regressions registered"; exit 1; }
           log="$RUNNER_TEMP/compose-tests.log"
           cargo test --locked -p kiri --features window --tests -- --exact "${checks[@]}" --format pretty --color never | tee "$log"
@@ -256,10 +265,10 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value $binDir
           & (Join-Path $binDir 'docker.exe') --version
           & (Join-Path $binDir 'docker.exe') compose version
-      - name: Build and unit tests on Windows
-        run: |
-          cargo test --locked --target x86_64-pc-windows-msvc -p kiri-win -p kiri
-          cargo test --locked --target x86_64-pc-windows-msvc -p kiri-image --lib
+      - name: Build and unit tests on Windows (kiri-win and kiri)
+        run: cargo test --locked --target x86_64-pc-windows-msvc -p kiri-win -p kiri
+      - name: Unit tests on Windows (kiri-image)
+        run: cargo test --locked --target x86_64-pc-windows-msvc -p kiri-image --lib
 
   mac-build:
     needs: scope
@@ -360,7 +369,7 @@ jobs:
           done < "$RUNNER_TEMP/changed.txt"
           exit $fail
       - name: The regressions table names checks that exist
-        run: python3 tests/lib/check-regressions.py
+        run: python3 tests/lib/check-regressions.py --require-prefix 'crates/kiri/src/ui/compose.rs::'
       - name: Pull request gates
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}

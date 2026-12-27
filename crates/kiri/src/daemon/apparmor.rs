@@ -55,10 +55,38 @@ impl Host {
 }
 
 static HOST: OnceLock<Host> = OnceLock::new();
+/// True when `kiri-default` is loaded with an ABI (`abi/3.0`) that actually
+/// enforces `deny network vsock,` (verified via `apparmor_parser --warn=all`).
+static VSOCK_DENIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// What `init` found; `Absent` before it ran (and on macOS and Windows).
 pub fn host() -> &'static Host {
     HOST.get().unwrap_or(&Host::Absent)
+}
+
+/// Whether `kiri-default` on this host actively enforces `deny network vsock,`.
+pub fn enforces_vsock_deny() -> bool {
+    matches!(host(), Host::Loaded) && VSOCK_DENIED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The guest's host-option line telling `kiri-init` that `kiri-default` on
+/// this host enforces `deny network vsock,` (including via `IORING_OP_SOCKET`).
+pub fn guest_vsock_deny_line() -> String {
+    "apparmor-vsock-deny\t1".to_owned()
+}
+
+/// Builds the `kiri-default` profile text for `root` (`/` in production).
+/// When `/etc/apparmor.d/abi/3.0` is present (AppArmor 3.0+, Ubuntu 22.04+,
+/// Debian 12+), prepends `abi <abi/3.0>,` so the parser compiles and enforces
+/// `network` rules (including `deny network vsock,`) instead of silently
+/// dropping them under the compatibility ABI (#1238). Does NOT add `dbus,`,
+/// keeping D-Bus confined exactly as on main.
+pub fn profile_text_for_root(root: &Path) -> (String, bool) {
+    if root.join("etc/apparmor.d/abi/3.0").is_file() {
+        (format!("abi <abi/3.0>,\n{PROFILE_TEXT}"), true)
+    } else {
+        (PROFILE_TEXT.to_owned(), false)
+    }
 }
 
 /// What `--security-opt` asks of AppArmor.
@@ -134,6 +162,13 @@ pub fn listed(profiles: &str, name: &str) -> bool {
     profiles.lines().any(|l| l.rsplit_once(" (").map_or(l, |(n, _)| n) == name)
 }
 
+/// Whether `name` is loaded in `enforce` mode (never `complain` or `unconfined`).
+pub fn listed_enforcing(profiles: &str, name: &str) -> bool {
+    profiles
+        .lines()
+        .any(|l| l.rsplit_once(" (").is_some_and(|(n, mode)| n == name && mode == "enforce)"))
+}
+
 /// The kernel's list of loaded profiles.
 pub fn loaded_profiles() -> String {
     std::fs::read_to_string("/sys/kernel/security/apparmor/profiles").unwrap_or_default()
@@ -192,13 +227,17 @@ pub fn refused_for_permission(stderr: &str) -> bool {
 }
 
 /// Loads `text` with `parser`, replacing a profile of the same name.
+/// Returns `Ok(enforces_vsock_deny)` when loaded (`true` if the profile uses
+/// `abi/3.0` and `apparmor_parser --warn=all` did not warn that network rules
+/// are unenforced).
 /// Err(true, why): not allowed; Err(false, why): any other failure.
-fn load(parser: &Path, text: &str) -> Result<(), (bool, String)> {
+fn load(parser: &Path, text: &str) -> Result<bool, (bool, String)> {
     use std::io::Write;
     use std::process::{Command, Stdio};
-    // -r: load, or replace what is loaded; -K: no cache, the text is on stdin.
+    // -r: load, or replace what is loaded; -K: no cache, the text is on stdin;
+    // --warn=all: surface dropped rule classes such as `network rules not enforced`.
     let mut child = Command::new(parser)
-        .args(["-r", "-K"])
+        .args(["-r", "-K", "--warn=all"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -208,7 +247,8 @@ fn load(parser: &Path, text: &str) -> Result<(), (bool, String)> {
     let out = child.wait_with_output().map_err(|e| (false, format!("{}: {e}", parser.display())))?;
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
     if out.status.success() && !matches!(wrote, Some(Err(_))) {
-        return Ok(());
+        let vsock_denied = text.starts_with("abi <abi/3.0>,\n") && !stderr.contains("network rules not enforced");
+        return Ok(vsock_denied);
     }
     let why = if stderr.is_empty() { format!("{} exited with {}", parser.display(), out.status) } else { stderr };
     Err((refused_for_permission(&why), why))
@@ -218,32 +258,56 @@ fn load(parser: &Path, text: &str) -> Result<(), (bool, String)> {
 /// (`/`, or a fake tree in tests), with the stamp kept in `stamp_dir` and
 /// the kernel's list of profiles read by `profiles`.
 pub fn start(root: &Path, stamp_dir: &Path, text: &str, parser: Option<PathBuf>, profiles: impl Fn() -> String) -> Host {
+    start_with_vsock(root, stamp_dir, text, parser, profiles).0
+}
+
+fn start_with_vsock(root: &Path, stamp_dir: &Path, text: &str, parser: Option<PathBuf>, profiles: impl Fn() -> String) -> (Host, bool) {
     if !enabled(root) {
-        return Host::Absent;
+        return (Host::Absent, false);
     }
     if let Some(why) = may_not_load(root) {
-        return Host::NoPermission(why);
+        return (Host::NoPermission(why), false);
     }
     let stamp_file = stamp_dir.join("apparmor-kiri-default");
+    let vsock_stamp = stamp_dir.join("apparmor-kiri-default.vsock");
     let want = stamp(text);
-    if listed(&profiles(), DEFAULT_PROFILE) && std::fs::read_to_string(&stamp_file).is_ok_and(|s| s.trim() == want) {
-        return Host::Loaded;
+    let wants_vsock_enforce = text.starts_with("abi <abi/3.0>,\n");
+    // Only reuse the cached stamp when we are not claiming enforced vsock
+    // denial, or when we have no parser to reload. When `abi/3.0` is active
+    // and a parser is present, reload once at engine startup so a replaced or
+    // complain-mode profile cannot leave a stale `.vsock` enforcement claim.
+    if !wants_vsock_enforce
+        && listed(&profiles(), DEFAULT_PROFILE)
+        && std::fs::read_to_string(&stamp_file).is_ok_and(|s| s.trim() == want)
+    {
+        let denied = std::fs::read_to_string(&vsock_stamp).is_ok_and(|s| s.trim() == "1")
+            && listed_enforcing(&profiles(), DEFAULT_PROFILE);
+        return (Host::Loaded, denied);
     }
     let Some(parser) = parser else {
-        return Host::Failed(format!(
-            "AppArmor is enabled on this host, but apparmor_parser, which loads Kiri's profile {DEFAULT_PROFILE}, was not found (install the apparmor package and restart Kiri)"
-        ));
+        if listed(&profiles(), DEFAULT_PROFILE) && std::fs::read_to_string(&stamp_file).is_ok_and(|s| s.trim() == want) {
+            return (Host::Loaded, false);
+        }
+        return (
+            Host::Failed(format!(
+                "AppArmor is enabled on this host, but apparmor_parser, which loads Kiri's profile {DEFAULT_PROFILE}, was not found (install the apparmor package and restart Kiri)"
+            )),
+            false,
+        );
     };
     match load(&parser, text) {
-        Ok(()) => {
+        Ok(vsock_denied) => {
+            let enforced = vsock_denied && listed_enforcing(&profiles(), DEFAULT_PROFILE);
             let _ = std::fs::create_dir_all(stamp_dir);
             let _ = std::fs::write(&stamp_file, want);
-            Host::Loaded
+            let _ = std::fs::write(&vsock_stamp, if enforced { "1" } else { "0" });
+            (Host::Loaded, enforced)
         }
-        Err((true, why)) => Host::NoPermission(why),
+        Err((true, why)) => (Host::NoPermission(why), false),
         Err((false, why)) => {
             let _ = std::fs::remove_file(&stamp_file);
-            Host::Failed(format!("Kiri's AppArmor profile {DEFAULT_PROFILE} could not be loaded: {why}"))
+            let _ = std::fs::remove_file(&vsock_stamp);
+            (Host::Failed(format!("Kiri's AppArmor profile {DEFAULT_PROFILE} could not be loaded: {why}")), false)
         }
     }
 }
@@ -253,13 +317,21 @@ pub fn start(root: &Path, stamp_dir: &Path, text: &str, parser: Option<PathBuf>,
 #[cfg(target_os = "linux")]
 pub fn init(state_dir: &Path) -> &'static Host {
     let t0 = std::time::Instant::now();
-    let h = start(Path::new("/"), state_dir, PROFILE_TEXT, find_parser(std::env::var_os("PATH").as_deref()), loaded_profiles);
+    let (profile_text, _) = profile_text_for_root(Path::new("/"));
+    let (h, vsock_denied) = start_with_vsock(
+        Path::new("/"),
+        state_dir,
+        &profile_text,
+        find_parser(std::env::var_os("PATH").as_deref()),
+        loaded_profiles,
+    );
     match &h {
         Host::Absent => {}
         Host::NoPermission(why) => crate::diag::info!("AppArmor is enabled, but this engine may not load policy: containers run without an AppArmor profile", reason = why),
-        Host::Loaded => crate::diag::info!(format!("AppArmor: containers run under the {DEFAULT_PROFILE} profile"), ms = t0.elapsed().as_millis()),
+        Host::Loaded => crate::diag::info!(format!("AppArmor: containers run under the {DEFAULT_PROFILE} profile"), ms = t0.elapsed().as_millis(), vsock_denied = vsock_denied),
         Host::Failed(why) => crate::diag::warn!("AppArmor: containers that need the default profile will not start", reason = why),
     }
+    VSOCK_DENIED.store(vsock_denied, std::sync::atomic::Ordering::Release);
     let _ = HOST.set(h);
     host()
 }
@@ -338,7 +410,51 @@ mod tests {
         assert!(listed(list, "/usr/bin/man"));
         assert!(!listed(list, "kiri"));
         assert!(!listed("", "kiri-default"));
+        assert!(listed_enforcing(list, "kiri-default"));
+        assert!(!listed_enforcing(list, "/usr/bin/man"), "complain mode is not enforcing");
+        assert!(!listed_enforcing("kiri-default (complain)\n", "kiri-default"));
         assert_eq!(guest_line("kiri-default"), "apparmor\tkiri-default");
+        assert_eq!(guest_vsock_deny_line(), "apparmor-vsock-deny\t1");
+    }
+
+    #[test]
+    fn profile_text_for_root_adds_abi_3_without_dbus_when_present() {
+        let dir = std::env::temp_dir().join(format!("kiri-apparmor-abi3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (plain, has_abi) = profile_text_for_root(&dir);
+        assert!(!has_abi);
+        assert_eq!(plain, PROFILE_TEXT);
+
+        std::fs::create_dir_all(dir.join("etc/apparmor.d/abi")).unwrap();
+        std::fs::write(dir.join("etc/apparmor.d/abi/3.0"), "").unwrap();
+        let (with_abi, has_abi) = profile_text_for_root(&dir);
+        assert!(has_abi);
+        assert!(with_abi.starts_with("abi <abi/3.0>,\n"));
+        assert!(!with_abi.contains("\n  dbus,\n"), "must not weaken D-Bus confinement");
+        assert!(with_abi.contains("deny network vsock,"));
+
+        // With abi/3.0, start_with_vsock reloads on boot and checks enforce mode.
+        let r = fake_root("abi3-enforce", "Y\n", true, ALL_CAPS, HOST_MAP);
+        let state = dir.join("state");
+        let tools = dir.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let ok = tools.join("ok");
+        std::fs::write(&ok, "#!/bin/sh\ncat >/dev/null\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (h1, d1) = start_with_vsock(&r, &state, &with_abi, Some(ok.clone()), || "kiri-default (enforce)\n".into());
+        assert_eq!((h1, d1), (Host::Loaded, true));
+        assert_eq!(std::fs::read_to_string(state.join("apparmor-kiri-default.vsock")).unwrap(), "1");
+        let (h2, d2) = start_with_vsock(&r, &state, &with_abi, Some(ok), || "kiri-default (complain)\n".into());
+        assert_eq!((h2, d2), (Host::Loaded, false));
+        assert_eq!(std::fs::read_to_string(state.join("apparmor-kiri-default.vsock")).unwrap(), "0");
+        // Without apparmor_parser, a matching stamp and already-loaded profile
+        // keeps ordinary containers running (Host::Loaded) without claiming
+        // unverified vsock enforcement (false).
+        let (h3, d3) = start_with_vsock(&r, &state, &with_abi, None, || "kiri-default (enforce)\n".into());
+        assert_eq!((h3, d3), (Host::Loaded, false));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A fake root with AppArmor's files as a Linux host shows them.
@@ -436,35 +552,46 @@ mod tests {
             "signal (send, receive) peer=kiri-default//&unconfined,",
             "ptrace (trace, read, tracedby, readby) peer=kiri-default,",
             "ptrace (trace, read, tracedby, readby) peer=kiri-default//&unconfined,",
+            // The engine's own reads, checked only inside an LXC container (#1556).
+            "ptrace (tracedby, readby) peer=unconfined,",
         ] {
             assert!(PROFILE_TEXT.contains(rule), "{rule}");
         }
+        // A container never gets to trace or read what runs outside it.
+        for l in PROFILE_TEXT.lines().map(str::trim).filter(|l| l.starts_with("ptrace") && l.ends_with("peer=unconfined,")) {
+            assert_eq!(l, "ptrace (tracedby, readby) peer=unconfined,");
+        }
     }
 
-    /// The profile compiles. Needs apparmor_parser; -Q builds the policy
-    /// without loading it, so no privileges are needed either.
+    /// The profile compiles cleanly with `--warn=all`. Needs apparmor_parser;
+    /// -Q builds the policy without loading it, so no privileges are needed.
     #[test]
     fn the_profile_compiles() {
         let Some(parser) = find_parser(std::env::var_os("PATH").as_deref()) else {
             eprintln!("skipped: apparmor_parser is not installed here (it comes with the apparmor package)");
             return;
         };
+        let (profile_text, abi_3) = profile_text_for_root(Path::new("/"));
         use std::io::Write;
         let mut child = std::process::Command::new(&parser)
-            .args(["-Q", "-K"])
+            .args(["-Q", "-K", "--warn=all"])
             .stdin(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(PROFILE_TEXT.as_bytes()).unwrap();
+        child.stdin.take().unwrap().write_all(profile_text.as_bytes()).unwrap();
         let out = child.wait_with_output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{stderr}");
+        if abi_3 {
+            assert!(!stderr.contains("network rules not enforced"), "abi/3.0 must enforce deny network vsock: {stderr}");
+        }
         let warnings: Vec<&str> = stderr
             .lines()
             .filter(|l| {
                 !l.trim().is_empty()
                     && *l != "Cache read/write disabled: interface file missing. (Kernel needs AppArmor 2.4 compatibility patch.)"
+                    && (abi_3 || !l.contains("network rules not enforced"))
             })
             .collect();
         assert!(warnings.is_empty(), "no warnings: {stderr}");

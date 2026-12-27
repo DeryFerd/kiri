@@ -1750,37 +1750,43 @@ impl Store {
     /// source and must keep their original host blobs so `docker save`
     /// preserves `rootfs.diff_ids` and config digests (#1478).
     pub fn is_blob_refetchable(&self, digest: &str) -> bool {
-        self.images()
-            .map(|images| Self::images_has_refetchable_only(&images, digest, true))
-            .unwrap_or(false)
+        self.with_images(|images| {
+            !self.has_index_damage_locked() && Self::images_has_refetchable_only(images, digest, true)
+        })
+        .unwrap_or(false)
     }
 
-    /// Evicts `digest` only if every referencing image in `images.json` can
-    /// re-fetch it from a registry (`is_blob_refetchable`). Holds `INDEX_LOCK`
-    /// across the index check and `BLOB_LOCK` pin-check/unlink so a concurrent
-    /// local load cannot publish a shared layer and release its pin in between.
+    /// Evicts `digest` only if every referencing image in the index can
+    /// re-fetch it from a registry (`is_blob_refetchable`) and the image index
+    /// has no recorded damage or corrupt backup copies. Holds `INDEX_LOCK`
+    /// across the index/damage check and `BLOB_LOCK` pin-check/unlink so a
+    /// concurrent local load cannot publish a shared layer and release its pin
+    /// in between.
     pub fn evict_refetchable_blob(&self, digest: &str) -> u64 {
-        self.with_images(|images| {
-            if !Self::images_has_refetchable_only(images, digest, true) {
-                return 0;
-            }
-            self.evict_unpacked_blob(digest)
-        })
-        .unwrap_or(0)
+        let Ok(lock) = self.lock_index() else { return 0 };
+        let Ok(images) = self.read_locked(&lock) else { return 0 };
+        if self.has_index_damage_locked()
+            || !Self::images_has_refetchable_only(&images, digest, true)
+        {
+            return 0;
+        }
+        self.evict_unpacked_blob(digest)
     }
 
     /// Evicts a layer unpacked during a registry pull (before the newly pulled
-    /// image is written to `images.json`), unless an existing local image in
-    /// `images.json` already depends on `digest` without a registry source.
-    /// Holds `INDEX_LOCK` across the index check and `BLOB_LOCK` unlink.
+    /// image is written to the index), unless an existing local image already
+    /// depends on `digest` without a registry source or the image index has
+    /// recorded damage / corrupt backup copies. Holds `INDEX_LOCK` across the
+    /// index/damage check and `BLOB_LOCK` unlink.
     pub fn evict_pulled_blob(&self, digest: &str) -> u64 {
-        self.with_images(|images| {
-            if !Self::images_has_refetchable_only(images, digest, false) {
-                return 0;
-            }
-            self.evict_unpacked_blob(digest)
-        })
-        .unwrap_or(0)
+        let Ok(lock) = self.lock_index() else { return 0 };
+        let Ok(images) = self.read_locked(&lock) else { return 0 };
+        if self.has_index_damage_locked()
+            || !Self::images_has_refetchable_only(&images, digest, false)
+        {
+            return 0;
+        }
+        self.evict_unpacked_blob(digest)
     }
 
     /// Evicts a layer's host compressed blob (`blobs/sha256/<hex>`) and any

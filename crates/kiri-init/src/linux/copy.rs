@@ -2521,6 +2521,7 @@ mod tests {
             cgroup_root: base.clone(),
             run_dir: base.join("run"),
             record_extra_cgroups: false,
+            cgroup_strict: false,
         };
 
         // Build rich input OCI layer tar using `kiri_proto::layertar`.
@@ -2784,6 +2785,7 @@ mod tests {
                 cgroup_root: paths.cgroup_root.clone(),
                 run_dir: paths.run_dir.clone(),
                 record_extra_cgroups: paths.record_extra_cgroups,
+                cgroup_strict: paths.cgroup_strict,
             };
             let handle = std::thread::spawn(move || {
                 // Isolate this thread's `/` and cwd so `chroot` in `pack_layer_job` does not affect the test process.
@@ -2930,6 +2932,7 @@ mod tests {
             cgroup_root: base.join("cgroup"),
             run_dir: base.join("run"),
             record_extra_cgroups: false,
+            cgroup_strict: false,
         };
         fs::create_dir_all(&paths.layers).unwrap();
         fs::create_dir_all(&paths.containers).unwrap();

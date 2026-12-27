@@ -8,7 +8,7 @@
 //! a browser could read as another host.
 
 /// Kiri's own pages, opened as they are written.
-const EXACT: [&str; 15] = [
+const EXACT: [&str; 16] = [
     "https://runkiri.com",
     "https://runkiri.com/releases/",
     "https://runkiri.com/share/notice",
@@ -24,6 +24,7 @@ const EXACT: [&str; 15] = [
     "https://github.com/login/device",
     "https://login.docker.com/activate",
     "https://learn.microsoft.com/windows/wsl/about",
+    "https://orbstack.dev",
 ];
 
 /// A page link the window may open: one of Kiri's own pages, a build
@@ -137,6 +138,7 @@ mod tests {
             "https://github.com/login/device",
             "https://login.docker.com/activate",
             "https://learn.microsoft.com/windows/wsl/about",
+            "https://orbstack.dev",
         ] {
             assert!(allowed(url), "{url} must open");
         }

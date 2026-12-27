@@ -7,7 +7,8 @@
 //! the container's capabilities and the kernel the containers run on, and
 //! what is left is turned into a filter for the guest's architecture, which
 //! is this daemon's own. The guest puts its host boundary (no vsock sockets,
-//! no io_uring) under it, so no profile can open what that closes.
+//! and no io_uring unless the container explicitly opted in) under it, so no
+//! profile can open what that closes.
 //!
 //! Semantics follow runc's `matchCall` (libcontainer/seccomp/
 //! seccomp_linux.go) and libseccomp's rule database (src/db.c,
@@ -243,6 +244,51 @@ pub fn choice(security_opt: &[String]) -> Result<Choice<'_>, String> {
         _ if v.starts_with('{') => Ok(Choice::Profile(v)),
         _ => Err(format!("invalid seccomp profile {v:?}: expected \"builtin\", \"unconfined\" or the profile's JSON (the docker CLI reads a profile file and sends its contents)")),
     }
+}
+
+/// Container label that explicitly opts a container into `io_uring`
+/// (`--label kiri.io_uring=true` or Compose `labels: { kiri.io_uring: "true" }`).
+/// Image labels of this name are ignored so untrusted images cannot opt in
+/// without the caller asking (#1238).
+pub const IO_URING_LABEL: &str = "kiri.io_uring";
+
+/// Reads `--security-opt io_uring=...` (the last one wins). Returns `Ok(None)`
+/// when no `io_uring` option is present.
+pub fn io_uring_opt(security_opt: &[String]) -> Result<Option<bool>, String> {
+    let Some(value) = security_opt.iter().rev().find_map(|o| o.strip_prefix("io_uring=").or_else(|| o.strip_prefix("io_uring:"))) else {
+        return Ok(None);
+    };
+    match value.trim() {
+        "allow" | "true" => Ok(Some(true)),
+        "" | "block" | "deny" | "default" | "false" => Ok(Some(false)),
+        v => Err(format!("invalid io_uring security option {v:?}: expected \"allow\" or \"block\"")),
+    }
+}
+
+/// Reads the `kiri.io_uring` container label. Returns `Ok(None)` when absent,
+/// and rejects non-string values.
+pub fn io_uring_label(labels: &Value) -> Result<Option<bool>, String> {
+    let Some(val) = labels.get(IO_URING_LABEL) else {
+        return Ok(None);
+    };
+    let Some(raw) = val.as_str() else {
+        return Err(format!("invalid label {IO_URING_LABEL}={val}: expected string \"true\" or \"false\""));
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "allow" => Ok(Some(true)),
+        "" | "false" | "0" | "block" | "deny" => Ok(Some(false)),
+        v => Err(format!("invalid label {IO_URING_LABEL}={v:?}: expected \"true\" or \"false\"")),
+    }
+}
+
+/// Resolves whether a container has explicitly opted in to `io_uring` via
+/// `--security-opt io_uring=allow` (or `io_uring:allow`) or label
+/// `kiri.io_uring=true`. Validates both sources; an explicit `--security-opt`
+/// takes precedence over the label (#1238).
+pub fn allow_io_uring(security_opt: &[String], labels: &Value) -> Result<bool, String> {
+    let opt = io_uring_opt(security_opt)?;
+    let label = io_uring_label(labels)?;
+    Ok(opt.or(label).unwrap_or(false))
 }
 
 /// Whether an OCI `linux.seccomp` allows every call: an object whose
@@ -1945,5 +1991,57 @@ mod spec_tests {
         assert_ne!(spec(&["seccomp=unconfined"], 0, false).security_flags() & NO_SECCOMP, 0);
         assert_eq!(spec(&[DENY_MKDIR], 0, false).security_flags() & NO_SECCOMP, 0);
         assert_eq!(spec(&[], 0, false).security_flags() & NO_SECCOMP, 0);
+    }
+
+    #[test]
+    fn io_uring_opt_in_parses_security_opt_and_label_with_strict_validation() {
+        use kiri_proto::run_flags::{ALLOW_IO_URING, NO_SECCOMP};
+        use serde_json::json;
+
+        // Default and plain seccomp=unconfined stay blocked, and historical
+        // persisted labels alone never enable ALLOW_IO_URING without the
+        // explicit Spec::allow_io_uring field.
+        assert_eq!(spec(&[], 0, false).security_flags() & ALLOW_IO_URING, 0);
+        assert_eq!(spec(&["seccomp=unconfined"], 0, false).security_flags() & ALLOW_IO_URING, 0);
+        let mut legacy = spec(&[], 0, false);
+        legacy.labels = json!({"kiri.io_uring": "true"});
+        assert_eq!(legacy.security_flags() & ALLOW_IO_URING, 0, "persisted historical labels must not silently enable io_uring");
+
+        // Persisted Spec::allow_io_uring sets ALLOW_IO_URING without dropping default seccomp.
+        let mut opted = spec(&[], 0, false);
+        opted.allow_io_uring = true;
+        assert_ne!(opted.security_flags() & ALLOW_IO_URING, 0);
+        assert_eq!(opted.security_flags() & NO_SECCOMP, 0);
+
+        // Explicit --security-opt io_uring=allow / io_uring:allow / io_uring=true.
+        for opt in ["io_uring=allow", "io_uring:allow", "io_uring=true"] {
+            assert_eq!(super::allow_io_uring(&[opt.to_owned()], &json!({})).unwrap(), true, "{opt}");
+        }
+        // Last security-opt wins and overrides labels.
+        assert_eq!(super::allow_io_uring(&["io_uring=allow".into(), "io_uring=block".into()], &json!({})).unwrap(), false);
+        assert_eq!(super::allow_io_uring(&["io_uring=block".into(), "io_uring=allow".into()], &json!({})).unwrap(), true);
+        assert_eq!(super::allow_io_uring(&[], &json!({"kiri.io_uring": "true"})).unwrap(), true);
+        assert_eq!(super::allow_io_uring(&["io_uring=block".into()], &json!({"kiri.io_uring": "true"})).unwrap(), false);
+        assert_eq!(super::allow_io_uring(&["io_uring=allow".into()], &json!({"kiri.io_uring": "false"})).unwrap(), true);
+
+        // Invalid string and non-string label values are refused.
+        assert!(super::allow_io_uring(&["io_uring=bogus".to_owned()], &json!(null)).is_err());
+        assert!(super::allow_io_uring(&[], &json!({"kiri.io_uring": "maybe"})).is_err());
+        assert!(super::allow_io_uring(&[], &json!({"kiri.io_uring": true})).is_err());
+        assert!(super::allow_io_uring(&[], &json!({"kiri.io_uring": 1})).is_err());
+        assert_eq!(super::allow_io_uring(&[], &json!({"kiri.io_uring": "1"})).unwrap(), true);
+        assert_eq!(super::allow_io_uring(&[], &json!({"kiri.io_uring": "0"})).unwrap(), false);
+
+        // `apparmor-vsock-deny` is emitted ONLY for non-privileged containers
+        // with allow_io_uring under kiri-default when the host enforces it
+        // (preserving wire compatibility with pre-upgrade Kubernetes pod keepers).
+        let ordinary = spec(&[], 0, false);
+        assert!(!ordinary.should_send_apparmor_vsock_deny("kiri-default", true));
+        assert!(opted.should_send_apparmor_vsock_deny("kiri-default", true));
+        assert!(!opted.should_send_apparmor_vsock_deny("kiri-default", false));
+        assert!(!opted.should_send_apparmor_vsock_deny("admins-profile", true));
+        let mut priv_opted = spec(&[], 0, true);
+        priv_opted.allow_io_uring = true;
+        assert!(!priv_opted.should_send_apparmor_vsock_deny("kiri-default", true));
     }
 }

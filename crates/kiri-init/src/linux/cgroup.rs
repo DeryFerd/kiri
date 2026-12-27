@@ -10,47 +10,188 @@ use kiri_proto::{ContainerStats, Limits};
 
 use super::sys;
 
-/// Writes a single cgroup v2 control file without `O_CREAT`: on kernfs,
-/// `O_CREAT` against a missing control file fails with `EACCES` instead of
-/// `ENOENT`. When a controller is held by cgroup v1 (stock WSL 2 hybrid
-/// tree) or not delegated to this cgroup, its control files do not exist;
-/// skip them instead of failing container start, and note when an explicit
-/// limit could not be applied.
-fn write_control(dir: &Path, file: &str, value: &str, requested: bool) -> io::Result<()> {
-    match OpenOptions::new().write(true).truncate(true).open(dir.join(file)) {
-        Ok(mut f) => f.write_all(value.as_bytes()).map_err(|e| io::Error::new(e.kind(), format!("{file}: {e}"))),
+/// Whether `cgroup_root/cgroup.controllers` exposes `controller` on the cgroup
+/// v2 hierarchy. On a hybrid WSL 2 tree, controllers owned by cgroup v1 are
+/// absent from `cgroup2`'s root `cgroup.controllers`, so a missing control file
+/// is expected rather than a broken delegation. Read errors are returned so a
+/// failed probe fails closed instead of looking like a hybrid tree (#1615).
+fn root_has_controller(cgroup_root: Option<&Path>, controller: &str) -> io::Result<bool> {
+    let Some(root) = cgroup_root else { return Ok(false) };
+    let raw = fs::read_to_string(root.join("cgroup.controllers"))?;
+    Ok(raw.split_whitespace().any(|c| c == controller))
+}
+
+/// Preflights a single cgroup v2 control file without mutating its contents.
+/// Returns `Ok(Some(prev))` if the file exists and is writable (with `prev`
+/// holding its snapshotted contents for rollback on partial live updates), or
+/// `Ok(None)` if the controller is genuinely absent on a hybrid cgroup tree.
+/// Fails closed when an explicit limit is requested and the controller is
+/// present at `cgroup_root` or `cgroup_root/cgroup.controllers` cannot be read,
+/// or when an existing writable file cannot be snapshotted before mutation (#1615).
+fn preflight_control(
+    dir: &Path,
+    cgroup_root: Option<&Path>,
+    controller: &str,
+    file: &str,
+    requested: bool,
+) -> io::Result<Option<String>> {
+    let path = dir.join(file);
+    match OpenOptions::new().write(true).open(&path) {
+        Ok(_) => {
+            let prev = fs::read_to_string(&path).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("{file}: failed to read current value before update: {e}"),
+                )
+            })?;
+            Ok(Some(prev))
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if requested {
-                eprintln!("kiri-init: {file} unavailable in this cgroup v2 hierarchy (controller held by cgroup v1 or not delegated); skipping limit");
+                match root_has_controller(cgroup_root, controller) {
+                    Ok(true) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!(
+                                "{file} unavailable in {} (controller {controller} is available on cgroup v2 root but not delegated to this cgroup)",
+                                dir.display()
+                            ),
+                        ));
+                    }
+                    Err(probe_err) => {
+                        return Err(io::Error::new(
+                            probe_err.kind(),
+                            format!(
+                                "{file} unavailable in {} and failed to read cgroup v2 root controllers: {probe_err}",
+                                dir.display()
+                            ),
+                        ));
+                    }
+                    Ok(false) => {
+                        eprintln!("kiri-init: {file} unavailable in this cgroup v2 hierarchy (controller held by cgroup v1 or not delegated); skipping limit");
+                    }
+                }
             }
-            Ok(())
+            Ok(None)
         }
         Err(e) => Err(io::Error::new(e.kind(), format!("{file}: {e}"))),
     }
 }
 
 /// Writes the limits into the cgroup. Zero fields mean "no limit".
+#[cfg(test)]
 pub fn apply_limits(dir: &Path, l: &Limits) -> io::Result<()> {
+    apply_limits_in(dir, None, l)
+}
+
+/// Writes the limits into the cgroup, failing closed when an explicitly
+/// requested limit's controller is present at `cgroup_root` (or the root probe
+/// fails) but missing from `dir`. Preflights every requested control file
+/// before mutating any limit and rolls back earlier writes if a later write
+/// fails (#1615).
+pub fn apply_limits_in(dir: &Path, cgroup_root: Option<&Path>, l: &Limits) -> io::Result<()> {
     if !dir.is_dir() {
         return Err(io::Error::new(io::ErrorKind::NotFound, format!("{}: cgroup directory not found", dir.display())));
     }
     let mem = if l.memory_max == 0 { "max".into() } else { l.memory_max.to_string() };
-    write_control(dir, "memory.max", &mem, l.memory_max != 0)?;
-    // Docker's `--memory-swap`, worked out by the daemon. The VM has no swap,
-    // so it matters on a Linux host, which may. A kernel without swap or a
-    // hybrid cgroup tree without the memory controller has no such file; open
-    // without `O_CREAT` so we never create fake files or hit kernfs `EACCES`.
-    if let Ok(mut f) = OpenOptions::new().write(true).truncate(true).open(dir.join("memory.swap.max")) {
-        let swap = if l.swap_max == kiri_proto::NO_LIMIT { "max".into() } else { l.swap_max.to_string() };
-        let _ = f.write_all(swap.as_bytes());
-    }
+    let swap_requested = l.swap_max != kiri_proto::NO_LIMIT && l.swap_max != l.memory_max;
+    let swap = if l.swap_max == kiri_proto::NO_LIMIT { "max".into() } else { l.swap_max.to_string() };
     let period = if l.cpu_period == 0 { 100_000 } else { l.cpu_period };
     let cpu_max = if l.cpu_quota == 0 { format!("max {period}") } else { format!("{} {period}", l.cpu_quota) };
-    write_control(dir, "cpu.max", &cpu_max, l.cpu_quota != 0)?;
     let cpu_weight = if l.cpu_weight == 0 { "100".into() } else { l.cpu_weight.clamp(1, 10_000).to_string() };
-    write_control(dir, "cpu.weight", &cpu_weight, l.cpu_weight != 0)?;
     let pids = if l.pids_max == 0 { "max".into() } else { l.pids_max.to_string() };
-    write_control(dir, "pids.max", &pids, l.pids_max != 0)?;
+
+    let core: [(&str, &str, &str, bool); 4] = [
+        ("memory", "memory.max", &mem, l.memory_max != 0),
+        ("cpu", "cpu.max", &cpu_max, l.cpu_quota != 0 || l.cpu_period != 0),
+        ("cpu", "cpu.weight", &cpu_weight, l.cpu_weight != 0),
+        ("pids", "pids.max", &pids, l.pids_max != 0),
+    ];
+
+    // Preflight all core control files before writing any limit so a missing
+    // later controller never leaves earlier live limits mutated.
+    let mut core_ready: Vec<(&str, &str, String)> = Vec::with_capacity(core.len());
+    for (controller, file, value, requested) in core {
+        if let Some(prev) = preflight_control(dir, cgroup_root, controller, file, requested)? {
+            core_ready.push((file, value, prev));
+        }
+    }
+
+    // Preflight `memory.swap.max` (optional on swapless kernels / hybrid trees).
+    let swap_path = dir.join("memory.swap.max");
+    let swap_prev = match OpenOptions::new().write(true).open(&swap_path) {
+        Ok(_) => match fs::read_to_string(&swap_path) {
+            Ok(prev) => Some(prev),
+            Err(e) if swap_requested => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("memory.swap.max: failed to read current value before update: {e}"),
+                ));
+            }
+            Err(_) => None,
+        },
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::Unsupported) => None,
+        Err(e) if swap_requested => return Err(io::Error::new(e.kind(), format!("memory.swap.max: {e}"))),
+        Err(_) => None,
+    };
+
+    let mut written: Vec<(&str, String)> = Vec::with_capacity(core_ready.len() + 1);
+    let rollback = |written: &[(&str, String)]| -> Vec<String> {
+        let mut errs = Vec::new();
+        for (file, old) in written.iter().rev() {
+            let res = OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(dir.join(file))
+                .and_then(|mut f| f.write_all(old.as_bytes()));
+            if let Err(re) = res {
+                errs.push(format!("{file}: {re}"));
+            }
+        }
+        errs
+    };
+    let fail_with_rollback = |file: &str, e: io::Error, written: &[(&str, String)]| -> io::Error {
+        let rb_errs = rollback(written);
+        if rb_errs.is_empty() {
+            io::Error::new(e.kind(), format!("{file}: {e}"))
+        } else {
+            io::Error::new(e.kind(), format!("{file}: {e} (rollback failed: {})", rb_errs.join(", ")))
+        }
+    };
+
+    // Write `memory.max` first, then `memory.swap.max`, then remaining controls
+    // (preserving kernel ordering where `memory.max` is updated before swap).
+    for (idx, (file, value, prev)) in core_ready.into_iter().enumerate() {
+        let res = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(dir.join(file))
+            .and_then(|mut f| f.write_all(value.as_bytes()));
+        if let Err(e) = res {
+            return Err(fail_with_rollback(file, e, &written));
+        }
+        written.push((file, prev));
+        if idx == 0 && file == "memory.max"
+            && let Some(ref old_swap) = swap_prev
+        {
+            match OpenOptions::new().write(true).truncate(true).open(&swap_path) {
+                Ok(mut f) => {
+                    if let Err(e) = f.write_all(swap.as_bytes()) {
+                        if swap_requested && !matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::Unsupported) {
+                            return Err(fail_with_rollback("memory.swap.max", e, &written));
+                        }
+                    } else {
+                        written.push(("memory.swap.max", old_swap.clone()));
+                    }
+                }
+                Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::Unsupported) => {}
+                Err(e) if swap_requested => {
+                    return Err(fail_with_rollback("memory.swap.max", e, &written));
+                }
+                Err(_) => {}
+            }
+        }
+    }
     Ok(())
 }
 
@@ -418,5 +559,46 @@ mod tests {
         let _ = fs::remove_dir_all(&missing);
         let err = apply_limits(&missing, &Limits { memory_max: 67_108_864, ..Default::default() }).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn apply_limits_in_fails_closed_when_root_has_controller_but_container_lacks_it() {
+        // Pure cgroup v2 root exposes `memory cpu pids`, but the container dir
+        // has no `memory.max` because delegation/subtree_control broke (#1615).
+        let root = temp_cgroup("pure-v2-root");
+        let dir = root.join("c1");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(root.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        let lim = Limits { memory_max: 67_108_864, ..Default::default() };
+        let err = apply_limits_in(&dir, Some(&root), &lim).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("memory.max"), "{err}");
+
+        // Hybrid cgroup v2 root with empty `cgroup.controllers` still skips cleanly (WSL 2).
+        fs::write(root.join("cgroup.controllers"), "").unwrap();
+        apply_limits_in(&dir, Some(&root), &lim).unwrap();
+
+        // Missing/unreadable `cgroup.controllers` fails closed instead of looking hybrid.
+        fs::remove_file(root.join("cgroup.controllers")).unwrap();
+        let err = apply_limits_in(&dir, Some(&root), &lim).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("failed to read cgroup v2 root controllers"), "{err}");
+
+        // Preflight prevents partial live updates: if `memory.max` exists but `cpu.max`
+        // is missing while `cpu` is available at root, `memory.max` stays untouched.
+        fs::write(root.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        fs::write(dir.join("memory.max"), "1048576").unwrap();
+        let both = Limits { memory_max: 67_108_864, cpu_quota: 50_000, cpu_period: 100_000, ..Default::default() };
+        let err = apply_limits_in(&dir, Some(&root), &both).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("cpu.max"), "{err}");
+        assert_eq!(fs::read_to_string(dir.join("memory.max")).unwrap(), "1048576");
+
+        // Explicit `cpu_period` alone (with `cpu_quota == 0`) also fails closed when `cpu.max` is absent.
+        let period_only = Limits { cpu_period: 50_000, ..Default::default() };
+        let err = apply_limits_in(&dir, Some(&root), &period_only).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("cpu.max"), "{err}");
+        let _ = fs::remove_dir_all(&root);
     }
 }

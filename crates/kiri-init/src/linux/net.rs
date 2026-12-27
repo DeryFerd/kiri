@@ -70,13 +70,11 @@ pub fn wsl_host_relay_active() -> bool {
     is_wsl() && pid_file_alive(std::path::Path::new(HOST_RELAY_PID_FILE), hostrelay_pid_matches)
 }
 
-/// Address answered for `host.docker.internal` / `host.kiri.internal` /
-/// `gateway.docker.internal` in the embedded DNS: `192.168.65.254` on WSL 2
-/// when the Windows host relay is active, else `HOST_ADDR`.
-pub fn effective_host_addr() -> [u8; 4] {
-    effective_host_addr_for(super::transport::is_host_process(), wsl_host_relay_active())
-}
-
+/// Fallback address answered for `host.docker.internal` / `host.kiri.internal` /
+/// `gateway.docker.internal` when no plain-Linux bridge gateway applies:
+/// `192.168.65.254` on WSL 2 with an active Windows host relay, else `HOST_ADDR`
+/// (used in the macOS VM). Plain Linux embedded DNS resolves the querying
+/// bridge's gateway IP first (see `dns::Dns::host_addr_for`).
 pub fn effective_host_addr_for(host_process: bool, wsl_relay_active: bool) -> [u8; 4] {
     if host_process && wsl_relay_active { WSL_HOST_ADDR } else { HOST_ADDR }
 }

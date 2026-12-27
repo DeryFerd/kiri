@@ -197,6 +197,44 @@ fn head(r: &mut impl BufRead) -> io::Result<(u16, Option<usize>, bool)> {
     Ok((status, len, chunked))
 }
 
+/// Reads a chunked HTTP body up to `max` bytes without allocating the declared
+/// chunk length or an unbounded chunk-size header line up front.
+#[cfg(windows)]
+fn read_chunked_capped(r: &mut impl BufRead, max: usize) -> Vec<u8> {
+    const MAX_CHUNK_LINE: u64 = 128;
+    let mut out = Vec::new();
+    let mut line = String::new();
+    while out.len() < max {
+        line.clear();
+        let Ok(n_read) = r.take(MAX_CHUNK_LINE).read_line(&mut line) else { break };
+        if n_read == 0 || !line.ends_with('\n') {
+            break;
+        }
+        let Ok(mut n) = usize::from_str_radix(line.trim().split(';').next().unwrap_or(""), 16) else { break };
+        if n == 0 {
+            break;
+        }
+        let take = n.min(max - out.len());
+        let before = out.len();
+        if r.take(take as u64).read_to_end(&mut out).is_err() {
+            break;
+        }
+        let got = out.len() - before;
+        n = n.saturating_sub(got);
+        if out.len() >= max {
+            break;
+        }
+        if n > 0 && io::copy(&mut r.take(n as u64), &mut io::sink()).is_err() {
+            break;
+        }
+        let mut crlf = [0u8; 2];
+        if r.read_exact(&mut crlf).is_err() {
+            break;
+        }
+    }
+    out
+}
+
 /// Reads one chunk of a chunked body; `None` at the end.
 fn chunk(r: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
     let mut line = String::new();
@@ -650,9 +688,18 @@ pub fn exec_start(container: &str, cmd: &[&str], background: bool) -> io::Result
     );
     s.write_all(req.as_bytes())?;
     let mut reader = BufReader::new(ConnReader(s));
-    let (status, _, _) = head(&mut reader)?;
+    let (status, len, chunked) = head(&mut reader)?;
     if status != 101 && status != 200 {
-        return Err(io::Error::other(format!("exec: HTTP {status}")));
+        // The body has the reason; the status alone told nobody anything.
+        const MAX_ERR_BODY: usize = 64 << 10;
+        let body = if chunked {
+            read_chunked_capped(&mut reader, MAX_ERR_BODY)
+        } else {
+            let mut body = Vec::new();
+            let _ = (&mut reader).take(len.unwrap_or(0).min(MAX_ERR_BODY) as u64).read_to_end(&mut body);
+            body
+        };
+        return Err(io::Error::other(format!("exec: {}", Response { status, body }.error())));
     }
     Ok(Exec { id, pipe, reader })
 }

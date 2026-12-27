@@ -63,26 +63,35 @@ pub fn docker_timestamp(v: &str, now: SystemTime) -> Option<f64> {
     if v != "0"
         && let Some(d) = go_duration(v)
     {
-        return Some(now_secs - d);
+        let out = now_secs - d;
+        return out.is_finite().then_some(out);
     }
     let zoned = v.contains(['z', 'Z', '+']) || v.matches('-').count() == 3;
     if let Some(t) = rfc3339_like(v, zoned) {
-        return Some(if zoned { t } else { t - local_offset(now) as f64 });
+        let out = if zoned { t } else { t - local_offset(now) as f64 };
+        return out.is_finite().then_some(out);
     }
     if v.contains('-') {
         return None;
     }
-    // Unix seconds, with an optional fraction (strconv.ParseInt on each part).
+    // Unix seconds, with an optional fraction (strict ASCII digits on each part).
     let (sec, frac) = v.split_once('.').map_or((v, None), |(a, b)| (a, Some(b)));
+    if sec.is_empty() || !sec.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let sec: i64 = sec.parse().ok()?;
     let frac = match frac {
         Some(f) => {
-            let n: i64 = f.parse().ok()?;
+            if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let n: u64 = f.parse().ok()?;
             n as f64 / 10f64.powi(f.len() as i32)
         }
         None => 0.0,
     };
-    Some(sec as f64 + frac)
+    let out = sec as f64 + frac;
+    out.is_finite().then_some(out)
 }
 
 #[cfg(unix)]

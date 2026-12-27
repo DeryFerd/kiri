@@ -1,54 +1,58 @@
 # Roadmap
 
-Where Kiri is going next. Kiri ships a release most weeks, so this page
-changes often.
+This page summarizes the current state of `main` and the next milestone. Plans are
+tied to versions, not dates, and can change. Fixes for reported problems usually take
+priority over new features.
 
-- The [milestones](https://github.com/libracoder/kiri/milestones) list every
-  issue and pull request in each release.
-- [RELEASES.md](RELEASES.md) and the [release notes](docs/releases) show what
-  has already shipped.
+- [Milestones](https://github.com/libracoder/kiri/milestones): issues and pull
+  requests in each release.
+- [Release notes](docs/releases): changes in each published release.
+- [RELEASES.md](RELEASES.md): how releases are built and verified.
 
-Plans are tied to versions, not dates. They move when people report problems,
-and reported problems usually come first. To push something up the list, add a
-👍 to its issue, or [open one](https://github.com/libracoder/kiri/issues/new/choose).
+To request a feature, [open an issue](https://github.com/libracoder/kiri/issues/new/choose).
+To support an existing request, add a 👍 reaction to its issue.
 
-## Now: 0.3.0
+## Latest release: 0.3.4
 
-Kiri Share gives a container a public link with nothing to set up. 0.3.0 adds
-two more ways to share containers and pods, alongside engine and network work
-([milestone](https://github.com/libracoder/kiri/milestone/7)):
+[Release notes](docs/releases/0.3.4.md)
 
-- **Tailscale.** Only devices on your tailnet can open it, or turn on Funnel
-  to make it public.
-- **Cloudflare Tunnel.** Your own domain, through your Cloudflare account.
-  Kiri creates the tunnel and the DNS record for you
-  ([#488](https://github.com/libracoder/kiri/issues/488)).
-- **Choose your share name** from the window, not only from the CLI
-  ([#436](https://github.com/libracoder/kiri/issues/436)).
-- On Windows, the leftovers from the WSL restart fix
-  ([#395](https://github.com/libracoder/kiri/issues/395)).
-- Settings › Network lets you choose the addresses containers get
-  ([#217](https://github.com/libracoder/kiri/pull/217)).
+- GPU passthrough (beta) with `--gpus` and CDI on macOS, Windows and Linux, and a
+  Kubernetes 1.37 DRA plugin.
+- Faster macOS bind mounts, with `chown` and `chgrp` preserved across VM restarts.
+- Opt-in nested virtualization, Hypervisor.framework backend and userspace NAT on
+  macOS.
+- Built-in `docker-credential-osxkeychain`.
+- Docker Engine API 1.48.
 
-Kiri runs `tailscaled` and `cloudflared` inside its own VM, so there is
-nothing extra to install. Before this ships, containers on Linux also need to
-reach Tailscale and VPN networks
-([#261](https://github.com/libracoder/kiri/issues/261)).
+## Merged on `main` since 0.3.4
 
-0.2.2 is out: security fixes, a Compose section in the window, searchable
-menus and a Homebrew tap ([release notes](docs/releases/0.2.2.md)).
+These changes will ship in the next release:
 
-## 0.4.0: Coolify
+- **macOS VM backend.** Hypervisor.framework (`hvf`) is the default on Apple silicon
+  with macOS 15 or later. Virtualization.framework (`vz`) remains the default on other
+  Macs and when nested virtualization is enabled. `kiri vm set --vmm auto|hvf|vz`
+  selects the backend. amd64 containers on Apple silicon require `vz`.
+- **VM performance.** Block and shared folder I/O runs outside the vCPU threads, and VM
+  threads request the performance cores (`kiri vm set --fast-cores on|off`).
+- **State storage.** Daemon state is stored in `state.db` and the image index in
+  `images.db`, both `redb` databases. Existing JSON files are migrated automatically.
+- **Windows credentials.** Kiri includes `docker-credential-wincred`.
+- **Security hardening.** Changes cover `cri.sock` access control, plugin secrets, guest
+  relay limits, Linux cgroup delegation, bridge and `--internal` network isolation,
+  build URL fetches, `KIRI_HOST_LOOPBACK=off` and local domain routing.
 
-[Coolify](https://coolify.io) can use Kiri as its container engine, and you
-can deploy a project from Kiri to your Coolify server
-([milestone](https://github.com/libracoder/kiri/milestone/8)).
+See [docs/features.md](docs/features.md) for details.
 
-What stops Coolify today, found by testing it on Kiri
-([#471](https://github.com/libracoder/kiri/issues/471)):
+## Next milestone: 0.4.0
 
-- Images with 60 or more layers fail to start
-  ([#253](https://github.com/libracoder/kiri/issues/253)).
-- `--pid host`, and `docker builder prune` while the builder is idle.
-- Traefik, Coolify's proxy, can't find a container's port from the image's
-  `EXPOSE` ([#492](https://github.com/libracoder/kiri/issues/492)).
+The [0.4.0 milestone](https://github.com/libracoder/kiri/milestone/8) covers
+[Coolify](https://coolify.io) support:
+
+- **Run Coolify with Kiri as its container engine.** The engine issues found in testing
+  are closed: images with 60 or more layers
+  ([#253](https://github.com/libracoder/kiri/issues/253)), `--pid host` and
+  `docker builder prune` with an idle builder
+  ([#471](https://github.com/libracoder/kiri/issues/471)), and unpublished `EXPOSE`
+  ports in `docker inspect`
+  ([#492](https://github.com/libracoder/kiri/issues/492)).
+- **Deploy a project from Kiri to a Coolify server.**

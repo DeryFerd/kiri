@@ -762,46 +762,263 @@ fn docker_socket_fallback(ours: &Path) -> String {
             format!("{DOCKER_SOCK} is another engine's ({t}) and stays so; DOCKER_HOST=unix://{} points a tool at Kiri", ours.display())
         }
         Endpoint::Free => match testcontainers(ours, true) {
-            Ok(true) => format!("{DOCKER_SOCK} is not Kiri's yet (`kiri setup --docker-socket` asks for the password); Testcontainers finds Kiri through ~/.testcontainers.properties"),
+            Ok(true) => format!("{DOCKER_SOCK} is not Kiri's yet (`kiri setup --docker-socket` asks for the password); Testcontainers (Java, Go, Node, .NET) finds Kiri through ~/.testcontainers.properties"),
             _ => format!("{DOCKER_SOCK} is not Kiri's yet (`kiri setup --docker-socket` asks for the password); until then DOCKER_HOST=unix://{} points a tool at Kiri", ours.display()),
         },
     }
 }
 
-/// The first line of the `~/.testcontainers.properties` Kiri writes: only a
-/// file that starts with it is Kiri's to change or remove.
+/// The marker comment Kiri writes directly above its `docker.host=` entry in
+/// `~/.testcontainers.properties`. Only that marked entry is managed by Kiri;
+/// any other user or Testcontainers keys in the file are preserved untouched.
 const TESTCONTAINERS_MARK: &str = "# Written by Kiri while /var/run/docker.sock is not Kiri's (kiri setup --uninstall removes it)";
 
-fn testcontainers_text(ours: &Path) -> String {
-    format!("{TESTCONTAINERS_MARK}\ndocker.host=unix://{}\n", ours.display())
+fn testcontainers_host_line(ours: &Path) -> String {
+    format!("docker.host=unix://{}", ours.display())
 }
 
-/// Writes (`on`) or removes Kiri's `~/.testcontainers.properties`. A file
-/// the user (or Testcontainers itself) wrote is never touched. True when
-/// Kiri's file is there afterwards.
+fn testcontainers_text(ours: &Path) -> String {
+    format!("{TESTCONTAINERS_MARK}\n{}\n", testcontainers_host_line(ours))
+}
+
+/// Writes (`on`) or removes Kiri's marked `docker.host=` entry in
+/// `~/.testcontainers.properties` while preserving other user keys. User-owned
+/// `docker.host=` or `tc.host=` settings are never overwritten. True when Kiri's
+/// entry is present afterwards.
 fn testcontainers(ours: &Path, on: bool) -> io::Result<bool> {
     testcontainers_at(&home()?.join(".testcontainers.properties"), ours, on)
 }
 
+/// Unescapes a Java `.properties` key token (handling `\.`, `\=`, `\:`, `\ `,
+/// and `\uXXXX` Unicode escapes) and returns `(unescaped_key, value)`.
+fn parse_java_prop(logical_line: &str) -> Option<(String, &str)> {
+    let trimmed = logical_line.trim_start_matches([' ', '\t', '\x0c']);
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut key = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            if i + 1 < bytes.len() {
+                if bytes[i + 1] == b'u' && i + 6 <= bytes.len() {
+                    if let Ok(hex) = std::str::from_utf8(&bytes[i + 2..i + 6])
+                        && let Ok(code) = u32::from_str_radix(hex, 16)
+                        && let Some(ch) = char::from_u32(code)
+                    {
+                        key.push(ch);
+                        i += 6;
+                        continue;
+                    }
+                }
+                key.push(bytes[i + 1] as char);
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if matches!(b, b'=' | b':' | b' ' | b'\t' | b'\x0c') {
+            break;
+        }
+        key.push(b as char);
+        i += 1;
+    }
+    if key.is_empty() {
+        return None;
+    }
+    let rest = &trimmed[i..];
+    let after_ws = rest.trim_start_matches([' ', '\t', '\x0c']);
+    let after_sep = after_ws
+        .strip_prefix('=')
+        .or_else(|| after_ws.strip_prefix(':'))
+        .unwrap_or(after_ws);
+    Some((key, after_sep.trim_start_matches([' ', '\t', '\x0c']).trim_end()))
+}
+
+fn prop_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    parse_java_prop(line).filter(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn is_prop_key(line: &str, key: &str) -> bool {
+    prop_value(line, key).is_some()
+}
+
+/// True when `line` ends with an odd number of backslashes (Java `.properties`
+/// line continuation into the following physical line).
+fn has_java_line_continuation(line: &str) -> bool {
+    let trailing = line.bytes().rev().take_while(|&b| b == b'\\').count();
+    trailing % 2 == 1
+}
+
+/// True when `line` is a Kiri-owned `docker.host` property value (so a line
+/// that the user edited to point at another engine under Kiri's comment is
+/// treated as user-owned and never overwritten or removed).
+fn is_kiri_managed_host_line(line: &str, ours: &Path) -> bool {
+    let Some(val) = prop_value(line, "docker.host") else {
+        return false;
+    };
+    let Some(path) = val.strip_prefix("unix://") else {
+        return false;
+    };
+    if Path::new(path) == ours {
+        return true;
+    }
+    let flavor_suffix = format!("/{}/run/docker.sock", crate::flavor::STATE);
+    path == "/run/kiri/docker.sock"
+        || path.ends_with("/.kiri/run/docker.sock")
+        || path.ends_with(&flavor_suffix)
+}
+
+fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
+    // Follow symlinks so a dotfiles symlink is preserved and its target is
+    // updated atomically rather than replaced with a regular file.
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(path)?,
+        _ => path.to_path_buf(),
+    };
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&target).map(|m| m.mode() & 0o7777).unwrap_or(0o600)
+    };
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(
+        ".{}.tmp-{}-{}",
+        target.file_name().and_then(|n| n.to_str()).unwrap_or("kiri"),
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+    let mut f = opts.open(&tmp)?;
+    use std::io::Write;
+    if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.flush()) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(f);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Apply exact mode regardless of process umask.
+        if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 fn testcontainers_at(path: &Path, ours: &Path, on: bool) -> io::Result<bool> {
+    let host_line = testcontainers_host_line(ours);
     let ours_text = testcontainers_text(ours);
     match std::fs::read_to_string(path) {
-        // Only exactly what Kiri wrote: Testcontainers adds keys of its own.
-        Ok(text) if text.starts_with(TESTCONTAINERS_MARK) && text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).all(|l| l.starts_with("docker.host=")) => {
-            if on {
-                if text != ours_text {
-                    std::fs::write(path, ours_text)?;
+        Ok(text) => {
+            let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+            let lines: Vec<&str> = text.lines().collect();
+            let mut found_kiri_block = false;
+            let mut has_user_host = false;
+            // Pass 1: locate Kiri's marked block(s) and check for any user-owned
+            // `docker.host` or `tc.host` anywhere in the file (handling Java
+            // escaped keys and backslash line continuations).
+            let mut i = 0;
+            while i < lines.len() {
+                if lines[i] == TESTCONTAINERS_MARK {
+                    let next_is_kiri_host = lines.get(i + 1).is_some_and(|l| is_kiri_managed_host_line(l, ours));
+                    found_kiri_block = true;
+                    i += if next_is_kiri_host { 2 } else { 1 };
+                    continue;
                 }
-                Ok(true)
-            } else {
-                std::fs::remove_file(path)?;
-                Ok(false)
+                // Join Java backslash-continued physical lines into one logical line.
+                let trimmed = lines[i].trim_start_matches([' ', '\t', '\x0c']);
+                if trimmed.starts_with('#') || trimmed.starts_with('!') || trimmed.is_empty() {
+                    i += 1;
+                    continue;
+                }
+                let mut logical = String::new();
+                loop {
+                    let cur = if logical.is_empty() { lines[i] } else { lines[i].trim_start_matches([' ', '\t', '\x0c']) };
+                    if has_java_line_continuation(cur) {
+                        logical.push_str(&cur[..cur.len() - 1]);
+                        i += 1;
+                        if i >= lines.len() {
+                            break;
+                        }
+                    } else {
+                        logical.push_str(cur);
+                        i += 1;
+                        break;
+                    }
+                }
+                if is_prop_key(&logical, "docker.host") || is_prop_key(&logical, "tc.host") {
+                    has_user_host = true;
+                }
             }
+
+            // If the user has their own `docker.host` or `tc.host`, ensure any
+            // previously written Kiri block is removed so Kiri never overrides
+            // the user's setting (Java Properties is last-value-wins).
+            let keep_kiri = on && !has_user_host;
+            let mut out: Vec<String> = Vec::with_capacity(lines.len() + 2);
+            let mut emitted_kiri_block = false;
+            let mut i = 0;
+            while i < lines.len() {
+                if lines[i] == TESTCONTAINERS_MARK {
+                    let next_is_kiri_host = lines.get(i + 1).is_some_and(|l| is_kiri_managed_host_line(l, ours));
+                    if keep_kiri && !emitted_kiri_block {
+                        out.push(TESTCONTAINERS_MARK.to_owned());
+                        out.push(host_line.clone());
+                        emitted_kiri_block = true;
+                    }
+                    i += if next_is_kiri_host { 2 } else { 1 };
+                    continue;
+                }
+                out.push(lines[i].to_owned());
+                i += 1;
+            }
+            if keep_kiri && !emitted_kiri_block {
+                out.push(TESTCONTAINERS_MARK.to_owned());
+                out.push(host_line);
+                emitted_kiri_block = true;
+            }
+            if !found_kiri_block && !emitted_kiri_block {
+                return Ok(false);
+            }
+            if !emitted_kiri_block && out.iter().all(|l| l.trim().is_empty()) {
+                if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    write_atomic(path, "")?;
+                } else {
+                    std::fs::remove_file(path)?;
+                }
+                return Ok(false);
+            }
+            let mut next = out.join(eol);
+            if !next.is_empty() {
+                next.push_str(eol);
+            }
+            if next != text {
+                write_atomic(path, &next)?;
+            }
+            Ok(emitted_kiri_block)
         }
-        Ok(_) => Ok(false),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if on {
-                std::fs::write(path, ours_text)?;
+                write_atomic(path, &ours_text)?;
             }
             Ok(on)
         }
@@ -2365,18 +2582,90 @@ mod tests {
         let d = scratch("tc");
         let path = d.join(".testcontainers.properties");
         let ours = std::path::Path::new("/Users/me/.kiri/run/docker.sock");
+        let moved = std::path::Path::new("/Users/me/.kiri-alt/run/docker.sock");
         assert!(super::testcontainers_at(&path, ours, true).unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), super::testcontainers_text(ours));
         assert!(std::fs::read_to_string(&path).unwrap().contains("docker.host=unix:///Users/me/.kiri/run/docker.sock\n"));
         assert!(!super::testcontainers_at(&path, ours, false).unwrap());
         assert!(!path.exists());
-        // The user's own file, or one Testcontainers has added to, stays.
-        for text in ["docker.host=tcp://remote:2375\n", &format!("{}testcontainers.reuse.enable=true\n", super::testcontainers_text(ours))] {
+
+        // Existing user keys (without docker.host/tc.host) are preserved when adding, updating, and removing Kiri's block.
+        std::fs::write(&path, "testcontainers.reuse.enable=true\nryuk.container.timeout=30\n").unwrap();
+        assert!(super::testcontainers_at(&path, ours, true).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("testcontainers.reuse.enable=true\nryuk.container.timeout=30\n{}", super::testcontainers_text(ours))
+        );
+        assert!(super::testcontainers_at(&path, moved, true).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("testcontainers.reuse.enable=true\nryuk.container.timeout=30\n{}", super::testcontainers_text(moved))
+        );
+        assert!(!super::testcontainers_at(&path, moved, false).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "testcontainers.reuse.enable=true\nryuk.container.timeout=30\n");
+
+        // User-owned docker.host or tc.host settings (including whitespace-separated,
+        // escaped, and backslash-continued Java properties) are never overwritten,
+        // and any stale Kiri block is removed so Kiri never wins Java's last-value-wins rule.
+        for text in [
+            "docker.host=tcp://remote:2375\n",
+            "docker.host = tcp://remote:2375\n",
+            "docker.host tcp://remote:2375\n",
+            "docker\\.host=tcp://remote:2375\n",
+            "docker\\u002ehost=tcp://remote:2375\n",
+            "docker.\\\n  host=tcp://remote:2375\n",
+            "tc.host:tcp://remote:2375\n",
+            "tc.host\ttcp://remote:2375\n",
+        ] {
             std::fs::write(&path, text).unwrap();
-            assert!(!super::testcontainers_at(&path, ours, true).unwrap());
-            assert!(!super::testcontainers_at(&path, ours, false).unwrap());
+            assert!(!super::testcontainers_at(&path, ours, true).unwrap(), "{text}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         }
+
+        // Unrelated socket path containing `.kiri-` under Kiri's marker is NOT deleted.
+        std::fs::write(&path, format!("{}\ndocker.host=unix:///tmp/.kiri-custom/docker.sock\n", super::TESTCONTAINERS_MARK)).unwrap();
+        assert!(!super::testcontainers_at(&path, ours, true).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "docker.host=unix:///tmp/.kiri-custom/docker.sock\n");
+
+        // Existing file permissions (0600) and symlinks are preserved across updates.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let target = d.join("dotfiles-tc.properties");
+            std::fs::write(&target, "testcontainers.reuse.enable=true\n").unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let link = d.join("link-tc.properties");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(super::testcontainers_at(&link, ours, true).unwrap());
+            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "symlink must stay a symlink");
+            assert_eq!(std::fs::metadata(&target).unwrap().mode() & 0o777, 0o600, "0600 permissions must be preserved");
+            assert!(std::fs::read_to_string(&target).unwrap().contains(&super::testcontainers_host_line(ours)));
+
+            // Disabling when Kiri's block is the only content clears the target
+            // while preserving the symlink itself.
+            std::fs::write(&target, super::testcontainers_text(ours)).unwrap();
+            assert!(!super::testcontainers_at(&link, ours, false).unwrap());
+            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "symlink must survive uninstall");
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "", "symlink target must be cleared");
+        }
+
+        // User line ABOVE Kiri's block causes Kiri's block to be removed so user wins.
+        std::fs::write(&path, format!("docker.host=tcp://mine:2375\n{}", super::testcontainers_text(ours))).unwrap();
+        assert!(!super::testcontainers_at(&path, ours, true).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "docker.host=tcp://mine:2375\n");
+
+        // User-edited non-Kiri endpoint directly under Kiri's marker is preserved (not deleted/overwritten).
+        std::fs::write(&path, format!("{}\ndocker.host=tcp://custom:2375\n", super::TESTCONTAINERS_MARK)).unwrap();
+        assert!(!super::testcontainers_at(&path, ours, true).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "docker.host=tcp://custom:2375\n");
+
+        // CRLF line endings are preserved when editing an existing file.
+        std::fs::write(&path, "testcontainers.reuse.enable=true\r\n").unwrap();
+        assert!(super::testcontainers_at(&path, ours, true).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("testcontainers.reuse.enable=true\r\n{}\r\n{}\r\n", super::TESTCONTAINERS_MARK, super::testcontainers_host_line(ours))
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 

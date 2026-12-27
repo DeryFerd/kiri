@@ -301,12 +301,12 @@ impl Vm {
                 h.listen(
                     port,
                     Arc::new(move |fd| {
+                        // `Handler` contract requires non-blocking handoff
+                        // (same as `PortDelegate::should_accept` under VZ),
+                        // so invoke directly without spawning a redundant OS
+                        // wrapper thread on the vCPU thread.
                         let stream = VsockStream { fd, vz: None, place: None };
-                        let h = Arc::clone(&handler);
-                        // Not `thread::spawn`: out of threads it panics, and a release
-                        // aborts, so a container's connections could end the daemon.
-                        // Failing drops the stream, which closes this one only.
-                        let _ = std::thread::Builder::new().name("kiri-vsock".into()).spawn(move || h(stream));
+                        handler(stream);
                     }),
                 )
             }

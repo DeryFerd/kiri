@@ -75,57 +75,68 @@ impl Volumes {
             // someone rolled back to v0.3.4, created volumes, and upgraded
             // again), merge only genuinely new volumes (neither in `state.db`
             // nor already seen at migration) so deleted volumes never return.
-            if let Ok(Some((stored_fp, seen_legacy))) = db.legacy_state(KEY_VOLUMES)
-                && let Ok(bytes) = std::fs::read(&legacy)
-                && legacy_fingerprint_bytes(Some(&bytes)) != stored_fp
-            {
-                let (from_legacy, copy_ok): (Vec<Volume>, bool) = match serde_json::from_slice(&bytes) {
-                    Ok(v) => (v, true),
+            if let Ok(Some((stored_fp, seen_legacy))) = db.legacy_state(KEY_VOLUMES) {
+                match std::fs::read(&legacy) {
+                    Ok(bytes) if legacy_fingerprint_bytes(Some(&bytes)) != stored_fp => {
+                        let (from_legacy, copy_ok): (Vec<Volume>, bool) = match serde_json::from_slice(&bytes) {
+                            Ok(v) => (v, true),
+                            Err(e) => {
+                                let salvaged: Vec<Volume> = kiri_image::jsonfile::salvage(&bytes);
+                                let copy = kiri_image::jsonfile::keep_copy(&legacy, &bytes);
+                                crate::diag::error!(
+                                    "legacy volumes.json unreadable during rollback merge: salvaged readable records",
+                                    file = legacy.display(),
+                                    recovered = salvaged.len(),
+                                    copy = copy.as_ref().ok().map(|p| p.display().to_string()).unwrap_or_default(),
+                                    error = e
+                                );
+                                (salvaged, copy.is_ok())
+                            }
+                        };
+                        let mut present: HashSet<String> = out.iter().map(|v| v.name.clone()).collect();
+                        let mut all_seen: HashSet<String> = seen_legacy;
+                        let mut added = 0usize;
+                        for v in from_legacy {
+                            let was_seen = !all_seen.insert(v.name.clone());
+                            if !was_seen && present.insert(v.name.clone()) {
+                                out.push(v);
+                                added += 1;
+                            }
+                        }
+                        let seen_vec: Vec<String> = all_seen.into_iter().collect();
+                        if copy_ok {
+                            let entries: Vec<(String, Vec<u8>)> = out
+                                .iter()
+                                .filter_map(|v| serde_json::to_vec(v).ok().map(|b| (v.name.clone(), b)))
+                                .collect();
+                            if added > 0 {
+                                crate::diag::info!("merged volumes created in legacy volumes.json after migration", added = added);
+                            }
+                            if let Err(e) = db.commit_legacy_merge(
+                                KEY_VOLUMES,
+                                (added > 0).then_some(entries.as_slice()),
+                                Some(&bytes),
+                                &seen_vec,
+                            ) {
+                                crate::diag::error!("persisting merged legacy volumes failed", error = e);
+                            }
+                        }
+                        // When `copy_ok` is false, leave the stored fingerprint
+                        // unadvanced (and do not queue it into `pending_meta_bytes`)
+                        // so ordinary saves cannot mask the damaged legacy file before
+                        // a future boot writes a copy.
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => {
-                        let salvaged: Vec<Volume> = kiri_image::jsonfile::salvage(&bytes);
-                        let copy = kiri_image::jsonfile::keep_copy(&legacy, &bytes);
                         crate::diag::error!(
-                            "legacy volumes.json unreadable during rollback merge: salvaged readable records",
+                            "legacy volumes.json unreadable during rollback check; keeping damage protection active",
                             file = legacy.display(),
-                            recovered = salvaged.len(),
-                            copy = copy.as_ref().ok().map(|p| p.display().to_string()).unwrap_or_default(),
                             error = e
                         );
-                        (salvaged, copy.is_ok())
-                    }
-                };
-                let mut present: HashSet<String> = out.iter().map(|v| v.name.clone()).collect();
-                let mut all_seen: HashSet<String> = seen_legacy;
-                let mut added = 0usize;
-                for v in from_legacy {
-                    let was_seen = !all_seen.insert(v.name.clone());
-                    if !was_seen && present.insert(v.name.clone()) {
-                        out.push(v);
-                        added += 1;
+                        db.record_legacy_read_error(format!("could not read {}: {e}", legacy.display()));
                     }
                 }
-                let seen_vec: Vec<String> = all_seen.into_iter().collect();
-                if copy_ok {
-                    let entries: Vec<(String, Vec<u8>)> = out
-                        .iter()
-                        .filter_map(|v| serde_json::to_vec(v).ok().map(|b| (v.name.clone(), b)))
-                        .collect();
-                    if added > 0 {
-                        crate::diag::info!("merged volumes created in legacy volumes.json after migration", added = added);
-                    }
-                    if let Err(e) = db.commit_legacy_merge(
-                        KEY_VOLUMES,
-                        (added > 0).then_some(entries.as_slice()),
-                        Some(&bytes),
-                        &seen_vec,
-                    ) {
-                        crate::diag::error!("persisting merged legacy volumes failed", error = e);
-                    }
-                }
-                // When `copy_ok` is false, leave the stored fingerprint
-                // unadvanced (and do not queue it into `pending_meta_bytes`)
-                // so ordinary saves cannot mask the damaged legacy file before
-                // a future boot writes a copy.
             }
             out
         } else {
@@ -173,7 +184,7 @@ impl Volumes {
         Ok(Volumes { list, db })
     }
 
-    fn save(&self) {
+    fn save(&self) -> io::Result<()> {
         let entries: Vec<(String, Vec<u8>)> = self
             .list
             .iter()
@@ -181,7 +192,9 @@ impl Volumes {
             .collect();
         if let Err(e) = self.db.save_volumes(&entries) {
             crate::diag::error!("saving volumes failed", error = e);
+            return Err(e);
         }
+        Ok(())
     }
 
     pub fn all(&self) -> &[Volume] {
@@ -230,18 +243,23 @@ impl Volumes {
             wsl_distro,
         };
         self.list.push(v.clone());
-        self.save();
+        if let Err(e) = self.save() {
+            self.list.pop();
+            return Err(format!("failed to persist volume {name}: {e}"));
+        }
         Ok(v)
     }
 
-    pub fn forget(&mut self, name: &str) -> bool {
-        let before = self.list.len();
-        self.list.retain(|v| v.name != name);
-        let removed = self.list.len() != before;
-        if removed {
-            self.save();
+    pub fn forget(&mut self, name: &str) -> io::Result<bool> {
+        let Some(pos) = self.list.iter().position(|v| v.name == name) else {
+            return Ok(false);
+        };
+        let removed = self.list.remove(pos);
+        if let Err(e) = self.save() {
+            self.list.insert(pos, removed);
+            return Err(e);
         }
-        removed
+        Ok(true)
     }
 }
 

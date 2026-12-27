@@ -583,6 +583,7 @@ impl HvfVm {
                 }
             };
             vsock_host.set_priority_port(cfg.agent_port);
+            vsock_host.set_single_conn_port(cfg.agent_port);
             let agent_connected = Arc::new(AtomicBool::new(false));
             let agent_tx = events_tx.clone();
             vsock_host.listen(

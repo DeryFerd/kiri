@@ -48,7 +48,12 @@ pub fn connector() -> impl Connector<(), Out = impl Transport> {
 /// Builds a [`ureq::Agent`] from `config` using [`connector`] (HTTP CONNECT,
 /// SOCKS5/SOCKS5h, Happy Eyeballs TCP, and Rustls).
 pub fn agent_from_config(config: ureq::config::Config) -> ureq::Agent {
-    ureq::Agent::with_parts(config, connector(), ureq::unversioned::resolver::DefaultResolver::default())
+    agent_from_config_with(config, STALL)
+}
+
+/// [`agent_from_config`], with reads and writes giving up after `stall` of silence.
+pub fn agent_from_config_with(config: ureq::config::Config, stall: Duration) -> ureq::Agent {
+    ureq::Agent::with_parts(config, connector_with(stall), ureq::unversioned::resolver::DefaultResolver::default())
 }
 
 /// [`connector`], with reads and writes giving up after `stall` of silence.
