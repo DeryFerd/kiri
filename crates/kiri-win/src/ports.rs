@@ -181,7 +181,8 @@ pub fn plan_forwards(
 
 /// Whether the initial bytes of an HTTP request on Kiri's pipe represent a
 /// container or engine lifecycle mutation that can create, start, stop, or
-/// update published ports.
+/// update published ports (excluding non-port container endpoints such as
+/// `/exec`, `/attach`, `/wait`, `/logs`, or `/archive`).
 pub fn is_port_affecting_request(head: &[u8]) -> bool {
     let line_end = head.iter().position(|&b| b == b'\r' || b == b'\n').unwrap_or(head.len().min(256));
     let Ok(line) = std::str::from_utf8(&head[..line_end]) else {
@@ -198,11 +199,30 @@ pub fn is_port_affecting_request(head: &[u8]) -> bool {
         return false;
     }
     let path = path.split('?').next().unwrap_or(path);
-    path.contains("/containers")
-        || (method == "POST"
-            && path.contains("/networks/")
-            && (path.ends_with("/connect") || path.ends_with("/disconnect")))
-        || matches!(path, "/kiri/stop" | "/kiri/sleep" | "/kiri/wake")
+    if method == "DELETE" && path.contains("/containers/") {
+        return true;
+    }
+    if method == "POST" {
+        if let Some(rest) = path.split("/containers/").nth(1) {
+            return rest == "create"
+                || rest == "prune"
+                || rest.ends_with("/start")
+                || rest.ends_with("/restart")
+                || rest.ends_with("/stop")
+                || rest.ends_with("/kill")
+                || rest.ends_with("/pause")
+                || rest.ends_with("/unpause")
+                || rest.ends_with("/ports")
+                || rest.ends_with("/env");
+        }
+        if path.contains("/networks/") && (path.ends_with("/connect") || path.ends_with("/disconnect")) {
+            return true;
+        }
+        if matches!(path, "/kiri/stop" | "/kiri/sleep" | "/kiri/wake") {
+            return true;
+        }
+    }
+    false
 }
 
 fn wake_connect_addr(bound: SocketAddr) -> SocketAddr {
@@ -1394,6 +1414,7 @@ mod tests {
         assert!(is_port_affecting_request(b"POST /containers/abc123/stop?t=10 HTTP/1.1\r\n"));
         assert!(is_port_affecting_request(b"DELETE /v1.47/containers/abc123?force=1 HTTP/1.1\r\n"));
         assert!(is_port_affecting_request(b"POST /kiri/containers/abc123/ports HTTP/1.1\r\n"));
+        assert!(is_port_affecting_request(b"POST /kiri/containers/abc123/env HTTP/1.1\r\n"));
         assert!(is_port_affecting_request(b"POST /v1.47/networks/open/connect HTTP/1.1\r\n"));
         assert!(is_port_affecting_request(b"POST /networks/open/disconnect?force=1 HTTP/1.1\r\n"));
         assert!(is_port_affecting_request(b"POST /kiri/stop HTTP/1.1\r\n"));
@@ -1401,6 +1422,8 @@ mod tests {
         assert!(!is_port_affecting_request(b"GET /containers/json?all=1 HTTP/1.1\r\n"));
         assert!(!is_port_affecting_request(b"GET /_ping HTTP/1.1\r\n"));
         assert!(!is_port_affecting_request(b"POST /kiri/win-ports HTTP/1.1\r\n"));
+        assert!(!is_port_affecting_request(b"POST /v1.47/containers/abc123/exec HTTP/1.1\r\n"));
+        assert!(!is_port_affecting_request(b"POST /v1.47/containers/abc123/attach HTTP/1.1\r\n"));
     }
 
     #[test]

@@ -178,6 +178,9 @@ pub struct Dns {
     /// Docker's libnetwork) instead of returning unreachable global IPv6
     /// addresses (#932).
     ipv6_bridges: std::collections::HashSet<String>,
+    /// bridge → its gateway IPv4 address (for answering `host.docker.internal`
+    /// on plain Linux hosts where `HOST_ADDR` is not redirected).
+    bridge_gateways: HashMap<String, [u8; 4]>,
     /// bridge → its Docker network's name: the order a container's server
     /// searches its networks in.
     networks: HashMap<String, String>,
@@ -255,6 +258,7 @@ impl Dns {
     /// off one the host took, #489) gets a listener there in place of the
     /// old one, which no address of the bridge's reaches any more.
     pub fn serve(&mut self, bridge: &str, gateway: [u8; 4]) -> io::Result<()> {
+        self.bridge_gateways.insert(bridge.to_owned(), gateway);
         let at_gateway = |s: &Server| s.container.is_none() && s.bridges.iter().any(|b| b == bridge);
         if let Some(s) = self.servers.iter().find(|s| at_gateway(s)) {
             if local_addr(&s.sock) == Some(gateway) {
@@ -442,6 +446,7 @@ impl Dns {
         self.names6.remove(bridge);
         self.ipv6_bridges.remove(bridge);
         self.networks.remove(bridge);
+        self.bridge_gateways.remove(bridge);
         self.refused.remove(bridge);
         self.internal.remove(bridge);
         self.forget_pending();
@@ -656,7 +661,32 @@ impl Dns {
 
     /// Answers a query for a name on this network, or None to forward it.
     fn answer(&self, server: usize, q: &[u8]) -> Option<Vec<u8>> {
-        self.answer_with_host_fn(server, q, super::net::effective_host_addr)
+        self.answer_with_host_fn(server, q, || self.host_addr_for(server, super::transport::is_host_process(), super::net::wsl_host_relay_active()))
+    }
+
+    /// Host IP answered for `host.docker.internal` / `host.kiri.internal` /
+    /// `gateway.docker.internal`:
+    /// - In the macOS VM: `HOST_ADDR` (`198.19.248.254`).
+    /// - On WSL 2 with active Windows host relay: `WSL_HOST_ADDR` (`192.168.65.254`).
+    /// - On a plain Linux host: the querying network's bridge gateway IP
+    ///   (matching `/etc/hosts`), rather than macOS's synthetic `198.19.248.254`.
+    fn host_addr_for(&self, server: usize, host_process: bool, wsl_relay_active: bool) -> [u8; 4] {
+        if host_process && !wsl_relay_active {
+            if let Some(s) = self.servers.get(server) {
+                for b in &s.bridges {
+                    if let Some(&gw) = self.bridge_gateways.get(b) {
+                        return gw;
+                    }
+                }
+                if let Some(ip) = local_addr(&s.sock)
+                    && ip[0] != 127
+                    && ip != [0, 0, 0, 0]
+                {
+                    return ip;
+                }
+            }
+        }
+        super::net::effective_host_addr_for(host_process, wsl_relay_active)
     }
 
     #[cfg(test)]
@@ -3175,5 +3205,46 @@ mod tests {
         super::bind_gateway_device(&tcp, "kiri0").expect("kiri0 skips SO_BINDTODEVICE on TCP");
         assert!(super::bind_gateway_device(&udp, "kiri-nonexistent").is_err());
         assert!(super::bind_gateway_device(&tcp, "kiri-nonexistent").is_err());
+    }
+
+    #[test]
+    fn host_addr_for_uses_bridge_gateway_on_plain_linux() {
+        let mut dns = Dns::default();
+        dns.bridge_gateways.insert("kiri-net1".into(), [172, 22, 0, 1]);
+        dns.bridge_gateways.insert("kiri-net2".into(), [172, 23, 0, 1]);
+        dns.servers.push(Server {
+            id: super::server_id(),
+            bridges: vec!["kiri-net1".into(), "kiri-net2".into()],
+            sock: udp_socket().unwrap(),
+            container: Some(42),
+        });
+        assert_eq!(dns.host_addr_for(0, true, false), [172, 22, 0, 1], "plain Linux uses first bridge gateway");
+        assert_eq!(dns.host_addr_for(0, true, true), super::super::net::WSL_HOST_ADDR, "WSL relay keeps WSL host IP");
+        assert_eq!(dns.host_addr_for(0, false, false), super::super::net::HOST_ADDR, "macOS VM keeps HOST_ADDR");
+        dns.forget_bridge("kiri-net1");
+        assert!(!dns.bridge_gateways.contains_key("kiri-net1"));
+        assert_eq!(dns.host_addr_for(0, true, false), [172, 23, 0, 1], "falls through to second attached bridge gateway");
+        dns.forget_bridge("kiri-net2");
+        assert_eq!(dns.host_addr_for(0, true, false), super::super::net::HOST_ADDR, "unbound 0.0.0.0 socket falls back to HOST_ADDR");
+        let lo = udp_socket().unwrap();
+        use std::os::fd::AsRawFd;
+        let addr = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: 0,
+            sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes([127, 0, 0, 1]) },
+            sin_zero: [0; 8],
+        };
+        // SAFETY: valid sockaddr_in for an AF_INET UDP socket.
+        assert_eq!(
+            unsafe { libc::bind(lo.as_raw_fd(), (&raw const addr).cast(), std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t) },
+            0
+        );
+        dns.servers.push(Server {
+            id: super::server_id(),
+            bridges: Vec::new(),
+            sock: lo,
+            container: Some(43),
+        });
+        assert_eq!(dns.host_addr_for(1, true, false), super::super::net::HOST_ADDR, "unmapped loopback socket falls back to HOST_ADDR");
     }
 }

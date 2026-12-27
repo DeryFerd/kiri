@@ -203,6 +203,25 @@ impl VirtQueue {
     }
 }
 
+/// Writes `data` across the writable descriptors (`VRING_DESC_F_WRITE`) of
+/// `chain`, stopping immediately on any guest-memory write error so a bad GPA
+/// in the middle of a chain never corrupts framing by writing the same offset
+/// into a later descriptor. Returns `(bytes_written, ok)`.
+pub(super) fn write_chain_checked(chain: &[Desc], mem: &GuestMemory, data: &[u8]) -> (u32, bool) {
+    let mut off = 0usize;
+    for d in chain.iter().filter(|d| d.flags & VRING_DESC_F_WRITE != 0) {
+        if off >= data.len() {
+            break;
+        }
+        let cap = (d.len as usize).min(data.len() - off);
+        if mem.write_bytes(d.addr, &data[off..off + cap]).is_err() {
+            return (off as u32, false);
+        }
+        off += cap;
+    }
+    (off as u32, true)
+}
+
 /// Reads guest descriptor payloads from `chain` into a single buffer, returning
 /// `None` without allocating if the combined byte length overflows or exceeds
 /// `max_bytes`, or if any descriptor GPA falls outside guest RAM.
@@ -916,20 +935,9 @@ impl<D: ConcurrentVirtioDevice + 'static> PooledVirtioMmio<D> {
                     {
                         let mut m = w_mmio.lock().unwrap_or_else(|e| e.into_inner());
                         if m.reset_gen == epoch {
-                            let mut written = 0u32;
-                            if let Some(reply) = reply {
-                                let mut off = 0usize;
-                                for d in chain.iter().filter(|d| d.flags & VRING_DESC_F_WRITE != 0) {
-                                    if off >= reply.len() {
-                                        break;
-                                    }
-                                    let cap = (d.len as usize).min(reply.len() - off);
-                                    if w_mem.write_bytes(d.addr, &reply[off..off + cap]).is_ok() {
-                                        off += cap;
-                                        written = written.saturating_add(cap as u32);
-                                    }
-                                }
-                            }
+                            let written = reply
+                                .map(|reply| write_chain_checked(&chain, &w_mem, &reply).0)
+                                .unwrap_or(0);
                             if let Some(q) = m.queues.get_mut(qidx) {
                                 q.push_used(&w_mem, head, written);
                             }
@@ -1219,22 +1227,23 @@ impl VirtioDevice for VirtioConsole {
                 while !rx.is_empty() {
                     let Some(head) = q.pop_avail(mem) else { break };
                     let chain = q.collect_chain(mem, head);
-                    let mut written = 0u32;
-                    for d in chain {
-                        let cap = (d.len as usize).min(rx.len());
-                        if cap == 0 {
-                            break;
-                        }
-                        let mut buf = vec![0u8; cap];
-                        for b in &mut buf {
-                            *b = rx.pop_front().unwrap();
-                        }
-                        if mem.write_bytes(d.addr, &buf).is_ok() {
-                            written += cap as u32;
-                        }
+                    let writable_cap: usize = chain
+                        .iter()
+                        .filter(|d| d.flags & VRING_DESC_F_WRITE != 0)
+                        .map(|d| d.len as usize)
+                        .sum();
+                    let take = writable_cap.min(rx.len());
+                    let mut buf = Vec::with_capacity(take);
+                    for &b in rx.iter().take(take) {
+                        buf.push(b);
                     }
+                    let (written, _) = write_chain_checked(&chain, mem, &buf);
+                    rx.drain(..written as usize);
                     q.push_used(mem, head, written);
                     signaled = true;
+                    if written == 0 {
+                        break;
+                    }
                 }
             }
             // Queue 1: TX (guest -> host)

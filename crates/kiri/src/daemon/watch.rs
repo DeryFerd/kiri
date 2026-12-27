@@ -53,16 +53,130 @@ static WAKE: OnceLock<Mutex<Option<Sender<Vec<(String, u32)>>>>> = OnceLock::new
 /// start can synchronously expire `/mnt/mac` before spawning a process whose
 /// bind source is not yet watched (#1441).
 static ACTIVE_ROOTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
-/// Incremented whenever `prepare_start` revokes the guest lease. Checked under
-/// `LEASE_LOCK` before `kiri-watch` sends `L\t/mnt/mac` so a stale watcher
-/// snapshot cannot re-arm the lease right after `prepare_start` revokes it.
-static START_EXPIRE_SEQ: AtomicU64 = AtomicU64::new(0);
-/// Serializes guest lease control (`E\t/mnt/mac` vs `L\t/mnt/mac`) between
-/// `prepare_start` and `kiri-watch`.
-static LEASE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+/// Serializes guest lease control (`E\t/mnt/mac` vs `L\t/mnt/mac`) and
+/// start-time expiry state between `prepare_start` and `kiri-watch` so the
+/// sequence counter and failure flag can never be observed out of sync.
+#[derive(Default)]
+struct StartExpireState {
+    seq: u64,
+    failed: bool,
+}
+/// FSEvents can invalidate the cached mount table or a live watch root.
+/// Track exact changed paths and a monotonic generation so retiring-root
+/// deletions do not evict unrelated warm caches and renewals cannot race.
+const RECHECK_LOCALITY: u8 = 1;
+const REBUILD_STREAM: u8 = 2;
+const REFRESH_MOUNTS: u8 = 4;
+const RECHECK_ALL: u8 = 8;
+const ROOT_TOPOLOGY_EVENTS: u32 = flag::CREATED | flag::REMOVED | flag::RENAMED | flag::MOUNT | flag::UNMOUNT;
 
-fn lease_lock() -> &'static Mutex<()> {
-    LEASE_LOCK.get_or_init(|| Mutex::new(()))
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+struct PendingWatchChanges {
+    force_mount_read: bool,
+    recheck_all_mounts: bool,
+    recheck_paths: Vec<String>,
+    rebuild_all: bool,
+    rebuild_paths: Vec<String>,
+}
+
+static WATCH_STATE: OnceLock<Mutex<PendingWatchChanges>> = OnceLock::new();
+static WATCH_CHANGE_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn watch_state() -> &'static Mutex<PendingWatchChanges> {
+    WATCH_STATE.get_or_init(|| Mutex::new(PendingWatchChanges::default()))
+}
+
+fn watch_changes_for(flags: u32, affects_rebuild_root: bool, affects_file_root: bool) -> u8 {
+    let mut changes = 0;
+    if flags & flag::ROOT_CHANGED != 0 || affects_rebuild_root {
+        changes |= RECHECK_LOCALITY | REBUILD_STREAM;
+    } else if affects_file_root {
+        changes |= RECHECK_LOCALITY;
+    }
+    if flags & (flag::MOUNT | flag::UNMOUNT) != 0 {
+        changes |= REFRESH_MOUNTS;
+    }
+    if flags & flag::LOST != 0 {
+        changes |= REFRESH_MOUNTS | RECHECK_ALL;
+    }
+    changes
+}
+
+fn record_watch_changes(changes: u8, path: &str, matched_specific_root: bool) {
+    if changes == 0 {
+        return;
+    }
+    let mut guard = watch_state().lock().unwrap_or_else(|e| e.into_inner());
+    if changes & REFRESH_MOUNTS != 0 {
+        guard.force_mount_read = true;
+    }
+    if changes & RECHECK_ALL != 0 {
+        guard.recheck_all_mounts = true;
+    }
+    if changes & RECHECK_LOCALITY != 0 {
+        if matched_specific_root && !path.is_empty() {
+            if !guard.recheck_paths.iter().any(|p| p == path) {
+                guard.recheck_paths.push(path.to_owned());
+            }
+        } else {
+            guard.recheck_all_mounts = true;
+        }
+    }
+    if changes & REBUILD_STREAM != 0 {
+        if matched_specific_root && !path.is_empty() {
+            if !guard.rebuild_paths.iter().any(|p| p == path) {
+                guard.rebuild_paths.push(path.to_owned());
+            }
+        } else {
+            guard.rebuild_all = true;
+        }
+    }
+    WATCH_CHANGE_GEN.fetch_add(1, Ordering::Release);
+}
+
+fn take_watch_changes() -> (PendingWatchChanges, u64) {
+    let mut guard = watch_state().lock().unwrap_or_else(|e| e.into_inner());
+    let pending = std::mem::take(&mut *guard);
+    let watch_gen = WATCH_CHANGE_GEN.load(Ordering::Acquire);
+    (pending, watch_gen)
+}
+
+/// True when `path` is equal to or an ancestor of `root` using `root`'s case
+/// sensitivity rule.
+fn path_affects_root(path: &str, root: &Root) -> bool {
+    let p = trimmed(path);
+    spell(&root.path, p, root.sensitive).is_some()
+}
+
+/// Filters `pending.rebuild_paths` against currently live bind roots so
+/// deleting a retiring root (`KEEP_RECENT`) never triggers a global lease
+/// expiry or stream rebuild for unrelated live mounts (#1043).
+fn rebuild_needed_for_live_roots(pending: &PendingWatchChanges, roots: &[Root], live_roots: &[String]) -> bool {
+    if pending.rebuild_all {
+        return !live_roots.is_empty();
+    }
+    pending.rebuild_paths.iter().any(|p| {
+        roots
+            .iter()
+            .filter(|r| live_roots.binary_search(&r.path).is_ok())
+            .any(|r| path_affects_root(p, r))
+    })
+}
+
+/// Returns true when pending FSEvents changes definitely invalidate a live
+/// root's stream or lost events (`recheck_all_mounts` / `rebuild_all` / a
+/// live root in `rebuild_paths`), used to decide whether a mid-send lease
+/// grant needs immediate revocation without causing false expires for
+/// retiring roots, unrelated mounts, or atomic file saves.
+fn pending_watch_invalidates_live(roots: &[Root], live_roots: &[String]) -> bool {
+    let guard = watch_state().lock().unwrap_or_else(|e| e.into_inner());
+    guard.recheck_all_mounts || rebuild_needed_for_live_roots(&guard, roots, live_roots)
+}
+
+static LEASE_LOCK: OnceLock<Mutex<StartExpireState>> = OnceLock::new();
+
+fn lease_lock() -> &'static Mutex<StartExpireState> {
+    LEASE_LOCK.get_or_init(|| Mutex::new(StartExpireState::default()))
 }
 
 fn set_active_roots(paths: Vec<String>) {
@@ -100,16 +214,16 @@ fn needs_start_expire(mounts: &[String], watched_container: bool, active: &[Stri
 /// by an active FSEvents watch (including unwatched containers like `kiri-k8s`
 /// or a newly added/re-mounted bind root), then wakes `kiri-watch` (#1441).
 pub fn prepare_start(vm: &super::vmlink::VmLink, mounts: &[String], watched_container: bool) {
-    let _lease = lease_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut lease = lease_lock().lock().unwrap_or_else(|e| e.into_inner());
     let active = ACTIVE_ROOTS
         .get_or_init(|| Mutex::new(Vec::new()))
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
     if needs_start_expire(mounts, watched_container, &active) {
-        START_EXPIRE_SEQ.fetch_add(1, Ordering::Release);
-        let _ = vm.fs_events(&[EXPIRE_LINE.to_owned()]);
-        drop(_lease);
+        lease.failed = vm.fs_events(&[EXPIRE_LINE.to_owned()]).is_err();
+        lease.seq = lease.seq.wrapping_add(1);
+        drop(lease);
         notify();
     }
 }
@@ -132,9 +246,40 @@ enum VolumeLocality {
     RemoteOrError,
 }
 
-/// Probes whether `path` sits on a local macOS filesystem (`MNT_LOCAL`),
-/// distinguishing a deleted path (`ENOENT`/`ENOTDIR`) from a network volume
-/// (SMB, NFS, WebDAV) or statfs failure.
+/// Normalizes macOS's standard top-level system symlinks (`/var`, `/tmp`,
+/// `/etc` -> `/private/...`) so canonical-path checks still accept paths
+/// rooted there while rejecting any user or ancestor symlink swap.
+fn normalize_macos_system_prefix(path: &str) -> String {
+    let trimmed_path = trimmed(path);
+    for prefix in ["/var", "/tmp", "/etc"] {
+        if trimmed_path == prefix {
+            return format!("/private{prefix}");
+        }
+        if let Some(rest) = trimmed_path.strip_prefix(prefix)
+            && rest.starts_with('/')
+        {
+            return format!("/private{prefix}{rest}");
+        }
+    }
+    trimmed_path.to_owned()
+}
+
+/// True when `path` resolves directly to itself without traversing a symlink
+/// (aside from macOS's built-in `/var`, `/tmp`, `/etc` -> `/private/...`
+/// system links). A bind root reached through a symlink cannot safely hold a
+/// long FSEvents lease because retargeting the symlink emits no FSEvents on
+/// the original path and does not change the mount table.
+fn path_has_no_symlink(path: &str, sensitive: bool) -> bool {
+    let Ok(canon) = std::fs::canonicalize(path) else { return false };
+    let Some(canon_s) = canon.to_str() else { return false };
+    let expected = normalize_macos_system_prefix(path);
+    let actual = trimmed(canon_s);
+    if sensitive { actual == expected } else { actual.eq_ignore_ascii_case(&expected) }
+}
+
+/// Probes whether `path` sits on a local macOS filesystem (`MNT_LOCAL`) without
+/// symlink indirection, distinguishing a deleted path (`ENOENT`/`ENOTDIR`) from
+/// a network volume (SMB, NFS, WebDAV), FUSE mount, symlink, or statfs failure.
 fn probe_local_volume(path: &str) -> VolumeLocality {
     let Ok(cpath) = std::ffi::CString::new(path) else { return VolumeLocality::RemoteOrError };
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
@@ -145,10 +290,169 @@ fn probe_local_volume(path: &str) -> VolumeLocality {
             _ => VolumeLocality::RemoteOrError,
         };
     }
-    if (st.f_flags & libc::MNT_LOCAL as u32) != 0 {
+    let fs_type_name: String = st
+        .f_fstypename
+        .iter()
+        .take_while(|&&ch| ch != 0)
+        .map(|&ch| ch as u8 as char)
+        .collect();
+    if (st.f_flags & libc::MNT_LOCAL as u32) != 0
+        && !is_remote_or_fuse_fs(&fs_type_name)
+        && path_has_no_symlink(path, case_sensitive(path))
+    {
         VolumeLocality::Local
     } else {
         VolumeLocality::RemoteOrError
+    }
+}
+
+fn is_remote_or_fuse_fs(fs_type_name: &str) -> bool {
+    let lower = fs_type_name.to_ascii_lowercase();
+    matches!(lower.as_str(), "smbfs" | "nfs" | "webdav" | "afpfs" | "cifs")
+        || lower.contains("fuse")
+}
+
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd, Debug)]
+struct MountIdentity {
+    target: String,
+    source: Vec<u8>,
+    id: [i32; 2],
+    fs_type: u32,
+    fs_type_name: String,
+    local: bool,
+}
+
+impl MountIdentity {
+    fn is_effective_local(&self) -> bool {
+        self.local && !is_remote_or_fuse_fs(&self.fs_type_name)
+    }
+}
+
+fn mount_layout() -> Option<Vec<MountIdentity>> {
+    // MNT_NOWAIT returns the kernel's cached mount table. In particular it
+    // does not resolve a path or refresh filesystem statistics on a sleeping
+    // device. Extra room handles mounts added between the two calls.
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    if count <= 0 {
+        return None;
+    }
+    let slots = usize::try_from(count).ok()?.checked_add(8)?;
+    let bytes = libc::c_int::try_from(slots.checked_mul(std::mem::size_of::<libc::statfs>())?).ok()?;
+    let mut buffer = Vec::<libc::statfs>::with_capacity(slots);
+    // SAFETY: buffer has room for `slots` records, and getfsstat initializes
+    // the records it returns on success.
+    let used = unsafe { libc::getfsstat(buffer.as_mut_ptr(), bytes, libc::MNT_NOWAIT) };
+    let used = usize::try_from(used).ok()?;
+    if used == 0 || used >= slots {
+        return None;
+    }
+    // SAFETY: only the records initialized by getfsstat are exposed.
+    unsafe { buffer.set_len(used) };
+    let raw_bytes = |chars: &[c_char]| -> Vec<u8> { chars.iter().take_while(|&&ch| ch != 0).map(|&ch| ch as u8).collect() };
+    let mut layout: Vec<_> = buffer
+        .iter()
+        .map(|entry| MountIdentity {
+            target: String::from_utf8_lossy(&raw_bytes(&entry.f_mntonname)).into_owned(),
+            source: raw_bytes(&entry.f_mntfromname),
+            // SAFETY: Darwin's fsid_t is a C struct containing two i32s.
+            // Include the ID so reusing a mount path or device name alone
+            // cannot preserve a previous lease.
+            id: unsafe { std::mem::transmute::<libc::fsid_t, [i32; 2]>(entry.f_fsid) },
+            fs_type: entry.f_type,
+            fs_type_name: String::from_utf8_lossy(&raw_bytes(&entry.f_fstypename)).into_owned(),
+            local: entry.f_flags & libc::MNT_LOCAL as u32 != 0,
+        })
+        .collect();
+    layout.sort_unstable();
+    Some(layout)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct MountUpdate {
+    usable: bool,
+    full_recheck: bool,
+    changed_targets: Vec<String>,
+}
+
+/// True when mount point `target` is an ancestor of, equal to, or a descendant
+/// submount beneath `root` (matching at path component boundaries).
+fn mount_affects_root(target: &str, root: &str, sensitive: bool) -> bool {
+    let t = trimmed(target);
+    let r = trimmed(root);
+    if t == "/" {
+        return r.starts_with('/');
+    }
+    spell(r, t, sensitive).is_some() || spell(t, r, sensitive).is_some()
+}
+
+fn diff_mount_targets(old: &[MountIdentity], next: &[MountIdentity]) -> Vec<String> {
+    let mut targets = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() && j < next.len() {
+        match old[i].cmp(&next[j]) {
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => {
+                targets.push(old[i].target.clone());
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                targets.push(next[j].target.clone());
+                j += 1;
+            }
+        }
+    }
+    while i < old.len() {
+        targets.push(old[i].target.clone());
+        i += 1;
+    }
+    while j < next.len() {
+        targets.push(next[j].target.clone());
+        j += 1;
+    }
+    targets.sort();
+    targets.dedup();
+    targets
+}
+
+#[derive(Default)]
+struct MountLayout {
+    entries: Option<Vec<MountIdentity>>,
+    checked: Option<Instant>,
+}
+
+impl MountLayout {
+    /// Returns whether the mount table is usable, whether all roots need a
+    /// full recheck (initial load or recovery from unavailable table), and
+    /// which specific mount targets changed so unrelated sleeping volumes are
+    /// never probed.
+    fn update(&mut self, now: Instant, force_check: bool, read: impl FnOnce() -> Option<Vec<MountIdentity>>) -> MountUpdate {
+        if !force_check && self.checked.is_some_and(|last| now.saturating_duration_since(last) < RESCAN) {
+            return MountUpdate { usable: self.entries.is_some(), full_recheck: false, changed_targets: Vec::new() };
+        }
+        self.checked = Some(now);
+        let Some(next) = read() else {
+            self.entries = None;
+            return MountUpdate { usable: false, full_recheck: false, changed_targets: Vec::new() };
+        };
+        let update = match &self.entries {
+            None => MountUpdate { usable: true, full_recheck: true, changed_targets: Vec::new() },
+            Some(old) => MountUpdate { usable: true, full_recheck: false, changed_targets: diff_mount_targets(old, &next) },
+        };
+        self.entries = Some(next);
+        update
+    }
+
+    /// True when any non-local (or FUSE) mount target sits at or beneath `root`.
+    fn has_remote_submount(&self, root: &str, sensitive: bool) -> bool {
+        let Some(entries) = &self.entries else { return true };
+        let r = trimmed(root);
+        entries.iter().any(|entry| {
+            !entry.is_effective_local()
+                && (r == "/" || spell(trimmed(&entry.target), r, sensitive).is_some())
+        })
     }
 }
 
@@ -261,34 +565,166 @@ fn reconcile_retiring_roots(
     now
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LeaseSendOutcome {
+    /// Snapshot became stale before or during send (revocation sent if needed).
+    Stale,
+    /// Pending watch change arrived before (`sent: false`) or during
+    /// (`sent: true`) a lease grant, without requiring immediate revocation.
+    /// Caller re-inspects immediately and only updates `lease_sent_at` when
+    /// `sent` is true.
+    Deferred { sent: bool },
+    /// Lease was granted or renewed cleanly and remained current after send.
+    SentLease,
+    /// Lease was revoked cleanly.
+    SentExpire,
+    /// Revocation failed to send; caller must retry expiration before granting.
+    FailedExpire,
+    /// Nothing was sent (`LeaseAction::None`) or a lease grant failed to send.
+    NoOp,
+}
+
+/// Applies a [`LeaseSendOutcome`] to the watcher loop's lease tracking state,
+/// returning `true` when the loop should immediately re-check pending watch
+/// changes (`continue`) without waiting on `rx.recv_timeout`.
+fn apply_lease_outcome(
+    action: LeaseAction,
+    outcome: LeaseSendOutcome,
+    now: Instant,
+    lease_sent_at: &mut Option<Instant>,
+    expire_pending: &mut bool,
+    bump_owed: &mut bool,
+) -> bool {
+    match outcome {
+        LeaseSendOutcome::Stale => {
+            *lease_sent_at = None;
+            *bump_owed = false;
+            true
+        }
+        LeaseSendOutcome::Deferred { sent } => {
+            if sent {
+                *lease_sent_at = Some(now);
+                *bump_owed = false;
+            } else if action == LeaseAction::ExpireAndRenew {
+                *bump_owed = true;
+            }
+            true
+        }
+        LeaseSendOutcome::SentLease => {
+            *lease_sent_at = Some(now);
+            *bump_owed = false;
+            false
+        }
+        LeaseSendOutcome::SentExpire => {
+            *lease_sent_at = None;
+            *bump_owed = false;
+            false
+        }
+        LeaseSendOutcome::FailedExpire => {
+            *expire_pending = true;
+            false
+        }
+        LeaseSendOutcome::NoOp => false,
+    }
+}
+
 /// Sends a lease control action while serialized with `prepare_start` under
-/// `LEASE_LOCK`. Returns `false` if `prepare_start` incremented
-/// `START_EXPIRE_SEQ` after `seen_start_expire`, signaling the caller to drop
-/// `lease_sent_at` and re-scan before arming a lease.
+/// `LEASE_LOCK`, verifying both `StartExpireState.seq` and `WATCH_CHANGE_GEN`
+/// before AND after transmission so an invalidation arriving mid-send is
+/// immediately revoked while unrelated events (retiring roots, unrelated
+/// mounts, atomic file saves) defer renewal without false cache expiry.
 fn send_lease_action_serialized(
     action: LeaseAction,
     seen_start_expire: u64,
+    seen_watch_gen: u64,
+    mut mid_send_invalidates: impl FnMut() -> bool,
     mut send: impl FnMut(&[String]) -> std::io::Result<()>,
-) -> Option<bool> {
-    let _lease = lease_lock().lock().unwrap_or_else(|e| e.into_inner());
-    if START_EXPIRE_SEQ.load(Ordering::Acquire) != seen_start_expire {
-        return None;
+) -> LeaseSendOutcome {
+    let lease = lease_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if lease.seq != seen_start_expire {
+        return LeaseSendOutcome::Stale;
+    }
+    let grant = matches!(action, LeaseAction::Renew | LeaseAction::ExpireAndRenew);
+    if grant && WATCH_CHANGE_GEN.load(Ordering::Acquire) != seen_watch_gen {
+        return LeaseSendOutcome::Deferred { sent: false };
     }
     match action {
         LeaseAction::ExpireAndRenew => {
             let batch = [EXPIRE_LINE.to_owned(), LEASE_LINE.to_owned()];
-            Some(send(&batch).is_ok())
+            if send(&batch).is_err() {
+                return LeaseSendOutcome::NoOp;
+            }
+            if WATCH_CHANGE_GEN.load(Ordering::Acquire) != seen_watch_gen {
+                if mid_send_invalidates() {
+                    return if send(&[EXPIRE_LINE.to_owned()]).is_ok() {
+                        LeaseSendOutcome::Stale
+                    } else {
+                        LeaseSendOutcome::FailedExpire
+                    };
+                }
+                return LeaseSendOutcome::Deferred { sent: true };
+            }
+            LeaseSendOutcome::SentLease
         }
         LeaseAction::Renew => {
             let batch = [LEASE_LINE.to_owned()];
-            Some(send(&batch).is_ok())
+            if send(&batch).is_err() {
+                return LeaseSendOutcome::NoOp;
+            }
+            if WATCH_CHANGE_GEN.load(Ordering::Acquire) != seen_watch_gen {
+                if mid_send_invalidates() {
+                    return if send(&[EXPIRE_LINE.to_owned()]).is_ok() {
+                        LeaseSendOutcome::Stale
+                    } else {
+                        LeaseSendOutcome::FailedExpire
+                    };
+                }
+                return LeaseSendOutcome::Deferred { sent: true };
+            }
+            LeaseSendOutcome::SentLease
         }
         LeaseAction::ExpireOnly => {
             let batch = [EXPIRE_LINE.to_owned()];
-            let _ = send(&batch);
-            Some(false)
+            if send(&batch).is_ok() {
+                LeaseSendOutcome::SentExpire
+            } else {
+                LeaseSendOutcome::FailedExpire
+            }
         }
-        LeaseAction::None => Some(false),
+        LeaseAction::None => LeaseSendOutcome::NoOp,
+    }
+}
+
+fn expire_live_lease(
+    engine: &Engine,
+    sent_at: &mut Option<Instant>,
+    expire_pending: &mut bool,
+    seen_start_expire: u64,
+    seen_watch_gen: u64,
+) {
+    if sent_at.is_none() && !*expire_pending {
+        return;
+    }
+    if let Some(vm) = engine.awake_link() {
+        match send_lease_action_serialized(LeaseAction::ExpireOnly, seen_start_expire, seen_watch_gen, || true, |batch| vm.fs_events(batch)) {
+            LeaseSendOutcome::SentExpire => {
+                *sent_at = None;
+                *expire_pending = false;
+            }
+            LeaseSendOutcome::FailedExpire => {
+                *expire_pending = true;
+            }
+            LeaseSendOutcome::Stale => {
+                *sent_at = None;
+            }
+            LeaseSendOutcome::SentLease | LeaseSendOutcome::Deferred { .. } | LeaseSendOutcome::NoOp => {
+                *sent_at = None;
+                *expire_pending = false;
+            }
+        }
+    } else {
+        *sent_at = None;
+        *expire_pending = false;
     }
 }
 
@@ -298,26 +734,42 @@ fn run(engine: Weak<Engine>) {
         *slot = Some(tx.clone());
     }
     let mut stream: Option<Stream> = None;
+    let mut stream_retry_at: Option<Instant> = None;
     let mut roots: Vec<Root> = Vec::new();
     let mut recent: HashMap<String, Instant> = HashMap::new();
     let mut known = Known::new();
     let mut lease_sent_at: Option<Instant> = None;
-    let mut seen_start_expire = START_EXPIRE_SEQ.load(Ordering::Acquire);
+    let mut expire_pending = false;
+    let mut bump_owed = false;
+    let mut seen_start_expire = lease_lock().lock().unwrap_or_else(|e| e.into_inner()).seq;
+    let mut mounts = MountLayout::default();
     loop {
         let Some(e) = engine.upgrade() else { return };
-        let start_seq = START_EXPIRE_SEQ.load(Ordering::Acquire);
-        if start_seq != seen_start_expire {
-            lease_sent_at = None;
-            seen_start_expire = start_seq;
+        {
+            let mut lease = lease_lock().lock().unwrap_or_else(|e| e.into_inner());
+            if lease.seq != seen_start_expire {
+                lease_sent_at = None;
+                expire_pending = std::mem::take(&mut lease.failed);
+                bump_owed = false;
+                seen_start_expire = lease.seq;
+            }
         }
         let now_at = Instant::now();
-        let now = active_sources(e.mac_bind_sources(), &mut recent, now_at);
+        let live_now = e.mac_bind_sources();
+        let now = active_sources(live_now, &mut recent, now_at);
         let now = reconcile_retiring_roots(&roots, stream.is_some(), &mut recent, now_at, now, || e.mac_bind_sources());
+        let live_roots = e.mac_bind_sources();
         let cache_on = bind_cache_enabled();
         let unwatched = e.has_unwatched_mac_binds();
+        let (pending_watch, seen_watch_gen) = take_watch_changes();
+        let reopen = rebuild_needed_for_live_roots(&pending_watch, &roots, &live_roots);
+        if reopen {
+            expire_live_lease(&e, &mut lease_sent_at, &mut expire_pending, seen_start_expire, seen_watch_gen);
+        }
+        let retry_stream = !now.is_empty() && stream.is_none() && stream_retry_at.is_none_or(|t| now_at >= t);
         let mut roots_changed = false;
         let mut continuous_coverage = false;
-        if !roots.iter().map(|r| &r.path).eq(now.iter()) {
+        if reopen || retry_stream || !roots.iter().map(|r| &r.path).eq(now.iter()) {
             roots_changed = true;
             let had_stream = stream.is_some();
             let last = stream.as_ref().map_or(0, |s| s.1.load(Ordering::Relaxed));
@@ -327,9 +779,32 @@ fn run(engine: Weak<Engine>) {
             let old_roots = roots;
             roots = now
                 .into_iter()
-                .map(|path| old_roots.iter().find(|r| r.path == path).cloned().unwrap_or_else(|| Root::new(path, cur)))
+                .map(|path| {
+                    let is_retiring = live_roots.binary_search(&path).is_err();
+                    if let Some(old) = old_roots.iter().find(|r| r.path == path) {
+                        if !reopen {
+                            return old.clone();
+                        }
+                        let mut fresh = Root::new(path, cur);
+                        if probe_local_volume(&fresh.path) == VolumeLocality::Missing {
+                            // Preserve `is_dir` while missing so recreating a
+                            // deleted live directory still triggers a rebuild.
+                            fresh.is_dir = old.is_dir;
+                            // On a reopen caused by another live root, a
+                            // deleted retiring root preserves its prior
+                            // locality so it never drops the global lease
+                            // during KEEP_RECENT.
+                            if is_retiring && !fresh.local && old.local {
+                                fresh.local = true;
+                            }
+                        }
+                        fresh
+                    } else {
+                        Root::new(path, cur)
+                    }
+                })
                 .collect();
-            let since = since_for(last);
+            let since = if reopen { SINCE_NOW } else { since_for(last) };
             if since == SINCE_NOW {
                 known = Known::new();
             }
@@ -340,7 +815,12 @@ fn run(engine: Weak<Engine>) {
             let old_stream = stream.take();
             if !roots.is_empty() {
                 let dirs = watch_dirs(&roots.iter().map(|r| r.path.clone()).collect::<Vec<_>>());
-                stream = Stream::start(&dirs, roots.clone(), tx.clone(), since, cur).inspect_err(|err| crate::diag::warn!("could not watch bind mounts for changes", error = err)).ok();
+                stream = Stream::start(&dirs, roots.clone(), tx.clone(), since, cur)
+                    .inspect_err(|err| crate::diag::warn!("could not watch bind mounts for changes", error = err))
+                    .ok();
+                stream_retry_at = if stream.is_none() { Some(now_at + RESCAN) } else { None };
+            } else {
+                stream_retry_at = None;
             }
             if let Some(old) = old_stream {
                 if stream.is_some() {
@@ -351,32 +831,105 @@ fn run(engine: Weak<Engine>) {
             set_active_roots(if stream.is_some() { roots.iter().map(|r| r.path.clone()).collect() } else { Vec::new() });
             continuous_coverage = had_stream && since != SINCE_NOW && stream.is_some() && roots_covered_by(&roots, &old_roots);
         }
-        for r in &mut roots {
-            r.refresh_local();
-        }
-        let all_local = !roots.is_empty() && roots.iter().all(|r| r.local);
-        let lease_ok = stream.is_some() && all_local && !unwatched && cache_on;
-        if let Some(vm) = e.awake_link() {
-            let had_any_lease = lease_sent_at.is_some();
-            let had_live_lease = lease_sent_at.is_some_and(|t| t.elapsed() < LEASE_TTL);
-            let renew_due = lease_sent_at.is_none_or(|t| t.elapsed() >= LEASE_RENEW);
-            let action = decide_lease_action(lease_ok, had_live_lease, had_any_lease, renew_due, roots_changed, continuous_coverage);
-            match send_lease_action_serialized(action, seen_start_expire, |batch| vm.fs_events(batch)) {
-                None => {
-                    lease_sent_at = None;
-                    continue;
+        let mut layout_ok = false;
+        if cache_on && !roots.is_empty() {
+            let force_mount_read = pending_watch.force_mount_read || pending_watch.recheck_all_mounts || reopen;
+            let mount_update = mounts.update(now_at, force_mount_read, mount_layout);
+            layout_ok = mount_update.usable;
+            let mount_affected: Vec<usize> = if mount_update.usable {
+                if mount_update.full_recheck || pending_watch.recheck_all_mounts {
+                    (0..roots.len()).collect()
+                } else if !mount_update.changed_targets.is_empty() {
+                    roots
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, r)| mount_update.changed_targets.iter().any(|t| mount_affects_root(t, &r.path, r.sensitive)))
+                        .map(|(i, _)| i)
+                        .collect()
+                } else {
+                    Vec::new()
                 }
-                Some(true) => {
-                    lease_sent_at = Some(Instant::now());
+            } else {
+                Vec::new()
+            };
+            if !mount_affected.is_empty() {
+                // Only expire and re-probe when at least one live root is
+                // affected by a mount change or lost-events recheck, avoiding
+                // waking sleeping external drives on unrelated mounts.
+                let affects_live = mount_affected.iter().any(|&i| live_roots.binary_search(&roots[i].path).is_ok());
+                if affects_live {
+                    expire_live_lease(&e, &mut lease_sent_at, &mut expire_pending, seen_start_expire, seen_watch_gen);
                 }
-                Some(false) => {
-                    if matches!(action, LeaseAction::ExpireOnly) {
-                        lease_sent_at = None;
+                for &i in &mount_affected {
+                    let is_retiring = live_roots.binary_search(&roots[i].path).is_err();
+                    roots[i].refresh_local(is_retiring);
+                }
+                if affects_live {
+                    roots_changed = true;
+                    continuous_coverage = false;
+                }
+            }
+            if !pending_watch.recheck_paths.is_empty() {
+                // Scoped path rechecks (such as single-file replacements or
+                // retiring-root deletions) only re-probe matching roots and
+                // expire the live lease only when a live root's locality
+                // actually changed (e.g. a file replaced with a symlink).
+                let mut live_locality_changed = false;
+                for (i, r) in roots.iter_mut().enumerate() {
+                    if mount_affected.contains(&i) {
+                        continue;
                     }
+                    if !pending_watch.recheck_paths.iter().any(|p| path_affects_root(p, r)) {
+                        continue;
+                    }
+                    let is_retiring = live_roots.binary_search(&r.path).is_err();
+                    let was_local = r.local;
+                    r.refresh_local(is_retiring);
+                    if !is_retiring && r.local != was_local {
+                        live_locality_changed = true;
+                    }
+                }
+                if live_locality_changed {
+                    expire_live_lease(&e, &mut lease_sent_at, &mut expire_pending, seen_start_expire, seen_watch_gen);
+                    roots_changed = true;
+                    continuous_coverage = false;
+                }
+            }
+        }
+        let all_local = !roots.is_empty()
+            && roots.iter().all(|r| r.local && !mounts.has_remote_submount(&r.path, r.sensitive));
+        let lease_ok = stream.is_some() && all_local && !unwatched && layout_ok;
+        if let Some(vm) = e.awake_link() {
+            if expire_pending {
+                expire_live_lease(&e, &mut lease_sent_at, &mut expire_pending, seen_start_expire, seen_watch_gen);
+            }
+            if !expire_pending {
+                let had_any_lease = lease_sent_at.is_some();
+                let had_live_lease = lease_sent_at.is_some_and(|t| t.elapsed() < LEASE_TTL);
+                let renew_due = lease_sent_at.is_none_or(|t| t.elapsed() >= LEASE_RENEW);
+                let action = decide_lease_action(
+                    lease_ok,
+                    had_live_lease,
+                    had_any_lease,
+                    renew_due,
+                    roots_changed || bump_owed,
+                    continuous_coverage && !bump_owed,
+                );
+                let outcome = send_lease_action_serialized(
+                    action,
+                    seen_start_expire,
+                    seen_watch_gen,
+                    || pending_watch_invalidates_live(&roots, &live_roots),
+                    |batch| vm.fs_events(batch),
+                );
+                if apply_lease_outcome(action, outcome, Instant::now(), &mut lease_sent_at, &mut expire_pending, &mut bump_owed) {
+                    continue;
                 }
             }
         } else {
             lease_sent_at = None;
+            expire_pending = false;
+            bump_owed = false;
         }
         drop(e);
         let first = match rx.recv_timeout(RESCAN) {
@@ -384,29 +937,25 @@ fn run(engine: Weak<Engine>) {
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        let (mut lines, lost) = format_guest_batch(first, &rx, &roots, &mut known, lease_ok);
+        // Never re-arm inline on lost events; send EXPIRE_LINE now and let the
+        // next loop iteration revalidate mount topology and renew under LEASE_LOCK.
+        let (lines, lost) = format_guest_batch(first, &rx, &roots, &mut known, false);
         if lines.is_empty() || stream.is_none() {
             continue;
         }
         let Some(e) = engine.upgrade() else { return };
         if let Some(vm) = e.awake_link() {
-            if lost && lease_ok {
-                let _lease = lease_lock().lock().unwrap_or_else(|e| e.into_inner());
-                let rearm = START_EXPIRE_SEQ.load(Ordering::Acquire) == seen_start_expire;
-                if !rearm && lines.last().is_some_and(|l| l == LEASE_LINE) {
-                    lines.pop();
+            let mut all_ok = true;
+            for chunk in lines.chunks(BATCH) {
+                if vm.fs_events(chunk).is_err() {
+                    all_ok = false;
                 }
-                for chunk in lines.chunks(BATCH) {
-                    let _ = vm.fs_events(chunk);
-                }
-                if rearm {
-                    lease_sent_at = Some(Instant::now());
-                } else {
+            }
+            if lost {
+                if all_ok {
                     lease_sent_at = None;
-                }
-            } else {
-                for chunk in lines.chunks(BATCH) {
-                    let _ = vm.fs_events(chunk);
+                } else {
+                    expire_pending = true;
                 }
             }
         }
@@ -484,17 +1033,23 @@ struct Root {
     sensitive: bool,
     /// Events at or below this id happened before the source was added.
     start_id: u64,
-    /// True once `statfs` has confirmed a local (`MNT_LOCAL`) volume. Preserved
-    /// across `ENOENT`/`ENOTDIR` so deleting an unrelated bind directory during
-    /// its `KEEP_RECENT` window does not revoke the global lease.
+    /// True when the bind source was a directory at discovery time. Single-file
+    /// binds are watched through their parent directory, so atomic rename saves
+    /// on a file root do not break stream coverage.
+    is_dir: bool,
+    /// True once `statfs` has confirmed a local (`MNT_LOCAL`) volume without
+    /// symlink indirection. Preserved across `ENOENT`/`ENOTDIR` so deleting an
+    /// unrelated bind directory during its `KEEP_RECENT` window does not revoke
+    /// the global lease.
     local: bool,
 }
 
 impl Root {
     fn new(path: String, start_id: u64) -> Root {
         let sensitive = case_sensitive(&path);
+        let is_dir = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
         let local = probe_local_volume(&path) == VolumeLocality::Local;
-        Root { path, sensitive, start_id, local }
+        Root { path, sensitive, start_id, is_dir, local }
     }
 
     fn apply_locality(&mut self, probe: VolumeLocality) {
@@ -505,8 +1060,16 @@ impl Root {
         }
     }
 
-    fn refresh_local(&mut self) {
-        self.apply_locality(probe_local_volume(&self.path));
+    fn refresh_local(&mut self, retiring: bool) {
+        let probe = probe_local_volume(&self.path);
+        if probe == VolumeLocality::Local {
+            self.is_dir = std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_dir());
+        }
+        if probe == VolumeLocality::Missing && !retiring {
+            self.local = false;
+        } else {
+            self.apply_locality(probe);
+        }
     }
 }
 
@@ -791,6 +1354,7 @@ unsafe extern "C" {
 const UTF8: u32 = 0x0800_0100;
 const SINCE_NOW: u64 = u64::MAX;
 const CREATE_NO_DEFER: u32 = 0x2;
+const CREATE_WATCH_ROOT: u32 = 0x4;
 const CREATE_FILE_EVENTS: u32 = 0x10;
 
 /// What the callback has: where to send changes, and the bind sources, so
@@ -832,8 +1396,17 @@ extern "C" fn on_events(_: FSEventStreamRef, info: *mut c_void, n: usize, paths:
         if stale(path, id, f, &info.roots) {
             continue;
         }
+        let affects_rebuild_root = f & ROOT_TOPOLOGY_EVENTS != 0
+            && info.roots.iter().any(|root| (root.is_dir || !root.local) && path_affects_root(path, root));
+        let affects_file_root = f & ROOT_TOPOLOGY_EVENTS != 0
+            && info.roots.iter().any(|root| !root.is_dir && root.local && path_affects_root(path, root));
+        let matched_any_root = info.roots.iter().any(|root| path_affects_root(path, root));
+        let changes = watch_changes_for(f, affects_rebuild_root, affects_file_root);
+        if changes != 0 {
+            record_watch_changes(changes, path, matched_any_root);
+        }
         // A lost-changes event may name a folder above a bind source.
-        if lost || under(path, &info.roots).is_some() {
+        if changes != 0 || under(path, &info.roots).is_some() {
             events.push((path.to_owned(), f));
         }
     }
@@ -876,7 +1449,7 @@ impl Stream {
                 CFRelease(*s);
             }
             let ctx = FSEventStreamContext { version: 0, info: info.cast(), retain: std::ptr::null(), release: release_info as *const c_void, copy_description: std::ptr::null() };
-            let stream = FSEventStreamCreate(std::ptr::null(), on_events, &ctx, array, since, LATENCY, CREATE_FILE_EVENTS | CREATE_NO_DEFER);
+            let stream = FSEventStreamCreate(std::ptr::null(), on_events, &ctx, array, since, LATENCY, CREATE_FILE_EVENTS | CREATE_NO_DEFER | CREATE_WATCH_ROOT);
             CFRelease(array);
             if stream.is_null() {
                 drop(Box::from_raw(info));
@@ -913,10 +1486,163 @@ impl Drop for Stream {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cached_mount_layout_revalidates_only_on_change() {
+        use super::{MountIdentity, MountLayout, MountUpdate, RESCAN, mount_affects_root};
+        use std::time::Instant;
+
+        let at = Instant::now();
+        let mut layout = MountLayout::default();
+        let entry = |target: &str, source: &str, id: i32, fs_type_name: &str, local: bool| MountIdentity {
+            target: target.to_owned(),
+            source: source.as_bytes().to_vec(),
+            id: [id, 0],
+            fs_type: 1,
+            fs_type_name: fs_type_name.to_owned(),
+            local,
+        };
+        let one = |source: &str, id, fs_type_name, local| Some(vec![entry("/Volumes/Share", source, id, fs_type_name, local)]);
+        assert_eq!(
+            layout.update(at, false, || one("/dev/disk1", 1, "apfs", true)),
+            MountUpdate { usable: true, full_recheck: true, changed_targets: Vec::new() }
+        );
+        assert_eq!(
+            layout.update(at, false, || panic!("reread unchanged within interval")),
+            MountUpdate { usable: true, full_recheck: false, changed_targets: Vec::new() }
+        );
+        assert_eq!(
+            layout.update(at + RESCAN, false, || one("/dev/disk1", 1, "apfs", true)),
+            MountUpdate { usable: true, full_recheck: false, changed_targets: Vec::new() }
+        );
+        // Unrelated volume mount reports only that target so idle roots on other mounts stay untouched.
+        assert_eq!(
+            layout.update(at + RESCAN * 2, false, || {
+                Some(vec![entry("/Volumes/Share", "/dev/disk1", 1, "apfs", true), entry("/Volumes/USB", "/dev/disk2", 9, "exfat", true)])
+            }),
+            MountUpdate { usable: true, full_recheck: false, changed_targets: vec!["/Volumes/USB".into()] }
+        );
+        assert!(!mount_affects_root("/Volumes/USB", "/Volumes/Share/app", false));
+        assert!(mount_affects_root("/Volumes/Share", "/Volumes/Share/app", false));
+        assert!(mount_affects_root("/Volumes/Share/app/sub", "/Volumes/Share/app", false));
+        assert!(!mount_affects_root("/Volumes/Share2", "/Volumes/Share/app", false));
+
+        // Remote or FUSE submount beneath a local root disqualifies the long lease.
+        assert_eq!(
+            layout.update(at + RESCAN * 3, false, || {
+                Some(vec![
+                    entry("/Volumes/Share", "/dev/disk1", 1, "apfs", true),
+                    entry("/Volumes/Share/app/remote", "server:/share", 3, "smbfs", false),
+                    entry("/Volumes/Share/fuse-dir", "macfuse@0", 4, "macfuse", true),
+                ])
+            }),
+            MountUpdate {
+                usable: true,
+                full_recheck: false,
+                changed_targets: vec![
+                    "/Volumes/Share/app/remote".into(),
+                    "/Volumes/Share/fuse-dir".into(),
+                    "/Volumes/USB".into(),
+                ],
+            }
+        );
+        assert!(layout.has_remote_submount("/Volumes/Share/app", false));
+        assert!(layout.has_remote_submount("/Volumes/Share/fuse-dir", false));
+        assert!(!layout.has_remote_submount("/Volumes/Other", false));
+
+        // Unavailable mount table fails closed and triggers full recheck on recovery.
+        assert_eq!(
+            layout.update(at + RESCAN * 4, false, || None),
+            MountUpdate { usable: false, full_recheck: false, changed_targets: Vec::new() }
+        );
+        assert!(layout.has_remote_submount("/Volumes/Other", false));
+        assert_eq!(
+            layout.update(at + RESCAN * 5, false, || one("/dev/disk1", 2, "apfs", true)),
+            MountUpdate { usable: true, full_recheck: true, changed_targets: Vec::new() }
+        );
+    }
+
+    #[test]
+    fn watcher_invalidation_distinguishes_root_replacement_from_mount_churn() {
+        use super::{
+            PendingWatchChanges, REBUILD_STREAM, RECHECK_ALL, RECHECK_LOCALITY, REFRESH_MOUNTS,
+            path_affects_root, rebuild_needed_for_live_roots, record_watch_changes, take_watch_changes,
+            watch_changes_for,
+        };
+
+        assert_eq!(watch_changes_for(flag::CREATED | flag::RENAMED, false, false), 0);
+        // Single-file atomic save / symlink replacement rechecks locality only (never rebuilds stream).
+        assert_eq!(watch_changes_for(flag::RENAMED, false, true), RECHECK_LOCALITY);
+        // Unrelated mount/unmount refreshes the mount table without forcing full-root expiry.
+        assert_eq!(watch_changes_for(flag::MOUNT | flag::UNMOUNT, false, false), REFRESH_MOUNTS);
+        assert_eq!(watch_changes_for(flag::LOST, false, false), REFRESH_MOUNTS | RECHECK_ALL);
+        assert_eq!(watch_changes_for(flag::ROOT_CHANGED, false, false), RECHECK_LOCALITY | REBUILD_STREAM);
+        assert_eq!(watch_changes_for(flag::RENAMED, true, false), RECHECK_LOCALITY | REBUILD_STREAM);
+
+        // Case-insensitive root matching follows the root volume's sensitivity.
+        let ci = root("/Users/alice/app", false, 0);
+        let cs = root("/Volumes/cs/app", true, 0);
+        assert!(path_affects_root("/Users/Alice/App", &ci));
+        assert!(path_affects_root("/Users/ALICE", &ci));
+        assert!(!path_affects_root("/Users/Alice/App2", &ci));
+        assert!(!path_affects_root("/Volumes/cs/App", &cs));
+        assert!(path_affects_root("/Volumes/cs/app", &cs));
+
+        // Deleting a retiring root scopes both rebuild_paths and recheck_paths
+        // to that root without setting recheck_all_mounts or touching live mounts (#1043).
+        let _ = take_watch_changes();
+        record_watch_changes(RECHECK_LOCALITY | REBUILD_STREAM, "/tmp/retiring", true);
+        let (retiring_change, _) = take_watch_changes();
+        assert!(!retiring_change.recheck_all_mounts);
+        assert!(!retiring_change.force_mount_read);
+        assert_eq!(retiring_change.recheck_paths, vec!["/tmp/retiring".to_owned()]);
+        assert_eq!(retiring_change.rebuild_paths, vec!["/tmp/retiring".to_owned()]);
+
+        let roots = [root("/tmp/live", false, 1), root("/tmp/retiring", false, 2)];
+        let live = vec!["/tmp/live".to_owned()];
+        assert!(!rebuild_needed_for_live_roots(&retiring_change, &roots, &live));
+        assert!(!retiring_change.recheck_paths.iter().any(|p| path_affects_root(p, &roots[0])));
+
+        let live_change = PendingWatchChanges {
+            force_mount_read: false,
+            recheck_all_mounts: false,
+            recheck_paths: vec!["/tmp/LIVE".to_owned()],
+            rebuild_all: false,
+            rebuild_paths: vec!["/tmp/LIVE".to_owned()],
+        };
+        assert!(rebuild_needed_for_live_roots(&live_change, &roots, &live));
+
+        // Single-file bind replaced by a symlink flips `local` from true to false on refresh_local.
+        let sym_dir = std::env::temp_dir().join(format!("kiri-watch-filesym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sym_dir);
+        std::fs::create_dir_all(&sym_dir).unwrap();
+        let real_f = sym_dir.join("real.txt");
+        let bound_f = sym_dir.join("bound.txt");
+        std::fs::write(&real_f, "ok").unwrap();
+        std::fs::write(&bound_f, "v1").unwrap();
+        let mut file_root = Root::new(bound_f.display().to_string(), 1);
+        assert!(file_root.local && !file_root.is_dir);
+        std::fs::remove_file(&bound_f).unwrap();
+        std::os::unix::fs::symlink(&real_f, &bound_f).unwrap();
+        file_root.refresh_local(false);
+        assert!(!file_root.local, "replacing a single-file bind with a symlink must drop local lease");
+        let _ = std::fs::remove_dir_all(&sym_dir);
+
+        // Symlinked root paths must not be treated as local for long cache leases.
+        let dir = std::env::temp_dir().join(format!("kiri-watch-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let real = dir.join("real");
+        let link = dir.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(Root::new(real.display().to_string(), 1).local);
+        assert!(!Root::new(link.display().to_string(), 1).local, "symlinked bind root must not hold a local lease");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::{Known, Meta, Root, flag, ops, since_for, stale, trimmed, under, SINCE_NOW};
 
     fn root(path: &str, sensitive: bool, start_id: u64) -> Root {
-        Root { path: path.to_owned(), sensitive, start_id, local: true }
+        Root { path: path.to_owned(), sensitive, start_id, is_dir: true, local: true }
     }
 
     fn file(size: u64, mtime: i64, ctime: i64, mode: u32) -> Option<Meta> {
@@ -1260,8 +1986,11 @@ mod tests {
         let mut local_root = Root::new(dir.display().to_string(), 1);
         assert!(local_root.local);
         std::fs::remove_dir(&dir).unwrap();
-        local_root.refresh_local();
+        local_root.refresh_local(true);
         assert!(local_root.local, "deleting a local root must not flip local to false");
+        local_root.refresh_local(false);
+        assert!(!local_root.local, "a missing active root cannot justify renewing the lease");
+        local_root.apply_locality(VolumeLocality::Local);
         local_root.apply_locality(VolumeLocality::RemoteOrError);
         assert!(!local_root.local, "remote mount or statfs error must clear local");
         local_root.apply_locality(VolumeLocality::Missing);
@@ -1308,28 +2037,134 @@ mod tests {
         assert_eq!(active_now(), vec!["/tmp/live".to_owned()]);
         super::set_active_roots(Vec::new());
 
-        // Serialized lease send aborts without sending L if prepare_start
-        // incremented START_EXPIRE_SEQ since the watcher's snapshot.
-        let seq = super::START_EXPIRE_SEQ.load(std::sync::atomic::Ordering::Acquire);
+        // Serialized lease send checks both StartExpireState.seq (under LEASE_LOCK)
+        // and WATCH_CHANGE_GEN before and after transmission, deferring without
+        // false expiry for unrelated events while revoking live invalidations.
+        let seq = super::lease_lock().lock().unwrap().seq;
+        let watch_gen = super::WATCH_CHANGE_GEN.load(std::sync::atomic::Ordering::Acquire);
         let mut sent = Vec::new();
         assert_eq!(
-            super::send_lease_action_serialized(LeaseAction::Renew, seq, |b| {
+            super::send_lease_action_serialized(LeaseAction::Renew, seq, watch_gen, || false, |b| {
                 sent.extend_from_slice(b);
                 Ok(())
             }),
-            Some(true)
+            super::LeaseSendOutcome::SentLease
         );
         assert_eq!(sent, vec![super::LEASE_LINE]);
 
+        // Pre-send watch change defers renewal without prematurely sending EXPIRE_LINE.
         sent.clear();
-        super::START_EXPIRE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Release);
+        super::WATCH_CHANGE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        let pre_outcome = super::send_lease_action_serialized(LeaseAction::ExpireAndRenew, seq, watch_gen, || true, |b| {
+            sent.extend_from_slice(b);
+            Ok(())
+        });
+        assert_eq!(pre_outcome, super::LeaseSendOutcome::Deferred { sent: false });
+        assert!(sent.is_empty(), "pre-send watch change must defer without false expire");
+
+        // Applying a pre-send deferral on an initial grant keeps lease_sent_at = None
+        // and records bump_owed so the very next iteration still sends ExpireAndRenew.
+        let mut lease_sent_at = None;
+        let mut expire_pending = false;
+        let mut bump_owed = false;
+        let t_now = std::time::Instant::now();
+        assert!(super::apply_lease_outcome(
+            LeaseAction::ExpireAndRenew,
+            pre_outcome,
+            t_now,
+            &mut lease_sent_at,
+            &mut expire_pending,
+            &mut bump_owed,
+        ));
+        assert!(lease_sent_at.is_none(), "unsent deferred grant must not record a lease");
+        assert!(bump_owed);
         assert_eq!(
-            super::send_lease_action_serialized(LeaseAction::Renew, seq, |b| {
+            decide_lease_action(true, false, false, true, bump_owed, !bump_owed),
+            LeaseAction::ExpireAndRenew
+        );
+
+        // Pre-send deferral on an ExpireAndRenew while an older lease exists keeps
+        // Some(old) and sets bump_owed so the next pass still performs ExpireAndRenew.
+        let old_ts = t_now - super::LEASE_TTL - std::time::Duration::from_secs(1);
+        let mut lease_sent_at = Some(old_ts);
+        let mut bump_owed = false;
+        assert!(super::apply_lease_outcome(
+            LeaseAction::ExpireAndRenew,
+            super::LeaseSendOutcome::Deferred { sent: false },
+            t_now,
+            &mut lease_sent_at,
+            &mut expire_pending,
+            &mut bump_owed,
+        ));
+        assert_eq!(lease_sent_at, Some(old_ts));
+        assert!(bump_owed);
+        assert_eq!(
+            decide_lease_action(true, true, true, false, bump_owed, !bump_owed),
+            LeaseAction::ExpireAndRenew
+        );
+
+        // Mid-send unrelated event defers with `sent: true`, refreshing even an
+        // expired timestamp without sending a false EXPIRE_LINE.
+        sent.clear();
+        let gen2 = super::WATCH_CHANGE_GEN.load(std::sync::atomic::Ordering::Acquire);
+        let mid_outcome = super::send_lease_action_serialized(LeaseAction::Renew, seq, gen2, || false, |b| {
+            sent.extend_from_slice(b);
+            if b == [super::LEASE_LINE] {
+                super::WATCH_CHANGE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+            Ok(())
+        });
+        assert_eq!(mid_outcome, super::LeaseSendOutcome::Deferred { sent: true });
+        assert_eq!(sent, vec![super::LEASE_LINE]);
+        assert!(super::apply_lease_outcome(
+            LeaseAction::Renew,
+            mid_outcome,
+            t_now,
+            &mut lease_sent_at,
+            &mut expire_pending,
+            &mut bump_owed,
+        ));
+        assert_eq!(lease_sent_at, Some(t_now), "mid-send transmitted lease must refresh timestamp");
+        assert!(!bump_owed);
+
+        // Mid-send live invalidation immediately sends a follow-up EXPIRE_LINE.
+        sent.clear();
+        let gen3 = super::WATCH_CHANGE_GEN.load(std::sync::atomic::Ordering::Acquire);
+        assert_eq!(
+            super::send_lease_action_serialized(LeaseAction::Renew, seq, gen3, || true, |b| {
+                sent.extend_from_slice(b);
+                if b == [super::LEASE_LINE] {
+                    super::WATCH_CHANGE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
+                Ok(())
+            }),
+            super::LeaseSendOutcome::Stale
+        );
+        assert_eq!(sent, vec![super::LEASE_LINE, super::EXPIRE_LINE]);
+
+        // Failed ExpireOnly reports FailedExpire so caller retries revocation.
+        let gen4 = super::WATCH_CHANGE_GEN.load(std::sync::atomic::Ordering::Acquire);
+        assert_eq!(
+            super::send_lease_action_serialized(LeaseAction::ExpireOnly, seq, gen4, || false, |_| {
+                Err(std::io::Error::other("vsock disconnected"))
+            }),
+            super::LeaseSendOutcome::FailedExpire
+        );
+
+        sent.clear();
+        {
+            let mut lease = super::lease_lock().lock().unwrap();
+            lease.failed = true;
+            lease.seq = lease.seq.wrapping_add(1);
+        }
+        assert_eq!(
+            super::send_lease_action_serialized(LeaseAction::Renew, seq, gen4, || false, |b| {
                 sent.extend_from_slice(b);
                 Ok(())
             }),
-            None
+            super::LeaseSendOutcome::Stale
         );
         assert!(sent.is_empty(), "stale watcher snapshot must not send L after prepare_start");
+        super::lease_lock().lock().unwrap().failed = false;
     }
 }

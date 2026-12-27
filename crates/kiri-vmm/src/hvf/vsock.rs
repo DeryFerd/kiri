@@ -5,7 +5,7 @@
 //! `socketpair`, so callers (`kiri` daemon) receive a standard `OwnedFd` that
 //! supports `poll`, `shutdown`, `try_clone`, and blocking or non-blocking I/O.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -14,7 +14,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::mem::GuestMemory;
-use super::virtio::{VIRTIO_F_VERSION_1, VirtQueue, VirtioDevice};
+use super::virtio::{VIRTIO_F_VERSION_1, VRING_DESC_F_WRITE, VirtQueue, VirtioDevice};
 use crate::qos::with_fast_cores;
 
 pub const HOST_CID: u64 = 2;
@@ -50,6 +50,9 @@ const MAX_RW_CHUNK: usize = 4096;
 /// reserved for host-initiated dials and the guest agent's priority port so a
 /// container vsock flood cannot starve daemon control traffic.
 const MAX_VSOCK_CONNS: usize = 2048;
+/// Matches `apple.rs::MAX_GUEST_CONNS_PER_PORT` so one busy guest listener
+/// cannot starve other daemon vsock services.
+const MAX_VSOCK_CONNS_PER_PORT: usize = 1024;
 const AGENT_RESERVED_CONNS: usize = 64;
 /// Data (`OP_RW`) queue soft cap and hard cap for control packets (`OP_RST`,
 /// `OP_RESPONSE`, `OP_SHUTDOWN`, `OP_CREDIT_*`) so control frames never starve
@@ -138,6 +141,10 @@ impl VsockPacket {
         if raw.len() < HDR_LEN {
             return None;
         }
+        let pkt_type = u16::from_le_bytes(raw[28..30].try_into().unwrap());
+        if pkt_type != TYPE_STREAM {
+            return None;
+        }
         let len = u32::from_le_bytes(raw[24..28].try_into().unwrap()) as usize;
         let payload = raw.get(HDR_LEN..HDR_LEN + len)?.to_vec();
         Some(Self {
@@ -224,6 +231,18 @@ fn set_cloexec(fd: RawFd) {
     }
 }
 
+fn set_nonblock(fd: RawFd) -> io::Result<()> {
+    // SAFETY: valid file descriptor owned by caller.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn make_socketpair() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [-1i32; 2];
     // SAFETY: valid 2-element array for `socketpair`.
@@ -262,12 +281,7 @@ fn make_socketpair() -> io::Result<(OwnedFd, OwnedFd)> {
         }
     }
     // Only the VMM side is non-blocking; the caller side stays blocking (standard `OwnedFd`).
-    unsafe {
-        let flags = libc::fcntl(vmm_fd.as_raw_fd(), libc::F_GETFL);
-        if flags >= 0 {
-            libc::fcntl(vmm_fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
-    }
+    set_nonblock(vmm_fd.as_raw_fd())?;
     Ok((host_fd, vmm_fd))
 }
 
@@ -281,12 +295,7 @@ fn make_wake_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
     for fd in [r.as_raw_fd(), w.as_raw_fd()] {
         set_cloexec(fd);
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            if flags >= 0 {
-                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-            }
-        }
+        set_nonblock(fd)?;
     }
     Ok((r, w))
 }
@@ -296,7 +305,10 @@ struct VsockInner {
     conns: HashMap<ConnKey, Conn>,
     rx_packets: VecDeque<VsockPacket>,
     priority_port: Option<u32>,
+    single_conn_ports: HashSet<u32>,
+    single_conn_accepted: HashSet<u32>,
     max_conns: usize,
+    max_conns_per_port: usize,
 }
 
 /// Host-side handle to the vsock subsystem (register listeners, dial guest ports,
@@ -318,7 +330,10 @@ impl VsockHost {
                 conns: HashMap::new(),
                 rx_packets: VecDeque::new(),
                 priority_port: None,
+                single_conn_ports: HashSet::new(),
+                single_conn_accepted: HashSet::new(),
                 max_conns: MAX_VSOCK_CONNS,
+                max_conns_per_port: MAX_VSOCK_CONNS_PER_PORT,
             })),
             wake_w,
             next_ephemeral: AtomicU32::new(0x4000_0000),
@@ -336,6 +351,33 @@ impl VsockHost {
         g.priority_port = Some(port);
     }
 
+    /// Marks `port` (the guest agent control port) as accepting at most one
+    /// connection per VM boot; subsequent dials are refused up front before
+    /// allocating a socketpair or consuming reserved connection slots.
+    pub fn set_single_conn_port(&self, port: u32) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.single_conn_ports.insert(port);
+    }
+
+    /// Clears active vsock sessions and queued RX packets on guest device
+    /// reset, failing any pending host dials while preserving registered
+    /// listeners and configuration.
+    pub fn reset(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, c) in g.conns.drain() {
+            if let Some(p) = c.pending_dial {
+                let mut r = p.result.lock().unwrap_or_else(|e| e.into_inner());
+                if r.is_none() {
+                    *r = Some(Err(io::Error::new(io::ErrorKind::ConnectionReset, "vsock device reset")));
+                    p.cv.notify_all();
+                }
+            }
+        }
+        g.rx_packets.clear();
+        drop(g);
+        self.wake();
+    }
+
     pub fn wake(&self) {
         let b = [1u8; 1];
         // SAFETY: non-blocking write of 1 byte to self-owned wake pipe.
@@ -351,14 +393,12 @@ impl VsockHost {
 
     pub fn connect(&self, guest_port: u32, timeout: Duration) -> io::Result<OwnedFd> {
         let (host_fd, vmm_fd) = make_socketpair()?;
-        let host_port = self.next_ephemeral.fetch_add(1, Ordering::Relaxed);
-        let key = ConnKey { host_port, guest_port };
         let pending = Arc::new(PendingDial {
             result: Mutex::new(None),
             cv: Condvar::new(),
             host_end: Mutex::new(Some(host_fd)),
         });
-        {
+        let key = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             // Checked with `inner` locked, so whoever closes the connections finds this one or it is not made.
             if self.stopped() {
@@ -370,6 +410,20 @@ impl VsockHost {
             if g.rx_packets.len() >= MAX_RX_PACKETS {
                 return Err(io::Error::new(io::ErrorKind::WouldBlock, "vsock control queue full"));
             }
+            let mut chosen = None;
+            for _ in 0..4096 {
+                let raw = self.next_ephemeral.fetch_add(1, Ordering::Relaxed);
+                let host_port = 0x4000_0000u32 | (raw & 0x3fff_ffff);
+                let candidate = ConnKey { host_port, guest_port };
+                if !g.conns.contains_key(&candidate) && !g.listeners.contains_key(&host_port) {
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+            let Some(key) = chosen else {
+                return Err(io::Error::new(io::ErrorKind::AddrInUse, "no free ephemeral vsock port"));
+            };
+            let host_port = key.host_port;
             g.conns.insert(
                 key,
                 Conn {
@@ -403,7 +457,8 @@ impl VsockHost {
                     payload: Vec::new(),
                 },
             );
-        }
+            key
+        };
         self.wake();
 
         let deadline = Instant::now() + timeout;
@@ -479,6 +534,9 @@ impl VirtioVsock {
     }
 
     fn handle_tx_packet(&self, pkt: VsockPacket) {
+        if pkt.dst_cid != HOST_CID {
+            return;
+        }
         let mut g = self.host.inner.lock().unwrap_or_else(|e| e.into_inner());
         let key = ConnKey { host_port: pkt.dst_port, guest_port: pkt.src_port };
 
@@ -497,7 +555,12 @@ impl VirtioVsock {
                 } else {
                     MAX_RX_PACKETS.saturating_sub(AGENT_RESERVED_CONNS)
                 };
-                if g.conns.len() >= limit || g.rx_packets.len() >= ctrl_limit {
+                let dup_key = g.conns.contains_key(&key);
+                let single_used = g.single_conn_ports.contains(&pkt.dst_port)
+                    && g.single_conn_accepted.contains(&pkt.dst_port);
+                let port_full = !is_priority
+                    && g.conns.keys().filter(|k| k.host_port == pkt.dst_port).count() >= g.max_conns_per_port;
+                if dup_key || single_used || port_full || g.conns.len() >= limit || g.rx_packets.len() >= ctrl_limit {
                     push_unsolicited_rst(&mut g.rx_packets, key);
                 } else if let Some(cb) = g.listeners.get(&pkt.dst_port).cloned() {
                     match make_socketpair() {
@@ -518,6 +581,9 @@ impl VirtioVsock {
                                 ctrl_limit,
                             );
                             if accepted {
+                                if g.single_conn_ports.contains(&pkt.dst_port) {
+                                    g.single_conn_accepted.insert(pkt.dst_port);
+                                }
                                 g.conns.insert(
                                     key,
                                     Conn {
@@ -824,6 +890,10 @@ impl VirtioDevice for VirtioVsock {
         3
     }
 
+    fn reset(&mut self) {
+        self.host.reset();
+    }
+
     fn read_config(&self, offset: u64, size: usize) -> u64 {
         let bytes = GUEST_CID.to_le_bytes();
         let off = offset as usize;
@@ -852,7 +922,11 @@ impl VirtioDevice for VirtioVsock {
                         break;
                     };
                     let chain = q.collect_chain(mem, head);
-                    let chain_cap: usize = chain.iter().map(|d| d.len as usize).sum();
+                    let chain_cap: usize = chain
+                        .iter()
+                        .filter(|d| d.flags & VRING_DESC_F_WRITE != 0)
+                        .map(|d| d.len as usize)
+                        .sum();
                     if chain_cap < HDR_LEN {
                         let mut g = self.host.inner.lock().unwrap_or_else(|e| e.into_inner());
                         g.rx_packets.push_front(pkt);
@@ -874,17 +948,8 @@ impl VirtioDevice for VirtioVsock {
                     total_bytes.extend_from_slice(&hdr);
                     total_bytes.extend_from_slice(&pkt.payload);
 
-                    let mut off = 0usize;
-                    for d in chain {
-                        if off >= total_bytes.len() {
-                            break;
-                        }
-                        let cap = (d.len as usize).min(total_bytes.len() - off);
-                        if mem.write_bytes(d.addr, &total_bytes[off..off + cap]).is_ok() {
-                            off += cap;
-                        }
-                    }
-                    q.push_used(mem, head, off as u32);
+                    let (written, _) = super::virtio::write_chain_checked(&chain, mem, &total_bytes);
+                    q.push_used(mem, head, written);
                     signaled = true;
                 }
                 if signaled {
@@ -1164,7 +1229,8 @@ pub fn spawn_vsock_worker(
                     if !guest_stopped
                         && c.established
                         && !c.host_write_closed
-                        && (c.credit_update_pending || c.host_fwd_cnt != c.last_reported_fwd_cnt)
+                        && (c.credit_update_pending
+                            || c.host_fwd_cnt.wrapping_sub(c.last_reported_fwd_cnt) >= CREDIT_UPDATE_THRESHOLD)
                     {
                         let fwd = c.host_fwd_cnt;
                         if push_ctrl(
@@ -2198,5 +2264,73 @@ mod tests {
             host.set_guest_stopped();
             assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(class), "fast_cores {fast_cores}");
         }
+    }
+
+    #[test]
+    fn vsock_rejects_dup_key_non_stream_single_conn_and_enforces_per_port_cap_and_reset() {
+        // 1. Decode rejects non-TYPE_STREAM packets (e.g. SEQPACKET = 2).
+        let pkt = VsockPacket {
+            src_cid: GUEST_CID,
+            dst_cid: HOST_CID,
+            src_port: 1000,
+            dst_port: 2000,
+            op: OP_REQUEST,
+            flags: 0,
+            buf_alloc: 65536,
+            fwd_cnt: 0,
+            payload: Vec::new(),
+        };
+        let mut raw = [0u8; HDR_LEN];
+        pkt.encode_header(&mut raw);
+        raw[28..30].copy_from_slice(&2u16.to_le_bytes());
+        assert!(VsockPacket::decode(&raw).is_none(), "non-TYPE_STREAM packet must be rejected");
+
+        // 2. Duplicate ConnKey, single_conn_port, per-port cap, and reset().
+        let (host, _wake_r) = VsockHost::new().unwrap();
+        host.inner.lock().unwrap().max_conns_per_port = 2;
+        host.set_single_conn_port(9000);
+        let accepted_9000 = Arc::new(AtomicU32::new(0));
+        let a9 = Arc::clone(&accepted_9000);
+        host.listen(9000, Arc::new(move |_fd| { a9.fetch_add(1, Ordering::SeqCst); }));
+        let accepted_2000 = Arc::new(AtomicU32::new(0));
+        let a2 = Arc::clone(&accepted_2000);
+        host.listen(2000, Arc::new(move |_fd| { a2.fetch_add(1, Ordering::SeqCst); }));
+
+        let dev = VirtioVsock::new(Arc::clone(&host));
+        let req = |src_port, dst_port| VsockPacket {
+            src_cid: GUEST_CID,
+            dst_cid: HOST_CID,
+            src_port,
+            dst_port,
+            op: OP_REQUEST,
+            flags: 0,
+            buf_alloc: 65536,
+            fwd_cnt: 0,
+            payload: Vec::new(),
+        };
+
+        // Single-conn port accepts first dial and rejects second with OP_RST.
+        dev.handle_tx_packet(req(100, 9000));
+        dev.handle_tx_packet(req(101, 9000));
+        assert_eq!(accepted_9000.load(Ordering::SeqCst), 1);
+        assert!(host.inner.lock().unwrap().rx_packets.iter().any(|p| p.op == OP_RST && p.dst_port == 101));
+
+        // Duplicate ConnKey on port 2000 is rejected without replacing active conn.
+        dev.handle_tx_packet(req(200, 2000));
+        dev.handle_tx_packet(req(200, 2000));
+        assert_eq!(accepted_2000.load(Ordering::SeqCst), 1);
+
+        // Per-port cap (2) accepts second distinct guest port and rejects third.
+        dev.handle_tx_packet(req(201, 2000));
+        dev.handle_tx_packet(req(202, 2000));
+        assert_eq!(accepted_2000.load(Ordering::SeqCst), 2);
+        assert!(host.inner.lock().unwrap().rx_packets.iter().any(|p| p.op == OP_RST && p.dst_port == 202));
+
+        // Reset clears active connections and RX packets while preserving listeners.
+        host.reset();
+        let g = host.inner.lock().unwrap();
+        assert!(g.conns.is_empty());
+        assert!(g.rx_packets.is_empty());
+        assert!(g.listeners.contains_key(&2000));
     }
 }

@@ -297,6 +297,43 @@ fn head(r: &mut impl BufRead) -> io::Result<(u16, Option<usize>, bool)> {
     Ok((status, len, chunked))
 }
 
+/// Reads a chunked HTTP body up to `max` bytes without allocating the declared
+/// chunk length or an unbounded chunk-size header line up front.
+fn read_chunked_capped(r: &mut impl BufRead, max: usize) -> Vec<u8> {
+    const MAX_CHUNK_LINE: u64 = 128;
+    let mut out = Vec::new();
+    let mut line = String::new();
+    while out.len() < max {
+        line.clear();
+        let Ok(n_read) = r.take(MAX_CHUNK_LINE).read_line(&mut line) else { break };
+        if n_read == 0 || !line.ends_with('\n') {
+            break;
+        }
+        let Ok(mut n) = usize::from_str_radix(line.trim().split(';').next().unwrap_or(""), 16) else { break };
+        if n == 0 {
+            break;
+        }
+        let take = n.min(max - out.len());
+        let before = out.len();
+        if r.take(take as u64).read_to_end(&mut out).is_err() {
+            break;
+        }
+        let got = out.len() - before;
+        n = n.saturating_sub(got);
+        if out.len() >= max {
+            break;
+        }
+        // Discard any unread remainder of this chunk plus its trailing CRLF.
+        if n > 0 && io::copy(&mut r.take(n as u64), &mut io::sink()).is_err() {
+            break;
+        }
+        let mut crlf = [0u8; 2];
+        if r.read_exact(&mut crlf).is_err() {
+            break;
+        }
+    }
+    out
+}
 /// Reads one chunk of a chunked body; `None` at the end.
 fn chunk(r: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
     let mut line = String::new();
@@ -316,6 +353,19 @@ fn chunk(r: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
 /// One request; the whole body is read, chunked or not.
 pub fn request(method: &str, path: &str, body: Option<&Value>) -> io::Result<Response> {
     send(method, path, body, "")
+}
+
+/// [`request`], waiting up to `timeout` for the answer rather than two
+/// minutes: for a call the engine only answers once a download is in.
+pub fn request_within(method: &str, path: &str, body: Option<&Value>, timeout: Duration) -> io::Result<Response> {
+    #[cfg(unix)]
+    return send_on(connect_to(&socket()?, Some(timeout))?, method, path, body, "");
+    // A pipe read has no limit of its own.
+    #[cfg(windows)]
+    {
+        let _ = timeout;
+        send(method, path, body, "")
+    }
 }
 
 /// A GET the window makes on its own (status, lists): it doesn't count as
@@ -787,9 +837,18 @@ fn exec_stream_at(sock: &Path, container: &str, cmd: &[&str], mut on_chunk: impl
         );
         s.write_all(req.as_bytes())?;
         let mut r = BufReader::new(s);
-        let (status, _, _) = head(&mut r)?;
+        let (status, len, chunked) = head(&mut r)?;
         if status != 101 && status != 200 {
-            return Err(io::Error::other(format!("exec: HTTP {status}")));
+            // The body has the reason; the status alone told nobody anything.
+            const MAX_ERR_BODY: usize = 64 << 10;
+            let body = if chunked {
+                read_chunked_capped(&mut r, MAX_ERR_BODY)
+            } else {
+                let mut body = Vec::new();
+                let _ = (&mut r).take(len.unwrap_or(0).min(MAX_ERR_BODY) as u64).read_to_end(&mut body);
+                body
+            };
+            return Err(io::Error::other(format!("exec: {}", Response { status, body }.error())));
         }
         loop {
             let buf = r.fill_buf()?;
@@ -1151,5 +1210,19 @@ mod tests {
         assert_eq!(resp(404, br#"{"message":"No such container: web"}"#).error(), "No such container: web");
         assert_eq!(resp(400, b"plain failure").error(), "plain failure");
         assert_eq!(resp(401, br#"{"error":"unauthorized"}"#).error(), r#"{"error":"unauthorized"}"#);
+
+        // Oversized chunk headers and huge chunk-size lines must stay bounded.
+        let mut huge = std::io::BufReader::new(&b"ffffffff\r\nhello world"[..]);
+        assert_eq!(super::read_chunked_capped(&mut huge, 5), b"hello");
+        // A valid nonzero chunk with an oversized extension (>128 bytes) must
+        // stop at the 128-byte header limit instead of reading the whole line.
+        let mut long_hdr = b"5;".to_vec();
+        long_hdr.extend(std::iter::repeat_n(b'x', 200));
+        long_hdr.extend_from_slice(b"\r\nhello\r\n0\r\n\r\n");
+        let mut cursor = std::io::Cursor::new(long_hdr);
+        assert!(super::read_chunked_capped(&mut cursor, 64).is_empty());
+        assert!(cursor.position() <= 128, "chunk-size line read exceeded 128 bytes: {}", cursor.position());
+        let mut multi = std::io::BufReader::new(&b"3\r\nabc\r\n4\r\ndefg\r\n0\r\n\r\n"[..]);
+        assert_eq!(super::read_chunked_capped(&mut multi, 5), b"abcde");
     }
 }

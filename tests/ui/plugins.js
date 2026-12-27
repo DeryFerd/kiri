@@ -453,8 +453,12 @@ window.plActQuiet = false;
 document.querySelector('[data-plset="__manager__"]')?.click();
 document.querySelector('[data-plxact="page"]')?.click();
 kiri.on({ type: "plugin-prompt", plugin: pluginFixture, path: "/tmp/kafka-ui" });
-check(!!document.querySelector("#pldlg .plprompt"), "Install prompt dialog did not open");
+const folderBox = document.querySelector("#pldlg .pladd");
+check(!!folderBox, "the add box did not open for a plugin from a folder");
+check(folderBox?.querySelector("[data-plinstall]")?.dataset.plinstall === "/tmp/kafka-ui" && folderBox?.querySelector(".trk li")?.textContent.includes("From a folder"), "a folder plugin goes straight to its turn: " + folderBox?.textContent);
+check(folderBox?.querySelector("#pladd-t")?.textContent.startsWith("Update Kafka UI"), "an installed plugin's box says Update: " + folderBox?.querySelector("#pladd-t")?.textContent);
 document.querySelector("#pldlg [data-plclose]")?.click();
+check(!document.querySelector("#pldlg") && KIRI_PLUGINS.state.add === null, "Cancel closes the add box and forgets it");
 
 // Directory catalog install flow: clicking Add to Kiri fetches & prompts, then Install sends { id, sha256 }.
 kiri.on({
@@ -470,7 +474,7 @@ kiri.on({
       version: "0.3.0",
       description: "Share container ports on Cloudflare.",
       runs: "container",
-      mark: { letters: "CF", colour: "#F38020", svg: "" },
+      mark: { letters: "CF", colour: "#F38020", svg: '<path d="M1 2h3z"/>', vb: "0 0 256 117" },
       perms: ["Be a way to share"],
       sites: ["api.cloudflare.com"],
       source: "directory",
@@ -483,11 +487,30 @@ render();
 await tick();
 const addBtn = document.querySelector('[data-plcatprompt="cloudflare-tunnel"]');
 check(!!addBtn, "Add to Kiri button missing on directory plugin page");
+// The add box's ten-second timer, run by hand so the test doesn't wait for it.
+const slowTimers = [], realSet = window.setTimeout, realClear = window.clearTimeout;
+window.setTimeout = (f, ms, ...r) => { const id = realSet(f, ms, ...r); if (ms === 10000) slowTimers.push([id, f]); return id; };
+window.clearTimeout = (id) => { const i = slowTimers.findIndex(([x]) => x === id); if (i >= 0) slowTimers.splice(i, 1); realClear(id); };
+const slowNow = () => { const [id, f] = slowTimers.pop() || []; realClear(id); f?.(); };
+const dirMark = document.querySelector(".plx-dhead .plmark");
+check(dirMark?.querySelector("svg")?.getAttribute("viewBox") === "0 0 256 117" && !dirMark.querySelector("b"), "a directory plugin's page must show its icon, not its letters: " + dirMark?.innerHTML);
 addBtn?.click();
 await tick();
 const promptMsg = plSent.filter((m) => m.cmd === "plugin" && m.action === "prompt").pop();
 check(promptMsg?.id === "cloudflare-tunnel" && promptMsg?.value?.id === "cloudflare-tunnel" && !!promptMsg?.value?.req, "clicking Add to Kiri on directory plugin must request prompt with id and req: " + JSON.stringify(promptMsg));
-check(!!document.querySelector("#pldlg [data-plloading]"), "loading dialog missing while fetching directory bundle");
+// The box opens at once, with what the directory list says it may do, while it downloads.
+const getBox = document.querySelector("#pldlg .pladd[data-plloading]");
+check(!!getBox, "the add box must open at once while the bundle downloads");
+check(getBox?.querySelector("#pladd-t")?.textContent === "Add Cloudflare Tunnel?", "its title asks to add it: " + getBox?.querySelector("#pladd-t")?.textContent);
+check(getBox?.querySelector(".trk li.now")?.textContent.includes("Download"), "Download is the step in progress");
+const turning = () => [...document.querySelectorAll(".pladd .trk li")].filter((li) => li.querySelector(".wait")).map((li) => li.querySelector("em").textContent).join();
+check(turning() === "Download" && getComputedStyle(getBox.querySelector(".wait")).animationName === "spin", "Download turns while it runs: " + turning());
+check(getBox?.querySelector(".st")?.textContent.startsWith("Downloading and checking it."), "it doesn't say it is slow straight away");
+slowNow();
+check(getBox?.querySelector(".st")?.textContent === "Still downloading. This takes longer on a slow network.", "a slow download says it is still going: " + getBox?.querySelector(".st")?.textContent);
+check([...(getBox?.querySelectorAll(".rows code") || [])].some((c) => c.textContent === "api.cloudflare.com") && getBox?.querySelector(".rows")?.textContent.includes("Be a way to share."), "what it may do shows while it downloads: " + getBox?.querySelector(".rows")?.textContent);
+check(getBox?.querySelector(".ft .btn.primary")?.disabled === true, "nothing can be approved before the download is checked");
+check(getBox?.querySelector(".plmark svg")?.getAttribute("viewBox") || getBox?.querySelector(".plmark"), "the box shows the plugin's mark");
 kiri.on({
   type: "plugin-prompt",
   req: promptMsg?.value?.req,
@@ -505,16 +528,106 @@ kiri.on({
     perms: ["Be a way to share"],
   },
 });
-const dirDlg = document.querySelector("#pldlg .plprompt");
-check(!!dirDlg && dirDlg.textContent.includes("kiri (verified)"), "directory prompt must show verified publisher: " + dirDlg?.textContent);
+const dirDlg = document.querySelector("#pldlg .pladd");
+check(!!dirDlg && dirDlg.querySelector(".hd p")?.textContent.includes("By kiri, verified"), "the box must show the verified publisher: " + dirDlg?.textContent);
+check(dirDlg?.querySelector(".trk")?.textContent.includes("Signed by kiri") && dirDlg?.querySelector(".trk li.now")?.textContent.includes("Approve"), "after the check it is the person's turn: " + dirDlg?.querySelector(".trk")?.textContent);
+check(turning() === "" && slowTimers.length === 0, "nothing turns while it waits for the person: " + turning());
 const dirInstallBtn = dirDlg?.querySelector("[data-plinstall]");
-check(!!dirInstallBtn && dirInstallBtn.textContent.trim() === "Install" && dirInstallBtn.dataset.plid === "cloudflare-tunnel", "directory prompt must show Install button with data-plid");
+check(!!dirInstallBtn && dirInstallBtn.textContent.trim() === "Add plugin" && dirInstallBtn.dataset.plid === "cloudflare-tunnel" && !dirInstallBtn.disabled, "the box must offer Add plugin with data-plid");
 dirInstallBtn?.click();
 await tick();
 const installMsg = plSent.filter((m) => m.cmd === "plugin" && m.action === "install").pop();
-check(installMsg?.id === "cloudflare-tunnel" && installMsg?.value?.id === "cloudflare-tunnel" && installMsg?.value?.sha256 === "sha256:17ce81daeebed7c7aa4321157104cf80802629e2e4f4715e20781ff025e6cad6" && !installMsg?.value?.path, "clicking Install on directory prompt must send { id, sha256 }: " + JSON.stringify(installMsg));
+check(installMsg?.id === "cloudflare-tunnel" && installMsg?.value?.id === "cloudflare-tunnel" && installMsg?.value?.sha256 === "sha256:17ce81daeebed7c7aa4321157104cf80802629e2e4f4715e20781ff025e6cad6" && !installMsg?.value?.path, "clicking Add plugin must send { id, sha256 }: " + JSON.stringify(installMsg));
+check(document.querySelector("#pladd-t")?.textContent === "Adding Cloudflare Tunnel" && document.querySelector(".pladd .trk li.now")?.textContent.includes("Start"), "after approving, the box shows it starting");
+check(turning() === "Start", "Start turns while its container starts: " + turning());
+slowNow();
+check(document.querySelector(".pladd .st")?.textContent === "Still starting its container. The first time takes longer.", "a slow start says it is still going: " + document.querySelector(".pladd .st")?.textContent);
+document.querySelector("#pldlg")?.click();
+check(!!document.querySelector("#pldlg .pladd"), "the box can't be closed while the plugin is being added");
+const listBefore = KIRI_PLUGINS.state.list.slice();
+const cfInstalled = (state, extra = {}) => ({ id: "cloudflare-tunnel", name: "Cloudflare Tunnel", publisher: "kiri", signed: true, version: "0.3.0", runs: "container", on: true, state, error: "", digest: "sha256:17ce81daeebed7c7aa4321157104cf80802629e2e4f4715e20781ff025e6cad6", mark: { letters: "CF", colour: "#F38020", svg: "" }, perms: ["Be a way to share"], settings: [{ key: "api_token", label: "API Token", type: "secret", set: false }], account: { service: "Cloudflare", secret: "api_token" }, places: {}, ...extra });
+kiri.on({ type: "plugins", plugins: [...listBefore, cfInstalled("starting")] });
+check(document.querySelector("#pladd-t")?.textContent === "Adding Cloudflare Tunnel", "still adding while its container starts");
+kiri.on({ type: "plugins", plugins: [...listBefore, cfInstalled("ready")] });
+const doneBox = document.querySelector("#pldlg .pladd");
+check(turning() === "" && slowTimers.length === 0, "nothing turns once it is ready: " + turning());
+check(doneBox?.querySelector("#pladd-t")?.textContent === "Cloudflare Tunnel is ready" && !!doneBox?.querySelector(".badge"), "the box says it is ready: " + doneBox?.textContent);
+check(doneBox?.textContent.includes("Share a container") && doneBox?.textContent.includes("Add your Cloudflare API Token"), "ready: what to do next: " + doneBox?.textContent);
+doneBox?.querySelector("[data-pladdgo]")?.click();
+check(!document.querySelector("#pldlg") && KIRI_PLUGINS.state.set === "cloudflare-tunnel" && KIRI_PLUGINS.state.ptab === "settings", "Open settings goes to the plugin's settings");
+KIRI_PLUGINS.state.set = "cloudflare-tunnel"; KIRI_PLUGINS.state.ptab = "overview";
+kiri.on({ type: "plugins", plugins: listBefore });
+render();
+await tick();
+
+// Errors stay in the box: no connection, a download that fails its check, an install the engine refuses, a plugin that won't start.
+const lastPrompt = () => plSent.filter((m) => m.cmd === "plugin" && m.action === "prompt").pop()?.value?.req;
+const okPrompt = (req) => kiri.on({ type: "plugin-prompt", req, id: "cloudflare-tunnel", path: "", plugin: { id: "cloudflare-tunnel", name: "Cloudflare Tunnel", publisher: "kiri", signed: true, version: "0.3.0", runs: "container", digest: "sha256:17ce81daeebed7c7aa4321157104cf80802629e2e4f4715e20781ff025e6cad6", mark: { letters: "CF", colour: "#F38020", svg: "" }, perms: ["Be a way to share", "Reach api.cloudflare.com", "Warning: can combine local container/secret data with outbound access (api.cloudflare.com)"], sites: ["api.cloudflare.com"] } });
+document.querySelector('[data-plcatprompt="cloudflare-tunnel"]')?.click();
+kiri.on({ type: "plugin-prompt", req: lastPrompt(), error: "download failed: connection refused" });
+check(document.querySelector("#pladd-t")?.textContent === "Couldn't download Cloudflare Tunnel" && document.querySelector(".pladd .why")?.textContent.includes("connection refused"), "no connection is said in the box, with the engine's words: " + document.querySelector(".pladd")?.textContent);
+const nPrompts = plSent.filter((m) => m.action === "prompt").length;
+document.querySelector("[data-pladdretry]")?.click();
+check(plSent.filter((m) => m.action === "prompt").length === nPrompts + 1 && !!document.querySelector("#pldlg .pladd[data-plloading]"), "Try again downloads it again");
+kiri.on({ type: "plugin-prompt", req: lastPrompt(), error: "plugin bundle signature does not match its publisher key" });
+check(document.querySelector("#pladd-t")?.textContent === "Kiri stopped this plugin" && document.querySelector(".pladd .trk li.bad")?.textContent.includes("Check"), "a failed check says Kiri stopped it");
+document.querySelector("[data-pladdretry]")?.click();
+okPrompt(lastPrompt());
+check([...document.querySelectorAll(".pladd .rows li.warn")].some((li) => li.textContent.includes("Can combine local container/secret data")), "the manifest's warnings are shown: " + document.querySelector(".pladd .rows")?.textContent);
+check([...document.querySelectorAll(".pladd .rows li b")].filter((b) => b.textContent === "The internet").length === 1, "the internet row is said once");
+document.querySelector("#pldlg [data-plinstall]")?.click();
+kiri.on({ type: "plugin-install", error: "the plugin was not installed: disk full" });
+check(document.querySelector("#pladd-t")?.textContent === "Couldn't add Cloudflare Tunnel" && document.querySelector(".pladd .why")?.textContent.includes("disk full"), "an install the engine refuses is said in the box");
+document.querySelector("#pldlg [data-plclose]")?.click();
+document.querySelector('[data-plcatprompt="cloudflare-tunnel"]')?.click();
+okPrompt(lastPrompt());
+document.querySelector("#pldlg [data-plinstall]")?.click();
+kiri.on({ type: "plugins", plugins: [...listBefore, cfInstalled("failed", { error: "container exited with code 1" })] });
+check(document.querySelector("#pladd-t")?.textContent === "Cloudflare Tunnel couldn't start" && document.querySelector(".pladd .why")?.textContent.includes("exited with code 1"), "a plugin that fails to start is said in the box");
+document.querySelector("#pldlg .btn.primary[data-plclose]")?.click();
+kiri.on({ type: "plugins", plugins: listBefore });
+// A certificate the network refused is a connection problem, not a failed check.
+document.querySelector('[data-plcatprompt="cloudflare-tunnel"]')?.click();
+kiri.on({ type: "plugin-prompt", req: lastPrompt(), error: "download failed: certificate verify failed" });
+check(document.querySelector("#pladd-t")?.textContent === "Couldn't download Cloudflare Tunnel", "a certificate error is no connection, not a failed check");
+document.querySelector("#pldlg [data-plclose]")?.click();
+document.querySelector('[data-plcatprompt="cloudflare-tunnel"]')?.click();
+kiri.on({ type: "plugin-prompt", req: lastPrompt(), error: "plugin manifest: name is empty" });
+check(document.querySelector("#pladd-t")?.textContent === "Couldn't add Cloudflare Tunnel" && !document.querySelector(".pladd .say b"), "a broken bundle is not blamed on the connection");
+document.querySelector("#pldlg [data-plclose]")?.click();
+// A refusal with no words still ends the wait.
+document.querySelector('[data-plcatprompt="cloudflare-tunnel"]')?.click();
+okPrompt(lastPrompt());
+document.querySelector("#pldlg [data-plinstall]")?.click();
+kiri.on({ type: "plugin-install" });
+check(document.querySelector("#pladd-t")?.textContent === "Couldn't add Cloudflare Tunnel", "an install refused without words still ends in the box");
+document.querySelector("#pldlg [data-plclose]")?.click();
+// The same bundle already installed: done comes from the engine's next list, not from what was there.
+kiri.on({ type: "plugins", plugins: [...listBefore, cfInstalled("ready")] });
+KIRI_PLUGINS.showInstallPrompt(cfInstalled("off"), "/tmp/cloudflare-tunnel", "");
+document.querySelector("#pldlg [data-plinstall]")?.click();
+check(document.querySelector("#pladd-t")?.textContent === "Updating Cloudflare Tunnel", "reinstalling the same bundle waits for the engine: " + document.querySelector("#pladd-t")?.textContent);
+check(document.activeElement?.closest?.(".pladd"), "the keyboard stays in the box after each step");
+kiri.on({ type: "plugins", plugins: [...listBefore, cfInstalled("ready")] });
+check(document.querySelector("#pladd-t")?.textContent === "Cloudflare Tunnel is ready", "and is ready once the engine's list comes");
+document.querySelector("#pldlg .btn.primary[data-plclose]")?.click();
+kiri.on({ type: "plugins", plugins: listBefore });
+// An address the plugin's settings give is said, not dropped.
+KIRI_PLUGINS.showInstallPrompt({ id: "hook", name: "Hook", publisher: "", version: "0.1.0", runs: "wasm", digest: "sha256:bbb", perms: ["Reach api.example.com and $url", "Warning: something to know."], sites: ["api.example.com", "$url"], mark: { letters: "HK", colour: "#336699", svg: "" } }, "/tmp/hook", "");
+const hookRows = document.querySelector(".pladd .rows")?.textContent || "";
+check([...document.querySelectorAll(".pladd .rows code")].some((c) => c.textContent === "api.example.com") && hookRows.includes("the address you give it in its settings") && !hookRows.includes("$url"), "the internet row keeps a settings address: " + hookRows);
+check(hookRows.includes("Something to know.") && !hookRows.includes("know.."), "a warning ends with one full stop");
+check(document.querySelector(".pladd .hd p")?.textContent.startsWith("Local plugin, not verified"), "a plugin with no publisher says so");
+check(document.activeElement?.classList?.contains("pladd"), "at its turn the box takes the keyboard, not the approve button: " + document.activeElement?.className);
+document.querySelector("#pldlg [data-plclose]")?.click();
+const nT = document.querySelectorAll("#toasts .toast, #toasts > *").length;
+kiri.on({ type: "plugin-install", error: "refused with no box open" });
+check(!document.querySelector("#pldlg") && document.querySelectorAll("#toasts .toast, #toasts > *").length > nT, "with no box open, a refused install is a toast");
+render();
+await tick();
 // Cancelling a loading prompt drops a late plugin-prompt reply.
-addBtn?.click();
+document.querySelector('[data-plcatprompt="cloudflare-tunnel"]')?.click();
+check(!!document.querySelector("#pldlg .pladd[data-plloading]"), "the add box opens again for the cancel check");
 const cancelReq = plSent.filter((m) => m.cmd === "plugin" && m.action === "prompt").pop()?.value?.req;
 document.querySelector("#pldlg [data-plclose]")?.click();
 kiri.on({ type: "plugin-prompt", req: cancelReq, id: "cloudflare-tunnel", path: "", plugin: { id: "cloudflare-tunnel", name: "Cloudflare Tunnel", digest: "sha256:aaa" } });

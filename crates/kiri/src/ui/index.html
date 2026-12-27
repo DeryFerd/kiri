@@ -104,8 +104,9 @@ aside { background: var(--side); border-inline-end: 1px solid var(--line); displ
 body.win .strip .lights, body.linux .strip .lights { display: none; }
 .strip .gap { width: 6px; flex: none; }
 .strip .drag { flex: 1; align-self: stretch; min-width: 24px; }
-.sb { width: 28px; height: 28px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted);
+.sb { position: relative; width: 28px; height: 28px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted);
       cursor: pointer; flex: none; transition: background-color .15s, color .15s, opacity .15s; }
+.sb-dot { position: absolute; top: 4px; inset-inline-end: 4px; width: 7px; height: 7px; border-radius: 50%; background: var(--blue); box-shadow: 0 0 0 2px var(--side); pointer-events: none; }
 .sb svg { width: 16px; height: 16px; fill: currentColor; }
 .sb:hover { background: color-mix(in srgb, var(--text) 8%, transparent); color: var(--text); }
 .sb:active { background: color-mix(in srgb, var(--text) 12%, transparent); }
@@ -185,9 +186,23 @@ h2 .beta { vertical-align: 3px; }
 .usb-beta .link:hover { text-decoration: underline; }
 .usb-beta .x { border: 0; background: none; color: var(--faint); font-size: var(--fs-head); line-height: 1; cursor: pointer; padding: 2px 4px; }
 .usb-beta .x:hover { color: var(--text); }
-/* Share's live-links badge rides on the icon's corner. */
+/* Share's live links, folded: one count on the icon's corner. The stack of globes is
+   wider than a 40 px button and covered the icon from three links up. Green if one here
+   is live, yellow while the only ones are starting, purple if all run on other computers. */
 body.rail nav button { position: relative; }
-body.rail nav .sh-globes { position: absolute; top: 1px; inset-inline-end: 1px; transform: scale(.7); transform-origin: top right; }
+.sh-count { display: none; }
+body.rail nav .sh-globes { display: none; }
+body.rail nav .sh-count { --sh-cut: var(--side); display: block; position: absolute; top: 0; inset-inline-end: -6px; min-width: 13px; height: 13px; padding: 0 2px; border-radius: 7px;
+  font: 700 calc(var(--fs-small) * .82)/13px var(--ui-font); letter-spacing: -.02em; text-align: center; font-variant-numeric: tabular-nums;
+  color: #0F1419; background: var(--moss); box-shadow: 0 0 0 2px var(--sh-cut); pointer-events: none; }
+@keyframes sh-count-wait {
+  0%, 100% { box-shadow: 0 0 0 2px var(--sh-cut), 0 0 0 2px color-mix(in srgb, var(--sun) 55%, transparent); }
+  50% { box-shadow: 0 0 0 2px var(--sh-cut), 0 0 0 4px color-mix(in srgb, var(--sun) 45%, transparent); }
+}
+body.rail nav .sh-count.wait { background: var(--sun); animation: sh-count-wait 1s ease-in-out infinite; }
+body.rail nav .sh-count.ext { background: var(--ext); }
+body.rail nav button[aria-current=page] .sh-count { --sh-cut: var(--raised); }
+@media (prefers-reduced-motion: reduce) { body.rail nav .sh-count.wait { animation: none; } }
 body.rail .vm { padding: 12px 0; place-items: center; cursor: pointer; }
 body.rail .vm dl, body.rail .vm-head span, body.rail .vm-fold, body.rail #vm-toggle, body.rail .vm-sub { display: none; }
 /* Folded, the VM is a small dot whose live ring beats with the share dots. */
@@ -209,34 +224,6 @@ nav .lbl { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 nav button > .beta, nav .count { flex: none; }
 nav button > .beta.gone { display: none; }
 nav .count { margin-inline-start: auto; font-size: var(--fs); color: var(--faint); font-variant-numeric: tabular-nums; }
-/* "Kiri Forge is out": a small card one step under Builds, until it is closed for good (prefs.forgeOutClosed).
-   Its badge and close button are the update card's. A sidebar too short for it shows it on one line (.slim),
-   and one too short for that leaves it out (.out): fitForgeOut. */
-.forgeout { position: relative; flex: none; display: flex; align-items: center; gap: 9px; margin: 4px 0; padding: 8px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
-.forgeout[hidden], .forgeout.out { display: none; }
-.forgeout button { border: 0; background: none; padding: 0; cursor: pointer; }
-.forgeout .ic { flex: none; width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; color: var(--sun-text); background: color-mix(in srgb, #E0B420 18%, transparent); }
-.forgeout .ic svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
-.forgeout .tx { flex: 1; min-width: 0; display: grid; gap: 1px; justify-items: start; }
-.forgeout .tx b { font-size: var(--fs); font-weight: 600; color: var(--text); overflow-wrap: anywhere; padding-inline-end: 18px; }
-.forgeout .tx small { font-size: var(--fs-small); color: var(--muted); overflow-wrap: anywhere; }
-.forgeout .tx code { font: var(--fs-small) var(--mono-font); color: var(--text); }
-.forgeout .more { margin-top: 4px; font: 600 var(--fs-small) var(--ui-font); color: var(--blue-light); text-align: start; }
-.forgeout .more:hover { text-decoration: underline; }
-/* The × sits in the corner beside the title, so the lines under it have the card's whole width: fewer languages wrap. */
-.forgeout .close { position: absolute; top: 6px; inset-inline-end: 5px; padding: 2px; color: var(--faint); display: inline-flex; }
-.forgeout .close:hover { color: var(--text); }
-@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .forgeout .more { color: var(--blue); } }
-:root[data-theme="light"] .forgeout .more { color: var(--blue); }
-.forgeout.slim { padding-block: 3px; }
-.forgeout.slim .ic { width: 22px; height: 22px; } .forgeout.slim .ic svg { width: 13px; height: 13px; }
-.forgeout.slim .tx { cursor: pointer; } .forgeout.slim .tx b { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
-.forgeout.slim .tx small, .forgeout.slim .more { display: none; }
-.forgeout.slim .tx b { padding-inline-end: 0; }
-.forgeout.slim .close { position: static; flex: none; }
-body.rail .forgeout { height: 31px; padding: 0; border: 0; background: none; justify-content: center; }
-body.rail .forgeout .tx, body.rail .forgeout .close { display: none; }
-body.rail .forgeout .ic { width: 26px; height: 26px; } body.rail .forgeout .ic svg { width: 15px; height: 15px; }
 
 .vm { margin-top: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px; display: grid; gap: 10px;
       grid-template-columns: minmax(0, 1fr); min-width: 0; }
@@ -625,11 +612,12 @@ table.sized .name[data-detail] > div:last-child { max-width: none; }
 .menu.port-pop .port-foot { display: grid; border-top: 1px solid var(--line); margin-top: 4px; padding-top: 4px; }
 .sub-name { color: var(--faint); font-size: var(--fs); }
 .themes { display: flex; gap: 12px; margin-top: -6px; padding-bottom: 18px; border-bottom: 1px solid var(--line); }
-.tcard { display: grid; gap: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--text);
-         font: 500 var(--fs) var(--ui-font); text-align: var(--start); cursor: pointer; width: 168px; }
-.tcard svg { width: 100%; height: auto; display: block; }
-.tcard[aria-pressed=true] { border-color: var(--blue); box-shadow: 0 0 0 1px var(--blue); }
-.tcard em { font-style: normal; color: var(--moss); margin-inline-start: 4px; }
+.lcard-hit svg { width: 100%; height: auto; display: block; }
+.lcard.on { border-color: var(--blue); box-shadow: 0 0 0 1px var(--blue); }
+.lcard em { font-style: normal; color: var(--moss); margin-inline-start: 4px; }
+.lcard { display: flex; flex-direction: column; gap: 4px; padding: 8px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--text);
+         font: 500 var(--fs) var(--ui-font); text-align: var(--start); width: 168px; }
+.lcard-hit { display: grid; gap: 6px; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: var(--start); cursor: pointer; width: 100%; }
 .swatches { grid-row: 1 / span 2; grid-column: 2; display: flex; gap: 10px; }
 .swatches button { width: 22px; height: 22px; border-radius: 50%; border: 0; background: var(--sw); cursor: pointer; box-shadow: 0 0 0 2px var(--bg), 0 0 0 2px var(--bg); }
 .swatches button[aria-checked=true] { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--text); }
@@ -699,7 +687,7 @@ tr.member .tree + .tile-wrap .kbadge .kdot, table[data-view="cmpsvcs"] td .tile-
 tr.group b.gopen { cursor: pointer; }
 tr.group b.gopen:hover, tr.group b.gopen:focus-visible { text-decoration: underline; text-underline-offset: 3px; }
 /* Anything you can click shows the hand, unless a rule of its own says otherwise (no weight: any other rule wins). */
-:where(button:not(:disabled), a[href], [role=button], [role=link], [role=tab], [role=menuitem], [role=menuitemradio], [role=checkbox], tr[data-rowopen], [data-kpod]) { cursor: pointer; }
+:where(button:not(:disabled), a[href], [role=button], [role=link], [role=tab], [role=menuitem], [role=menuitemradio], [role=checkbox], tr[data-rowopen], [data-kpod], [data-ksvc], .sp-item, [data-jumpctr], [data-layout-pick]) { cursor: pointer; }
 /* A row's name opens it, a link; so does the rest of a row that has a page. */
 .link { color: var(--blue-light); cursor: pointer; }
 .link:hover { text-decoration: underline; text-underline-offset: 3px; }
@@ -2971,13 +2959,127 @@ tr.usb-more > td { padding: 0; background: var(--panel); }
 [dir=rtl] .sh-lock svg, [dir=rtl] .sh-pw-chk svg { transform: none; }
 [dir=rtl] .sh-row:hover .sh-caret { transform: scaleX(-1) translateX(2px); }
 [dir=rtl] :is(.need .disc[aria-expanded=true], .dg-crash[aria-expanded=true] .car, .usb-row.open .usb-caret) svg { transform: rotate(90deg); }
-/* The folded sidebar's small globes shrink toward their own corner. */
-[dir=rtl] body.rail nav .sh-globes { transform-origin: top left; }
 /* The note beside Run sits on the button's other side, its tip turned to it. */
 [dir=rtl] .run-tip { transform: translate(10px, -50%); }
 [dir=rtl] .run-tip::after { transform: translateY(-50%) rotate(-135deg); }
 /* The same for arrows that are characters: Containers › web, a group's ▸, host → container. */
 [dir=rtl] :is(.crumb > span[aria-hidden], .sh-chev, tr.group .chev, .ctx-flow .arr, .port-row .arrow, .wn-arrow) { display: inline-block; transform: scaleX(-1); }
+
+/* --- Row-click drawer & toggleable split view ---------------------------------------- */
+.new-pill { display: inline-flex; align-items: center; height: 17px; padding: 0 6px; border-radius: 99px; font-size: var(--fs-small); font-weight: 600; background: color-mix(in srgb, var(--blue) 18%, transparent); color: var(--blue-light); border: 1px solid color-mix(in srgb, var(--blue) 42%, transparent); vertical-align: 1px; }
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .new-pill { color: var(--blue); } }
+:root[data-theme="light"] .new-pill { color: var(--blue); }
+.settings .tabs button .new-pill { margin-inline-start: auto; padding: 0 6px; line-height: 16px; }
+.layout-block { display: grid; gap: 16px; padding-bottom: 18px; border-bottom: 1px solid var(--line); border-radius: 10px; }
+.layout-block .pref { padding-bottom: 0; border-bottom: 0; }
+.layout-block .pref .t { display: inline-flex; align-items: center; gap: 7px; }
+.layout-block .themes { margin-top: 0; padding-bottom: 0; border-bottom: 0; }
+.layout-block.highlight-once { padding: 14px 16px 16px; margin: -2px 0 2px; background: color-mix(in srgb, var(--blue) 4%, var(--panel)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--blue) 28%, var(--line)); border-bottom-color: transparent; animation: block-sheen 1.4s ease-out 1; }
+@keyframes block-sheen { 0% { background: color-mix(in srgb, var(--blue) 8%, var(--panel)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--blue) 48%, var(--line)); } 100% { background: color-mix(in srgb, var(--blue) 4%, var(--panel)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--blue) 28%, var(--line)); } }
+@media (prefers-reduced-motion: reduce) { .layout-block.highlight-once { animation: none; } }
+.lcard small { display: block; color: var(--muted); font-weight: 400; font-size: var(--fs-small); margin-top: 1px; }
+.lcard .ext-credit { display: inline-flex; align-items: center; gap: 3px; margin-top: 4px; padding: 0; border: 0; background: none; font: 500 var(--fs-small) var(--ui-font); color: var(--blue-light); cursor: pointer; width: fit-content; }
+.lcard .ext-credit:hover { text-decoration: underline; }
+.lcard .ext-credit svg { width: 10px; height: 10px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .lcard .ext-credit { color: var(--blue); } }
+:root[data-theme="light"] .lcard .ext-credit { color: var(--blue); }
+
+.ws-split { flex: 1; min-height: 0; min-width: 0; display: flex; position: relative; overflow: hidden; }
+.ws-split > #content { flex: 1; min-width: 0; min-height: 0; }
+.ws-split.mode-table.has-drawer > #content { flex: 1 1 0; min-width: 240px; padding-inline-end: 14px; }
+.ws-split.mode-table.has-drawer table[data-view] :is(th, td).dr-hide { display: none; }
+tr.row.inspected td { background: color-mix(in srgb, var(--blue) 12%, transparent); }
+tr.row.inspected:hover td { background: color-mix(in srgb, var(--blue) 16%, transparent); }
+tr.row.inspected td:first-child { box-shadow: inset 2.5px 0 0 var(--blue); }
+html[dir="rtl"] tr.row.inspected td:first-child { box-shadow: inset -2.5px 0 0 var(--blue); }
+tr.row.inspected td.actions .acts-row { background: linear-gradient(var(--fwd), transparent, color-mix(in srgb, var(--blue) 12%, var(--bg)) 24px); }
+tr.row.inspected:hover td.actions .acts-row { background: linear-gradient(var(--fwd), transparent, color-mix(in srgb, var(--blue) 16%, var(--bg)) 24px); }
+
+.ws-split.mode-split > #content { flex: 0 0 clamp(180px, var(--split-left-w, 300px), min(480px, 46%)); width: clamp(180px, var(--split-left-w, 300px), min(480px, 46%)); min-width: 180px; max-width: min(480px, 46%); padding: 4px 10px 16px 14px; border-inline-end: 1px solid var(--line); background: color-mix(in srgb, var(--side) 36%, var(--bg)); }
+.ws-split.mode-split > .dr-pane { flex: 1 1 0; width: auto; min-width: 0; max-width: none; border-inline-start: 0; box-shadow: none; background: var(--bg); }
+
+.ws-grip { flex: none; width: 5px; margin-inline: -2px; cursor: col-resize; position: relative; z-index: 4; touch-action: none; }
+.ws-grip::after { content: ""; position: absolute; top: 0; bottom: 0; left: 2px; width: 1px; background: transparent; transition: background-color .14s; }
+.ws-grip:hover::after, .ws-grip:focus-visible::after, body.dr-resizing .ws-grip::after { background: var(--blue); width: 2px; left: 1.5px; }
+body.dr-resizing, body.dr-resizing * { cursor: col-resize !important; user-select: none !important; }
+
+.sp-list { display: grid; align-content: start; gap: 2px; }
+.sp-group { padding: 12px 10px 4px; font-size: var(--fs-small); font-weight: 600; color: var(--faint); letter-spacing: .03em; display: flex; align-items: center; justify-content: space-between; }
+.sp-group:first-child { padding-top: 4px; }
+.sp-row { display: flex; align-items: center; width: 100%; border-radius: 9px; position: relative; transition: background-color .1s; }
+.sp-row:hover { background: var(--row-hover); }
+.sp-row:has(> .sp-item[aria-selected="true"]) { background: color-mix(in srgb, var(--blue) 18%, var(--raised)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--blue) 42%, transparent); }
+.sp-item { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 10px; padding: 7px 10px; border: 0; border-radius: 9px; background: transparent; color: var(--text); text-align: var(--start); font: inherit; cursor: pointer; }
+.sp-item:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
+.sp-item .tile, .sp-pull .tile { width: 28px; height: 28px; border-radius: 7px; flex: none; }
+.sp-item .tile svg, .sp-pull .tile svg { width: 15px; height: 15px; }
+.sp-txt { flex: 1 1 auto; min-width: 0; display: grid; gap: 1px; }
+.sp-name { display: flex; align-items: center; gap: 6px; font-weight: 600; min-width: 0; }
+.sp-name > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sp-sub { color: var(--muted); font-size: var(--fs-small); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sp-row:has(> .sp-item[aria-selected="true"]) .sp-sub { color: color-mix(in srgb, var(--text) 72%, var(--muted)); }
+.sp-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--faint); }
+.sp-dot.running { background: var(--moss); } .sp-dot.paused { background: var(--sun); } .sp-dot.failed { background: var(--red); }
+.sp-acts { display: flex; align-items: center; gap: 2px; padding-inline-end: 6px; opacity: 0; transition: opacity .1s; flex: none; }
+.sp-row:hover .sp-acts, .sp-row:has(> .sp-item[aria-selected="true"]) .sp-acts, .sp-row:focus-within .sp-acts { opacity: 1; }
+.sp-act { width: 24px; height: 24px; display: grid; place-items: center; border: 0; border-radius: 5px; background: transparent; color: var(--muted); cursor: pointer; }
+.sp-act:hover { background: color-mix(in srgb, var(--text) 10%, transparent); color: var(--text); }
+.sp-act.danger:hover { color: var(--red-text); background: color-mix(in srgb, var(--red) 14%, transparent); }
+.sp-act svg { width: 13px; height: 13px; fill: currentColor; }
+.sp-pull { padding: 8px 10px; margin-bottom: 4px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); display: grid; gap: 6px; }
+.sp-pull.bad { border-color: color-mix(in srgb, var(--red) 45%, var(--line)); }
+.sp-pull.warn { border-color: color-mix(in srgb, var(--sun) 45%, var(--line)); }
+.sp-pull.off { opacity: .72; }
+.sp-pull-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.sp-pull-acts { display: flex; align-items: center; gap: 4px; margin-inline-start: auto; flex: none; }
+.sp-pull-body { min-width: 0; }
+
+.dr-pane { flex: 0 0 clamp(300px, var(--drawer-w, 52%), min(76%, calc(100% - 245px))); width: clamp(300px, var(--drawer-w, 52%), min(76%, calc(100% - 245px))); min-width: 300px; max-width: min(76%, calc(100% - 245px)); min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 14px 18px 20px; border-inline-start: 1px solid var(--line); background: var(--panel); position: relative; }
+.ws-split.mode-table .dr-pane { box-shadow: -8px 0 28px rgba(0, 0, 0, .24); animation: dr-slide-in .16s cubic-bezier(.2, .8, .2, 1); }
+html[dir="rtl"] .ws-split.mode-table .dr-pane { box-shadow: 8px 0 28px rgba(0, 0, 0, .24); animation-name: dr-slide-in-rtl; }
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) .ws-split.mode-table .dr-pane { box-shadow: -6px 0 24px rgba(15, 20, 25, .08); }
+  :root[dir="rtl"]:not([data-theme="dark"]) .ws-split.mode-table .dr-pane { box-shadow: 6px 0 24px rgba(15, 20, 25, .08); }
+}
+:root[data-theme="light"] .ws-split.mode-table .dr-pane { box-shadow: -6px 0 24px rgba(15, 20, 25, .08); }
+:root[dir="rtl"][data-theme="light"] .ws-split.mode-table .dr-pane { box-shadow: 6px 0 24px rgba(15, 20, 25, .08); }
+@keyframes dr-slide-in { from { opacity: 0; transform: translateX(18px); } to { opacity: 1; transform: translateX(0); } }
+@keyframes dr-slide-in-rtl { from { opacity: 0; transform: translateX(-18px); } to { opacity: 1; transform: translateX(0); } }
+@media (prefers-reduced-motion: reduce) { .ws-split.mode-table .dr-pane { animation: none; } }
+.ws-split.mode-table.has-drawer.dr-overlay > #content { min-width: 0; padding-inline-end: 0; }
+.ws-split.mode-table.has-drawer.dr-overlay > .ws-grip { display: none; }
+.ws-split.mode-table.has-drawer.dr-overlay > .dr-pane { position: absolute; inset-block: 0; inset-inline-end: 0; width: min(max(240px, var(--drawer-w, 460px)), 100%); min-width: 0; max-width: 100%; z-index: 6; }
+@media (max-width: 900px) {
+  .ws-split.mode-table.has-drawer > #content { min-width: 0; padding-inline-end: 0; }
+  .ws-split.mode-table.has-drawer > .ws-grip { display: none; }
+  .ws-split.mode-table.has-drawer > .dr-pane { position: absolute; inset-block: 0; inset-inline-end: 0; width: min(max(240px, var(--drawer-w, 460px)), 100%); min-width: 0; max-width: 100%; z-index: 6; }
+  .ws-split.mode-split > #content { flex: 0 0 clamp(170px, var(--split-left-w, 210px), 42%); width: clamp(170px, var(--split-left-w, 210px), 42%); min-width: 170px; max-width: 42%; }
+}
+.dr-pane:has(> #dbody > :is(.term, .console)) { display: flex; flex-direction: column; }
+.dr-pane > :not(#dbody) { flex-shrink: 0; }
+.dr-pane > #dbody:has(> :is(.term, .console)) { flex: 1; min-height: 200px; display: flex; flex-direction: column; }
+.dr-pane > #dbody > .logbar { flex-shrink: 0; }
+.dr-pane > #dbody > :is(.term, .console) { flex: 1; height: auto; min-height: 160px; }
+.dr-pane .scards { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
+.dr-pane .fileview.with-preview { grid-template-columns: minmax(0, 1fr); }
+.dr-pane .preview-pane .console { height: 240px; }
+
+.dr-win { margin-inline-start: auto; display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.dr-expand { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--raised); color: var(--muted); font: 500 var(--fs-small)/1 var(--ui-font); cursor: pointer; white-space: nowrap; }
+.dr-expand:hover { color: var(--text); border-color: var(--faint); }
+.dr-expand svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+.dr-close { width: 26px; height: 26px; display: grid; place-items: center; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; }
+.dr-close:hover { background: var(--raised); border-color: var(--line); color: var(--text); }
+.dr-close svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+.dr-back-chip { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--muted); font: 500 var(--fs-small)/1 var(--ui-font); cursor: pointer; white-space: nowrap; }
+.dr-back-chip:hover { color: var(--text); border-color: var(--faint); background: var(--raised); }
+.dr-back-chip svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+
+.dr-empty { height: 100%; display: grid; place-items: center; padding: 32px; text-align: center; color: var(--muted); }
+.dr-empty-in { display: grid; justify-items: center; gap: 8px; max-width: 260px; }
+.dr-empty-in svg { width: 34px; height: 34px; fill: var(--faint); opacity: .55; margin-bottom: 2px; }
+.dr-empty-in h3 { font-size: var(--fs-head); font-weight: 600; color: var(--muted); }
+.dr-empty-in p { font-size: var(--fs-small); color: var(--faint); line-height: 1.5; }
 </style>
 <style>/*XTERM_CSS*/</style>
 </head>
@@ -2992,7 +3094,7 @@ tr.usb-more > td { padding: 0; background: var(--panel); }
   <span class="drag"></span>
   <label class="gfind" id="gfind"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="7" cy="7" r="4.8"/><path d="M10.6 10.6L14 14"/></svg>
     <input id="gq" placeholder="Search containers, images…" data-i18n-ph="Search containers, images…" spellcheck="false" autocomplete="off" role="combobox" aria-controls="pal" aria-expanded="false" aria-label="Search Kiri" data-i18n-label="Search Kiri"><kbd id="gkbd">⌘K</kbd></label>
-  <button class="sb" id="strip-settings" aria-pressed="false" title="Settings" data-i18n-title="Settings" aria-label="Settings" data-i18n-label="Settings"><svg viewBox="0 0 256 256" data-ph="gear"></svg></button>
+  <button class="sb" id="strip-settings" aria-pressed="false" title="Settings" data-i18n-title="Settings" aria-label="Settings" data-i18n-label="Settings"><svg viewBox="0 0 256 256" data-ph="gear"></svg><span class="sb-dot" id="settings-dot" aria-hidden="true" hidden></span></button>
   <button class="tacct" id="tacct" aria-haspopup="dialog" aria-expanded="false" title="Sign in" data-i18n-title="Sign in" aria-label="Account" data-i18n-label="Account"><svg viewBox="0 0 256 256" data-ph="user"></svg></button>
 </header>
 
@@ -3007,7 +3109,6 @@ tr.usb-more > td { padding: 0; background: var(--panel); }
     <button data-view="networks"><svg class="i" viewBox="0 0 256 256" data-ph="network"></svg><span class="lbl" data-i18n="Networks">Networks</span><span class="count" id="n-networks">0</span></button>
     <button data-view="builds"><svg class="i" viewBox="0 0 256 256" data-ph="hammer"></svg><span class="lbl" data-i18n="Builds">Builds</span><span class="count" id="n-builds"></span></button>
   </nav>
-  <div class="forgeout" id="forgeout" role="note" hidden></div>
   <div class="navlabel" id="k8s-label">Kubernetes<button class="kwrench" id="k8s-settings" aria-label="Kubernetes settings" data-i18n-label="Kubernetes settings" title="Kubernetes settings" data-i18n-title="Kubernetes settings"><svg class="i" viewBox="0 0 256 256" data-ph="wrench"></svg></button><span class="kside" id="k8s-side"></span></div>
   <nav id="k8s-nav">
     <button data-view="pods"><svg class="i" viewBox="0 0 256 256" data-ph="pods"></svg><span class="lbl" data-i18n="Pods">Pods</span><span class="count" id="n-pods"></span></button>
@@ -3041,7 +3142,11 @@ tr.usb-more > td { padding: 0; background: var(--panel); }
     <div class="ltabs" id="ltabs" role="group" aria-label="Show" data-i18n-label="Show" hidden></div>
     <div class="hright" id="hright"></div>
   </div>
-  <div class="content" id="content"></div>
+  <div class="ws-split" id="ws-split">
+    <div class="content" id="content"></div>
+    <div class="ws-grip" id="ws-grip" role="separator" aria-orientation="vertical" tabindex="0" hidden></div>
+    <section class="dr-pane" id="dr-pane" aria-label="Details" data-i18n-label="Details" hidden></section>
+  </div>
   <div class="impstrip" id="impstrip" hidden></div>
 </main>
 
@@ -3691,6 +3796,7 @@ function relang() {
   // The state word and the button are the engine's, painted when it changes: paint them in the new language now.
   paintEngine();
   // Words set when their state last changed, not on render: the strip's buttons, the Kubernetes dot.
+  shNav();
   setRail(document.body.classList.contains("rail"));
   navButtons();
   k8sSide();
@@ -4053,11 +4159,11 @@ termEl.addEventListener("scroll", () => { if (ui.detail?.term) ui.detail.term.fo
 function scrollTermToPrompt() {
   if (ui.detail?.term) ui.detail.term.follow = true;
   termEl.scrollTop = termEl.scrollHeight;
-  const content = $("content"), form = termEl.querySelector("#term-form");
-  if (content && form && content.contains(form)) {
-    const cr = content.getBoundingClientRect(), fr = form.getBoundingClientRect();
-    if (fr.bottom > cr.bottom) content.scrollTop += fr.bottom - cr.bottom + 12;
-    else if (fr.top < cr.top) content.scrollTop -= cr.top - fr.top + 12;
+  const host = (ui.drawer && !ui.drawer.full) ? $("dr-pane") : $("content"), form = termEl.querySelector("#term-form");
+  if (host && form && host.contains(form)) {
+    const cr = host.getBoundingClientRect(), fr = form.getBoundingClientRect();
+    if (fr.bottom > cr.bottom) host.scrollTop += fr.bottom - cr.bottom + 12;
+    else if (fr.top < cr.top) host.scrollTop -= cr.top - fr.top + 12;
   }
 }
 const LOG_MAX = 5000;
@@ -4088,17 +4194,31 @@ function pruneTermHistories() {
     if (!keep.has(id)) termHistories.delete(id);
   }
 }
-function openDetail(id) {
+const DR_VIEWS = new Set(["containers", "images", "volumes", "networks", "pods", "services"]);
+const listMode = () => (prefs.listLayout === "split" ? "split" : "table");
+const layoutNew = () => prefsIn && !prefs.listLayoutSeen;
+const SVG_EXPAND = `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.5 2.5h4v4M13.5 2.5l-4.7 4.7M6.5 13.5h-4v-4M2.5 13.5l4.7-4.7"/></svg>`;
+const SVG_CLOSE = `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>`;
+const SVG_DRBACK = `<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="M9.5 2.5v11"/></svg>`;
+function drawerControls() {
+  const closeTitle = listMode() === "split" ? tr("Clear the selection (Esc)") : tr("Close");
+  return `<span class="dr-win"><button type="button" class="dr-expand" data-drexpand title="${tr("Open full page")}">${SVG_EXPAND}<span>${tr("Expand")}</span></button><button type="button" class="dr-close" data-drclose title="${closeTitle}" aria-label="${closeTitle}">${SVG_CLOSE}</button></span>`;
+}
+function openDetail(id, opts = {}) {
   const c = ui.containers.find((x) => x.Id === id);
   if (!c) return;
+  const wantFull = !(opts?.drawer && DR_VIEWS.has(ui.view));
+  if (!wantFull && ui.view === ctrHome(c) && !ui.drawer.full && ui.detail?.id === id) return;
   // From another section: go to its own first (a project's page under Compose stays, for Back and the breadcrumb).
   // Back then returns to where it was opened from, not to that section's list.
   if (ui.view !== ctrHome(c)) { const nav = navState(), was = nav.going; nav.going = true; try { show(ctrHome(c)); } finally { nav.going = was; } }
   closeDetail();
+  ui.drawer.full = !(opts?.drawer && DR_VIEWS.has(ui.view));
   const name = c.Names[0].replace(/^\//, "");
   let history = termHistories.get(id);
   if (!history) { history = []; termHistories.set(id, history); }
-  ui.detail = { id, name, tab: "overview", info: null, logsOn: false, follow: true, logNewest: false, logFilter: "", logLevel: "",
+  const req = (ui.inspectSeq = (ui.inspectSeq || 0) + 1);
+  ui.detail = { id, name, req, tab: "overview", info: null, logsOn: false, follow: true, logNewest: false, logFilter: "", logLevel: "",
                 term: { history, at: history.length, user: "", host: "", cwd: "", probed: false, follow: true }, files: { path: "/", entries: null, selected: null, preview: null } };
   logEl.textContent = ""; logEl._shown = 0;
   termEl.querySelector("#term-out").textContent = "";
@@ -4106,11 +4226,11 @@ function openDetail(id) {
   ui.partial = { false: "", true: "" }; ui.logN = 0;
   ui.detail.stats = [];
   statsEl.innerHTML = "";
-  send("inspect", { id });
+  send("inspect", { id, value: req });
   if (c.State === "running" && !(c.Ports || []).some((p) => p.PublicPort)) send("listening", { id });
   watchStats();
   render();
-  $("content").scrollTop = 0;
+  (ui.drawer.full ? $("content") : $("dr-pane")).scrollTop = 0;
 }
 
 /* Live stats run while Overview shows a running container. */
@@ -4189,10 +4309,14 @@ statsEl.addEventListener("mouseleave", () => { statsEl.querySelectorAll(".tip").
 
 function closeDetail() {
   ui.imgd = null;
+  ui.vold = null;
+  ui.netd = null;
   delete $("content").dataset.imgd;
+  delete $("dr-pane").dataset.imgd;
   if (ui.detail?.logsOn) send("logsstop");
   if (ui.detail?.statsOn) send("statsstop");
   ui.detail = null;
+  if (ui.drawer) ui.drawer.full = true;
 }
 
 function setTab(tab) {
@@ -4200,7 +4324,7 @@ function setTab(tab) {
   d.tab = tab;
   if (tab === "logs" && !d.logsOn) { d.logsOn = true; logEl.textContent = ""; logEl._shown = 0; ui.partial = { false: "", true: "" }; ui.logN = 0; send("logs", { id: d.id }); }
   if (tab === "files" && !d.files.entries) browse("/");
-  if (tab === "overview") send("inspect", { id: d.id });
+  if (tab === "overview") { d.req = (ui.inspectSeq = (ui.inspectSeq || 0) + 1); send("inspect", { id: d.id, value: d.req }); }
   watchStats();
   render();
   if (tab === "terminal") {
@@ -4554,7 +4678,7 @@ termEl.querySelector("#term-in").addEventListener("keydown", (ev) => {
   scrollTermToPrompt();
 });
 
-function renderDetail() {
+function renderDetail(content = $("content"), inDrawer = false) {
   const d = ui.detail;
   const c = ui.containers.find((x) => x.Id === d.id);
   if (!c) { closeDetail(); return render(); }
@@ -4565,9 +4689,11 @@ function renderDetail() {
   const reachable = domain && c.Ports?.length;
   // The title row becomes the breadcrumb: Containers › name; a project's, Compose › project › name.
   const pe = esc(project || ""), sep = '<span aria-hidden="true">›</span>';
-  setHTML($("title"), project ? `<span class="crumb"><button data-cmpback>Compose</button>${sep}<button data-cdproj="${pe}" title="${pe}">${pe}</button>${sep}<span title="${esc(d.name)}">${esc(d.name)}</span></span>`
-    : `<span class="crumb"><button data-back>${tr("Containers")}</button>${sep}<span>${esc(d.name)}</span></span>`);
-  $("subtitle").textContent = "";
+  if (!inDrawer) {
+    setHTML($("title"), project ? `<span class="crumb"><button data-cmpback>Compose</button>${sep}<button data-cdproj="${pe}" title="${pe}">${pe}</button>${sep}<span title="${esc(d.name)}">${esc(d.name)}</span></span>`
+      : `<span class="crumb"><button data-back>${tr("Containers")}</button>${sep}<span>${esc(d.name)}</span></span>`);
+    $("subtitle").textContent = "";
+  }
   const tabs = DTABS.map(([id, label]) => `<button data-dtab="${id}" aria-current="${d.tab === id}">${tr(label)}</button>`).join("");
   // The name and its state on top; under it, what it's made of, labelled: Image, ID, Compose.
   const id = String(c.ImageID || "").startsWith("sha256:") ? c.ImageID : "";
@@ -4580,6 +4706,7 @@ function renderDetail() {
       ${statusPill(c)}
       ${reachable ? localChip(domain) + copyBtn(domain, tr("address")) : ""}
       ${shareChip(d.name)}
+      ${inDrawer ? drawerControls() : ""}
       <dl class="dfacts">${facts.map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join("")}</dl>
     </div>
     <div class="dtabs" role="tablist">${tabs}<span class="spacer"></span><span class="dacts">
@@ -4593,7 +4720,6 @@ function renderDetail() {
     ${c.State === "exited" && c.KiriOOMKilled ? oomLine(tr("Stopped: out of memory"), c.KiriFinishedAt ? tr("{time} ago, when the VM's {mem} ran out.", { time: since(c.KiriFinishedAt), mem: memText(ui.mem?.ceiling || 0) }) : tr("when the VM's {mem} ran out.", { mem: memText(ui.mem?.ceiling || 0) }),
       btn(tr("Start again"), `data-c="start" data-id="${esc(c.Id)}"`) + btn(tr("More memory"), "data-memmore")) : ""}
     ${fixPanel(c)}`;
-  const content = $("content");
   let body = $("dbody");
   if (body?.parentNode === content && body.dataset.cid === c.Id) {
     if (heading !== body._head) { morphBefore(content, body, heading); body._head = heading; }
@@ -6038,27 +6164,57 @@ function renderSettings() {
         `<option value="${esc(f)}"${f === current ? " selected" : ""}>${f !== system ? esc(f) : f === "System" ? tr("System|font") : tr("System Mono|font")}</option>`).join("") };
       return optsMemo[system].html;
     };
-    /* A tiny window in each theme's colours, for the Theme choice. */
-    const mini = (dark) => {
-      const c = dark ? { bg: "#0F1419", side: "#121920", line: "#2A313A", bar: "#66707C", text: "#98A1AC" } : { bg: "#FFFFFF", side: "#EDF0F5", line: "#DDE3EB", bar: "#8A929C", text: "#5E6773" };
+    const layoutMini = (split, dark) => {
+      const c = dark ? { bg: "#0F1419", side: "#121920", panel: "#171D24", line: "#2A313A", bar: "#66707C", text: "#98A1AC" } : { bg: "#FFFFFF", side: "#EDF0F5", panel: "#F8FAFC", line: "#DDE3EB", bar: "#8A929C", text: "#5E6773" };
       const accent = (ACCENTS.find(([id]) => id === prefs.accent) || ACCENTS[0])[2];
-      const rows = [0, 1, 2, 3].map((i) => `<rect x="46" y="${22 + i * 11}" width="${[40, 32, 44, 30][i]}" height="3" rx="1.5" fill="${i === 1 ? accent : c.text}"/><rect x="${96}" y="${22 + i * 11}" width="${[18, 24, 14, 20][i]}" height="3" rx="1.5" fill="${["#3FB68B", "#3FB68B", "#FFC23D", "#3FB68B"][i]}"/>`).join("");
+      if (!split) {
+        const rows = [0, 1, 2, 3].map((i) => {
+          const y = 24 + i * 11, sel = i === 1, dot = i === 3 ? c.bar : "#3FB68B", w = [22, 18, 25, 19][i];
+          return `${sel ? `<rect x="34" y="${y - 3}" width="92" height="10" rx="2" fill="${accent}" fill-opacity=".14"/>` : ""}
+            <rect x="37" y="${y + 0.5}" width="${w}" height="2.8" rx="1.4" fill="${sel ? accent : c.text}"/>
+            <circle cx="72" cy="${y + 2}" r="1.6" fill="${dot}"/><rect x="76" y="${y + 0.7}" width="13" height="2.4" rx="1.2" fill="${c.bar}"/>
+            <rect x="95" y="${y + 0.7}" width="14" height="2.4" rx="1.2" fill="${i === 3 ? c.line : accent}" fill-opacity="${i === 3 ? 1 : 0.7}"/>
+            <rect x="115" y="${y + 0.7}" width="8" height="2.4" rx="1.2" fill="${c.bar}"/>
+            ${i < 3 ? `<line x1="35" y1="${y + 7.5}" x2="125" y2="${y + 7.5}" stroke="${c.line}" stroke-width=".7"/>` : ""}`;
+        }).join("");
+        return `<svg viewBox="0 0 132 74" aria-hidden="true"><rect x=".5" y=".5" width="131" height="73" rx="6" fill="${c.bg}" stroke="${c.line}"/>
+          <path d="M6.5 .5h24v73h-24a6 6 0 0 1-6-6v-61a6 6 0 0 1 6-6z" fill="${c.side}"/>
+          <circle cx="7" cy="7" r="1.5" fill="${c.bar}"/><circle cx="12" cy="7" r="1.5" fill="${c.bar}"/><circle cx="17" cy="7" r="1.5" fill="${c.bar}"/>
+          <rect x="6" y="18" width="16" height="3" rx="1.5" fill="${accent}"/><rect x="6" y="26" width="14" height="3" rx="1.5" fill="${c.bar}"/><rect x="6" y="34" width="17" height="3" rx="1.5" fill="${c.bar}"/>
+          <rect x="37" y="12" width="14" height="2" rx="1" fill="${c.bar}" opacity=".75"/><rect x="71" y="12" width="12" height="2" rx="1" fill="${c.bar}" opacity=".75"/>
+          <rect x="95" y="12" width="12" height="2" rx="1" fill="${c.bar}" opacity=".75"/><rect x="115" y="12" width="8" height="2" rx="1" fill="${c.bar}" opacity=".75"/>
+          <line x1="35" y1="17.5" x2="125" y2="17.5" stroke="${c.line}" stroke-width=".9"/>${rows}</svg>`;
+      }
       return `<svg viewBox="0 0 132 74" aria-hidden="true"><rect x=".5" y=".5" width="131" height="73" rx="6" fill="${c.bg}" stroke="${c.line}"/>
-        <path d="M6.5 .5h32v73h-32a6 6 0 0 1-6-6v-61a6 6 0 0 1 6-6z" fill="${c.side}"/>${[0, 1, 2].map((i) => `<circle cx="${7 + i * 5}" cy="7" r="1.6" fill="${c.bar}"/>`).join("")}
-        ${[0, 1, 2, 3].map((i) => `<rect x="7" y="${18 + i * 9}" width="${[22, 18, 24, 16][i]}" height="3" rx="1.5" fill="${i === 0 ? accent : c.bar}"/>`).join("")}
-        <rect x="44" y="30.5" width="84" height="9" rx="2" fill="${accent}" fill-opacity=".14"/>${rows}<rect x="106" y="62" width="20" height="6" rx="2" fill="${accent}"/></svg>`;
+        <path d="M6.5 .5h24v73h-24a6 6 0 0 1-6-6v-61a6 6 0 0 1 6-6z" fill="${c.side}"/>
+        <circle cx="7" cy="7" r="1.5" fill="${c.bar}"/><circle cx="12" cy="7" r="1.5" fill="${c.bar}"/><circle cx="17" cy="7" r="1.5" fill="${c.bar}"/>
+        <rect x="6" y="18" width="16" height="3" rx="1.5" fill="${accent}"/><rect x="6" y="26" width="14" height="3" rx="1.5" fill="${c.bar}"/><rect x="6" y="34" width="17" height="3" rx="1.5" fill="${c.bar}"/>
+        <rect x="31" y=".5" width="32" height="73" fill="${c.panel}"/><line x1="63" y1=".5" x2="63" y2="73.5" stroke="${c.line}"/>
+        <rect x="34" y="12" width="26" height="11" rx="3" fill="${accent}" fill-opacity=".22" stroke="${accent}" stroke-opacity=".5"/>
+        <rect x="37" y="16" width="17" height="2.5" rx="1" fill="${accent}"/><rect x="37" y="29" width="19" height="2.5" rx="1" fill="${c.text}"/>
+        <rect x="37" y="39" width="15" height="2.5" rx="1" fill="${c.text}"/><rect x="37" y="49" width="20" height="2.5" rx="1" fill="${c.text}"/>
+        <rect x="70" y="12" width="24" height="4" rx="1.5" fill="${c.text}"/>
+        <rect x="70" y="22" width="54" height="18" rx="3" fill="${c.panel}" stroke="${c.line}"/><rect x="70" y="45" width="54" height="18" rx="3" fill="${c.panel}" stroke="${c.line}"/></svg>`;
     };
-    const inUse = darkNow();
+    const inUse = darkNow(), isSplit = listMode() === "split", showNew = !!ui.layoutHighlight;
     const fontPx = Math.max(FONT_FS.min, Math.min(FONT_FS.max, Math.round(Number(prefs.fontSize) || FONT_FS.def)));
     const curScale = SIZES.reduce((best, z) => (Math.abs(z - (prefs.scale || 1)) < Math.abs(best - (prefs.scale || 1)) ? z : best), 1);
     const logPx = Math.max(LOG_FS.min, Math.min(LOG_FS.max, Math.round(Number(prefs.logSize) || LOG_FS.def)));
     const pxOpts = (min, max, cur, def) => Array.from({ length: max - min + 1 }, (_, i) => min + i)
       .map((n) => `<option value="${n}"${n === cur ? " selected" : ""}${n === def ? ' data-def="1"' : ""}>${n}px</option>`).join("");
     const zoomOpts = SIZES.map((z) => `<option value="${z}"${z === curScale ? " selected" : ""}${z === 1 ? ' data-def="1"' : ""}>${Math.round(z * 100)}%</option>`).join("");
+    const extArr = `<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M4.5 2.5h5v5M9.5 2.5l-6 6"/></svg>`;
     return `<div class="pane"><h3>${tr("Appearance")}</h3>
+    <div class="layout-block${showNew ? " highlight-once" : ""}">
+      <div class="pref"><span class="t">${tr("List layout")}${showNew ? `<span class="new-pill">${tr("New")}</span>` : ""}</span><span class="d">${tr("Choose a table that opens a side drawer on click, or a persistent Split view.")}</span>
+        <div class="seg" role="group" aria-label="${tr("List layout")}">${[["table", tr("Table")], ["split", tr("Split")]].map(([v, l]) => `<button data-layout-pick="${v}" aria-pressed="${listMode() === v}">${l}</button>`).join("")}</div></div>
+      <div class="themes">
+        <div class="lcard${!isSplit ? " on" : ""}"><button type="button" class="lcard-hit" data-layout-pick="table" aria-pressed="${!isSplit}">${layoutMini(false, inUse)}<span>${tr("Table")}${!isSplit ? ` <em>${tr("In use")}</em>` : ""}<small>${tr("Drawer opens on row click")}</small></span></button></div>
+        <div class="lcard${isSplit ? " on" : ""}"><button type="button" class="lcard-hit" data-layout-pick="split" aria-pressed="${isSplit}">${layoutMini(true, inUse)}<span>${tr("Split")}${isSplit ? ` <em>${tr("In use")}</em>` : ""}<small>${tr("List and details side by side")}</small></span></button><button type="button" class="ext-credit" data-open-site="https://orbstack.dev" title="https://orbstack.dev">${tr("Inspired by {name}", { name: "OrbStack" })}${extArr}</button></div>
+      </div>
+    </div>
     <div class="pref"><span class="t">${tr("Theme")}</span><span class="d">${tr("Follow {os}, or always use the dark or light theme.", { os: OS })}</span>
       <div class="seg" role="group" aria-label="${tr("Theme")}">${[["system", tr("System")], ["dark", tr("Dark")], ["light", tr("Light")]].map(([v, l]) => `<button data-theme-pick="${v}" aria-pressed="${prefs.theme === v}">${l}</button>`).join("")}</div></div>
-    <div class="themes">${[[false, tr("Light")], [true, tr("Dark")]].map(([dark, l]) => `<button class="tcard" data-theme-pick="${dark ? "dark" : "light"}" aria-pressed="${inUse === dark}">${mini(dark)}<span>${l}${inUse === dark ? ` <em>${tr("In use")}</em>` : ""}</span></button>`).join("")}</div>
     <div class="pref"><span class="t">${tr("Accent")}</span><span class="d">${tr("Selection, focus rings and primary buttons.")}</span>
       <div class="swatches" role="radiogroup" aria-label="${tr("Accent")}">${ACCENTS.map(([id, l, hex]) => `<button role="radio" aria-checked="${prefs.accent === id}" aria-label="${tr(l)}" title="${tr(l)}" data-accent="${id}" style="--sw:${hex}"></button>`).join("")}</div></div>
     <div class="pref"><span class="t">${tr("Interface font")}</span><span class="d">${tr("Tables, the sidebar and headings.")}</span>
@@ -6317,8 +6473,16 @@ function renderSettings() {
       <p class="muted">${tr("{cmd} shows the same report in a terminal. Changes apply at once; running containers keep the GPU they started with.", { cmd: mono("kiri gpu status") })}</p>
     </div>`;
   };
+  if (curTab === "appearance" && layoutNew()) {
+    ui.layoutHighlight = true;
+    prefs.listLayoutSeen = true;
+    send("setpref", { name: "listLayoutSeen", value: true });
+    $("settings-dot").hidden = true;
+  } else if (curTab !== "appearance") {
+    ui.layoutHighlight = false;
+  }
   const body = curTab === "diagnostics" ? diagPane() : curTab === "about" ? aboutPane() : curTab === "domains" ? domainsPane() : curTab === "resources" ? `<div class="panes">${enginePane()}${resourcesPane()}${wslPane()}</div>` : curTab === "gpu" ? gpuPane() : curTab === "storage" ? storagePane() : curTab === "network" ? networkPane() : curTab === "builds" ? buildsPane() : curTab === "registries" ? `<div class="panes">${loginsOn() ? registriesPane() : ""}${regListPane("insecure")}${regListPane("mirrors")}</div>` : curTab === "kubernetes" ? kubernetesPane() : curTab === "import" ? importPane() : curTab === "appearance" ? appearancePane() : generalPane();
-  const html = `<div class="settings"><div class="tabs">${tab("general", "sliders", tr("General"))}${tab("appearance", "textaa", tr("Appearance"))}${tab("resources", "stack", tr("Resources"))}${tab("gpu", "circuitry", `GPU<span class="tag beta">${tr("Beta")}</span>`)}${tab("storage", "harddrive", tr("Storage"))}${tab("network", "globe", tr("Network"))}${tab("builds", "hammer", tr("Builds"))}${tab("registries", "lock", tr("Registries"))}${tab("kubernetes", "pods", "Kubernetes")}${tab("import", "stack", tr("Import"))}${tab("domains", "network", tr("Domains"))}${tab("diagnostics", "bug", tr("Diagnostics"))}${tab("about", "info", tr("About"))}</div>
+  const html = `<div class="settings"><div class="tabs">${tab("general", "sliders", tr("General"))}${tab("appearance", "textaa", `${tr("Appearance")}${layoutNew() ? `<span class="new-pill">${tr("New")}</span>` : ""}`)}${tab("resources", "stack", tr("Resources"))}${tab("gpu", "circuitry", `GPU<span class="tag beta">${tr("Beta")}</span>`)}${tab("storage", "harddrive", tr("Storage"))}${tab("network", "globe", tr("Network"))}${tab("builds", "hammer", tr("Builds"))}${tab("registries", "lock", tr("Registries"))}${tab("kubernetes", "pods", "Kubernetes")}${tab("import", "stack", tr("Import"))}${tab("domains", "network", tr("Domains"))}${tab("diagnostics", "bug", tr("Diagnostics"))}${tab("about", "info", tr("About"))}</div>
     <div class="settings-body">${body}</div></div>`;
   // The container lists arrive every few seconds; rebuilding an unchanged page
   // closes an open menu. The font menus list names in the interface font: an
@@ -6417,6 +6581,7 @@ function splitPluginCtrs(fresh) {
 }
 function show(view) {
   closeDetail();
+  closePod();
   // Coming back to Images, every Run button is play again.
   if (view !== ui.view) ui.launched.clear();
   needClose();
@@ -8262,34 +8427,42 @@ function renderImages() {
 }
 
 // An image's page: Images › name, with its layers and settings read from Kiri's store.
-function openImage(name) {
+function openImage(name, opts = {}) {
+  const wantFull = !(opts?.drawer && ui.view === "images");
+  if (!wantFull && !ui.drawer.full && ui.imgd?.name === name) return;
+  ui.vold = null; ui.netd = null;
+  ui.drawer.full = wantFull;
   ui.imgd = { name, layers: null };
   send("imagelayers", { name });
   render();
+  (ui.drawer.full ? $("content") : $("dr-pane")).scrollTop = 0;
 }
 
-function renderImageDetail() {
+function renderImageDetail(c = $("content"), inDrawer = false) {
   const d = ui.imgd;
   const i = ui.images.find((x) => imgKey(x) === d.name || x.Id === d.name);
   if (!i) { ui.imgd = null; return render(); }
   // An image with no name goes by its ID's first 12, set as an ID (not as a bold name), the whole one on hover.
   const bare = untagged(i), idName = `<span class="idname sel">${esc(short(i.Id))}</span>`;
-  setHTML($("title"), `<span class="crumb"><button data-back>${tr("Images")}</button><span aria-hidden="true">›</span><span title="${esc(bare ? i.Id : d.name)}">${bare ? idName : refHtml(d.name)}</span></span>`);
-  $("subtitle").textContent = "";
-  const users = usersOf(i), c = $("content");
+  if (!inDrawer) {
+    setHTML($("title"), `<span class="crumb"><button data-back>${tr("Images")}</button><span aria-hidden="true">›</span><span title="${esc(bare ? i.Id : d.name)}">${bare ? idName : refHtml(d.name)}</span></span>`);
+    $("subtitle").textContent = "";
+  }
+  const users = usersOf(i);
   const made = i.Created > 0 ? ` · ${tr("made {ago}", { ago: ago(i.Created) })}` : "";
   const html = `<div class="dhead">
       ${tile(i.icon)}
       <div class="who">${bare ? `<b title="${esc(i.Id)}">${idName}${copyBtn(i.Id, tr("image ID"))}</b>` : `<b title="${esc(d.name)}">${refHtml(d.name, true)}</b>`}<span class="muted">${bare ? tr("untagged") : `${rlm()}<span class="mono sel">${esc(short(i.Id))}</span>${copyBtn(i.Id, tr("image ID"))}`} · ${size(i.Size)}${made}${users.length ? ` · <span title="${esc(users.map(cname).join(", "))}">${tr("used by {names}", { names: `${users.slice(0, 2).map((u) => esc(cname(u))).join(", ")}${users.length > 2 ? ` ${tr("+{n} more", { n: users.length - 2 })}` : ""}` })}</span>` : ""}</span></div>
       <span class="spacer"></span>
-      <div class="acts-row">${runBtn(d.name, false)}${lbtn("pull", tr("Pull"), `data-pull="${esc(d.name)}" ${pulling(d.name) || bare ? "disabled" : ""}`)}${lbtn("trash", tr("Remove"), `data-rmi="${esc(d.name)}"`, "danger")}</div>
+      ${inDrawer ? drawerControls() : `<div class="acts-row">${runBtn(d.name, false)}${lbtn("pull", tr("Pull"), `data-pull="${esc(d.name)}" ${pulling(d.name) || bare ? "disabled" : ""}`)}${lbtn("trash", tr("Remove"), `data-rmi="${esc(d.name)}"`, "danger")}</div>`}
     </div>
     <div class="bl-tabs" role="tablist">
       <button role="tab" data-imgtab="layers" aria-selected="${d.tab !== "security"}">${tr("Layers")}</button>
       <button role="tab" data-imgtab="security" aria-selected="${d.tab === "security"}">${tr("Security")}</button>
+      ${inDrawer ? `<span class="spacer"></span><div class="acts-row">${runBtn(d.name, false)}${lbtn("pull", tr("Pull"), `data-pull="${esc(d.name)}" ${pulling(d.name) || bare ? "disabled" : ""}`)}${lbtn("trash", tr("Remove"), `data-rmi="${esc(d.name)}"`, "danger")}</div>` : ""}
     </div>
     ${d.tab === "security" ? scanView(i, { own: tr("this image") }) : layersView(d.layers, null, { own: tr("Added in this image"), base: tr("From its base image"), id: i.Id })}`;
-  const imgdKey = `${d.name}|${d.tab || "layers"}|${ui.scanf.sev}|${ui.scanf.fix ? 1 : 0}|${ui.scanf.own ? 1 : 0}|${ui.scans.get(i.Id)?.open ?? ""}`;
+  const imgdKey = `${d.name}|${d.tab || "layers"}|${inDrawer ? 1 : 0}|${ui.scanf.sev}|${ui.scanf.fix ? 1 : 0}|${ui.scanf.own ? 1 : 0}|${ui.scans.get(i.Id)?.open ?? ""}`;
   if (c.dataset.imgd === imgdKey && c.firstElementChild?.classList.contains("dhead")) {
     if (html === c._imgdHtml || hasSelectionIn(c)) return;
     const cTop = c.scrollTop, sct = c.querySelector(".sc-table"), sTop = sct?.scrollTop || 0, sLeft = sct?.scrollLeft || 0;
@@ -8342,13 +8515,62 @@ function renderVolumes() {
   if (!kept("volumes").length) return renderEmpty("volumes");
   if (!items.length) return noMatch();
   const lit = { n: 0 };
-  table([[tr("Name"), "", "name"], [tr("Driver"), "", "driver"], [tr("Used by"), "", "used"], [tr("Size"), "r", "size"], [tr("Created"), "", "created"]], items.map((v) => `<tr class="row${chosen("volumes", v)}" data-key="${esc(v.Name)}"${pickAt("volumes", v)}>
+  table([[tr("Name"), "", "name"], [tr("Driver"), "", "driver"], [tr("Used by"), "", "used"], [tr("Size"), "r", "size"], [tr("Created"), "", "created"]], items.map((v) => `<tr class="row${chosen("volumes", v)}" data-rowopen="vol" data-key="${esc(v.Name)}"${pickAt("volumes", v)}>
     ${pickCell("volumes", v)}<td><div class="name">${tile(null, "database")}<span class="${v.Name.length > 40 ? "mono" : ""}">${esc(v.Name.length > 40 ? short(v.Name) : v.Name)}</span></div></td>
     <td class="muted">${esc(v.Driver)}</td>
     ${usedByCell(volumeUsers(v), lit, "", true)}
     ${volumeSizeCell(v)}
     <td class="muted" title="${v.CreatedAt ? esc(ago(Date.parse(v.CreatedAt) / 1000)) : ""}">${v.CreatedAt ? shortAgo(Date.parse(v.CreatedAt) / 1000) : ""}</td>
     <td class="actions"><div class="acts-row">${ibtn("trash", tr("Remove"), `data-rmvol="${esc(v.Name)}"`, "danger")}</div></td></tr>`), "volumes");
+}
+
+function openVolume(name, opts = {}) {
+  const wantFull = !(opts?.drawer && ui.view === "volumes");
+  if (!wantFull && !ui.drawer.full && ui.vold?.name === name) return;
+  ui.imgd = null; ui.netd = null;
+  ui.drawer.full = wantFull;
+  ui.vold = { name };
+  render();
+  (ui.drawer.full ? $("content") : $("dr-pane")).scrollTop = 0;
+}
+
+function renderVolumeDetail(c = $("content"), inDrawer = false) {
+  const d = ui.vold;
+  const v = ui.volumes.find((x) => x.Name === d?.name);
+  if (!v) { ui.vold = null; return render(); }
+  if (!inDrawer) {
+    setHTML($("title"), `<span class="crumb"><button data-back>${tr("Volumes")}</button><span aria-hidden="true">›</span><span>${esc(v.Name)}</span></span>`);
+    $("subtitle").textContent = "";
+  }
+  const s = volumeSizeOf(v), users = volumeUsers(v), labels = Object.entries(v.Labels || {});
+  const row = (k, val) => (val ? `<dt>${k}</dt><dd>${val}</dd>` : "");
+  const html = `<div class="dhead">
+      ${tile(null, "database")}
+      <div class="who"><b>${esc(v.Name)}</b><span class="muted">${esc(v.Driver || "local")}${typeof s === "number" && Number.isFinite(s) && s >= 0 ? ` · ${size(s)}` : ""}</span></div>
+      ${inDrawer ? drawerControls() : ""}
+    </div>
+    <div class="dtabs" role="tablist"><button aria-current="true">${tr("Info")}</button><span class="spacer"></span><span class="dacts">${lbtn("trash", tr("Remove"), `data-rmvol="${esc(v.Name)}"`, "danger")}</span></div>
+    <dl class="kv">
+      ${row(tr("Name"), `<span class="mono sel">${esc(v.Name)}</span>${copyBtn(v.Name, tr("Name"))}`)}
+      ${row(tr("Driver"), esc(v.Driver || "local"))}
+      ${row(tr("Scope"), v.Scope && esc(v.Scope))}
+      ${row(tr("Size"), typeof s === "number" && Number.isFinite(s) && s >= 0 ? esc(size(s)) : "")}
+      ${row(tr("Mountpoint"), v.Mountpoint && `<span class="mono sel">${esc(v.Mountpoint)}</span>`)}
+      ${row(tr("Created"), v.CreatedAt ? esc(new Date(v.CreatedAt).toLocaleString()) : "")}
+    </dl>
+    <h4 class="ksec">${tr("Used by")}</h4>
+    ${users.length ? `<table class="ktable"><thead><tr><th>${tr("Name")}</th><th>${tr("Mounts")}</th><th>${tr("Status")}</th></tr></thead><tbody>
+      ${users.map((u) => { const m = (u.Mounts || []).find((x) => x.Type === "volume" && x.Name === v.Name); return `<tr data-jumpctr="${esc(u.Id)}"><td><span class="link">${esc(cname(u))}</span></td><td class="mono muted">${esc(m?.Destination || "-")}</td><td>${statusPill(u)}</td></tr>`; }).join("")}
+    </tbody></table>` : `<p class="muted">${tr("None")}</p>`}
+    <h4 class="ksec">${tr("Labels")}</h4>
+    ${labels.length ? `<table class="ktable"><thead><tr><th>${tr("Key")}</th><th>${tr("Value")}</th></tr></thead><tbody>
+      ${labels.map(([k, val]) => `<tr><td class="mono">${esc(k)}</td><td class="mono muted">${esc(val)}</td></tr>`).join("")}
+    </tbody></table>` : `<p class="muted">${tr("None")}</p>`}`;
+  if (c._vnHtml === html && c.firstElementChild?.classList.contains("dhead")) return;
+  const top = c.scrollTop;
+  c.innerHTML = html;
+  c._vnHtml = html;
+  c.scrollTop = top;
 }
 
 /* USB: the computer's USB devices, and which are in Kiri. On a Mac a device is
@@ -8504,13 +8726,69 @@ function renderNetworks() {
   if (!kept("networks").length) return renderEmpty("networks");
   if (!items.length) return noMatch();
   const lit = { n: 0 };
-  table([[tr("Name")], [tr("Driver")], [tr("Used by")], [tr("Subnet")], [tr("Created")]], items.map((n) => `<tr class="row${chosen("networks", n)}" data-key="${esc(n.Id)}"${pickAt("networks", n)}>
+  table([[tr("Name")], [tr("Driver")], [tr("Used by")], [tr("Subnet"), "col-subnet"], [tr("Created")]], items.map((n) => `<tr class="row${chosen("networks", n)}" data-rowopen="net" data-key="${esc(n.Id)}"${pickAt("networks", n)}>
     ${pickCell("networks", n)}<td><div class="name">${tile(null, "network")}${esc(n.Name)}</div></td>
     <td class="muted">${esc(n.Driver)}</td>
     ${usedByCell(networkUsers(n), lit, "", true)}
     <td class="mono muted">${esc(n.IPAM?.Config?.[0]?.Subnet || "—")}</td>
     <td class="muted" title="${n.Created && !n.Created.startsWith("1970") ? esc(ago(Date.parse(n.Created) / 1000)) : ""}">${n.Created && !n.Created.startsWith("1970") ? shortAgo(Date.parse(n.Created) / 1000) : ""}</td>
     <td class="actions"><div class="acts-row">${BUILTIN_NETS.has(n.Name) ? "" : ibtn("trash", tr("Remove"), `data-rmnet="${esc(n.Id)}"`, "danger")}</div></td></tr>`), "networks");
+}
+
+function openNetwork(id, opts = {}) {
+  const wantFull = !(opts?.drawer && ui.view === "networks");
+  if (!wantFull && !ui.drawer.full && ui.netd?.id === id) return;
+  ui.imgd = null; ui.vold = null;
+  ui.drawer.full = wantFull;
+  ui.netd = { id, tab: "info" };
+  render();
+  (ui.drawer.full ? $("content") : $("dr-pane")).scrollTop = 0;
+}
+
+function renderNetworkDetail(c = $("content"), inDrawer = false) {
+  const d = ui.netd;
+  const n = ui.networks.find((x) => x.Id === d?.id || x.Name === d?.id);
+  if (!n) { ui.netd = null; return render(); }
+  if (!inDrawer) {
+    setHTML($("title"), `<span class="crumb"><button data-back>${tr("Networks")}</button><span aria-hidden="true">›</span><span>${esc(n.Name)}</span></span>`);
+    $("subtitle").textContent = "";
+  }
+  const ipam = n.IPAM?.Config?.[0] || {}, users = networkUsers(n), labels = Object.entries(n.Labels || {});
+  const row = (k, val) => (val ? `<dt>${k}</dt><dd>${val}</dd>` : "");
+  const epOf = (u) => Object.entries(u.NetworkSettings?.Networks || {}).find(([k, ep]) => k === n.Name || k === n.Id || (n.Id && ep?.NetworkID === n.Id))?.[1] || {};
+  const tabs = [["info", tr("Info")], ["containers", `${tr("Containers")} <span class="muted">${users.length}</span>`]]
+    .map(([id, lbl]) => `<button data-nettab="${id}" aria-current="${(d.tab || "info") === id}">${lbl}</button>`).join("");
+  const body = d.tab === "containers"
+    ? (users.length ? `<table class="ktable"><thead><tr><th>${tr("Name")}</th><th>IP</th><th>${tr("Status")}</th></tr></thead><tbody>
+        ${users.map((u) => { const ep = epOf(u); return `<tr data-jumpctr="${esc(u.Id)}"><td><span class="link">${esc(cname(u))}</span></td><td class="mono muted">${esc(ep.IPAddress || "-")}</td><td>${statusPill(u)}</td></tr>`; }).join("")}
+      </tbody></table>` : `<p class="muted">${tr("None")}</p>`)
+    : `<dl class="kv">
+        ${row(tr("Name"), esc(n.Name))}
+        ${row(tr("ID"), `<span class="mono sel">${esc(n.Id.slice(0, 12))}</span>${copyBtn(n.Id, tr("ID"))}`)}
+        ${row(tr("Driver"), esc(n.Driver || "bridge"))}
+        ${row(tr("Scope"), n.Scope && esc(n.Scope))}
+        ${row(tr("Subnet"), ipam.Subnet && `<span class="mono">${esc(ipam.Subnet)}</span>`)}
+        ${row(tr("Gateway"), ipam.Gateway && `<span class="mono">${esc(ipam.Gateway)}</span>`)}
+        ${row(tr("Internal"), n.Internal ? tr("On") : tr("Off"))}
+        ${row("IPv6", n.EnableIPv6 ? tr("On") : tr("Off"))}
+        ${row(tr("Created"), n.Created && !n.Created.startsWith("1970") ? esc(new Date(n.Created).toLocaleString()) : "")}
+      </dl>
+      <h4 class="ksec">${tr("Labels")}</h4>
+      ${labels.length ? `<table class="ktable"><thead><tr><th>${tr("Key")}</th><th>${tr("Value")}</th></tr></thead><tbody>
+        ${labels.map(([k, val]) => `<tr><td class="mono">${esc(k)}</td><td class="mono muted">${esc(val)}</td></tr>`).join("")}
+      </tbody></table>` : `<p class="muted">${tr("None")}</p>`}`;
+  const html = `<div class="dhead">
+      ${tile(null, "network")}
+      <div class="who"><b>${esc(n.Name)}</b><span class="muted">${esc(n.Driver || "bridge")}${ipam.Subnet ? ` · ${esc(ipam.Subnet)}` : ""}</span></div>
+      ${inDrawer ? drawerControls() : ""}
+    </div>
+    <div class="dtabs" role="tablist">${tabs}<span class="spacer"></span><span class="dacts">${BUILTIN_NETS.has(n.Name) ? "" : lbtn("trash", tr("Remove"), `data-rmnet="${esc(n.Id)}"`, "danger")}</span></div>
+    ${body}`;
+  if (c._vnHtml === html && c.firstElementChild?.classList.contains("dhead")) return;
+  const top = c.scrollTop;
+  c.innerHTML = html;
+  c._vnHtml = html;
+  c.scrollTop = top;
 }
 
 /* Builds: BuildKit's history of docker builds (Mac). The list on the left, newest
@@ -9595,11 +9873,16 @@ function render() {
   renderStatus();
   renderImportStrip();
   navNote();
-  renderForgeOut();
   const v = ui.view;
   if ($("content").dataset.hold && ($("content").dataset.hold !== v || ui.detail || k8s.detail || k8s.svc)) dropHold();
   document.querySelectorAll("nav button").forEach((b) => (b.dataset.view === v ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current")));
-  $("strip-settings")?.setAttribute("aria-pressed", String(v === "settings"));
+  const sbtn = $("strip-settings");
+  if (sbtn) {
+    sbtn.setAttribute("aria-pressed", String(v === "settings"));
+    sbtn.setAttribute("aria-label", layoutNew() ? `${tr("Settings")} (${tr("New")})` : tr("Settings"));
+  }
+  const sdot = $("settings-dot"); if (sdot) sdot.hidden = !layoutNew();
+  if (v !== "settings") ui.layoutHighlight = false;
   // Always through setHTML: a title written another way leaves its cache stale at the next refresh.
   setHTML($("title"), v === "usb" ? esc(tr("USB")) : v === "compose" ? "Compose" : esc(tr(v[0].toUpperCase() + v.slice(1))));
   /* i18n */ void [tr("docker flag"), tr("Containers"), tr("Images"), tr("Volumes"), tr("Networks"), tr("Builds"), tr("Pods"), tr("Services"), tr("Settings"), tr("Share")];
@@ -9622,28 +9905,38 @@ function render() {
   // Builds is not in the sidebar on Windows.
   const nBuilds = $("n-builds"); if (nBuilds) nBuilds.textContent = ui.bl.items ? ui.bl.items.length : "";
   // The strip's search narrows the list on screen; it names what it searches.
-  $("gq").placeholder = ["containers", "images", "volumes", "networks", "builds", "pods", "services"].includes(v) && !ui.detail && !ui.imgd ? tr("Search {view}…", { view: tr(v) }) : v === "compose" && !cmp.open && !ui.detail ? tr("Search {view}…", { view: "Compose" }) : tr("Search Kiri…");
+  $("gq").placeholder = ["containers", "images", "volumes", "networks", "builds", "pods", "services"].includes(v) && !inFullDetail(v) ? tr("Search {view}…", { view: tr(v) }) : v === "compose" && !cmp.open && !ui.detail ? tr("Search {view}…", { view: "Compose" }) : tr("Search Kiri…");
   /* i18n */ void [tr("containers"), tr("images"), tr("volumes"), tr("networks"), tr("builds"), tr("pods"), tr("services")];
   // A connection's pane belongs to the Share view; any other view takes the page back.
-  if (v !== "share") { $("sh-pane")?.remove(); $("content").hidden = false; shPwClose(); }
-  if (v === "settings") return renderSettings();
-  if (v === "share") return renderShare();
+  if (v !== "share") { $("sh-pane")?.remove(); $("content").hidden = false; $("ws-split").hidden = false; shPwClose(); }
+  if (v === "settings") { syncDrawerShell(false); return renderSettings(); }
+  if (v === "share") { syncDrawerShell(false); return renderShare(); }
   // The devices are the computer's: listed whether the engine runs or not.
-  if (v === "usb") return renderUsb();
-  if (ui.storage?.state === "unavailable") return renderStorageUnavailable();
-  if (ui.vm === "stopped") return renderEmpty("stopped");
-  if ((v === "containers" || v === "compose") && ui.detail) {
+  if (v === "usb") { syncDrawerShell(false); return renderUsb(); }
+  if (ui.storage?.state === "unavailable") { syncDrawerShell(false); return renderStorageUnavailable(); }
+  if (ui.vm === "stopped") { syncDrawerShell(false); return renderEmpty("stopped"); }
+  if ((v === "containers" || v === "compose") && ui.detail && (v === "compose" || ui.drawer.full)) {
+    syncDrawerShell(false);
     // The list refreshes while you edit the environment: keep your place.
     const f = document.activeElement, at = f?.closest?.("[data-envi]");
     const keep = at && [at.dataset.envi, f.classList.contains("k") ? "k" : "v", f.selectionStart, f.selectionEnd];
-    renderDetail();
+    renderDetail($("content"), false);
     if (keep) { const el = document.querySelector(`[data-envi="${keep[0]}"] .${keep[1]}`); el?.focus(); el?.setSelectionRange(keep[2], keep[3]); }
+    if (v === "containers") renderFullBackChip();
     return;
   }
-  if (v === "images" && ui.imgd) return renderImageDetail();
-  if (K8S_VIEWS.has(v)) return renderK8s();
-  if (v === "compose") return renderCompose();
+  if (v === "images" && ui.imgd && ui.drawer.full) { syncDrawerShell(false); renderImageDetail($("content"), false); renderFullBackChip(); return; }
+  if (v === "volumes" && ui.vold && ui.drawer.full) { syncDrawerShell(false); renderVolumeDetail($("content"), false); renderFullBackChip(); return; }
+  if (v === "networks" && ui.netd && ui.drawer.full) { syncDrawerShell(false); renderNetworkDetail($("content"), false); renderFullBackChip(); return; }
+  if (K8S_VIEWS.has(v)) { renderK8s(); return; }
+  if (v === "compose") { syncDrawerShell(false); return renderCompose(); }
+  if (DR_VIEWS.has(v) && listMode() === "split") {
+    renderSplitList(v);
+    syncDrawerShell(true);
+    return;
+  }
   ({ containers: renderContainers, images: renderImages, volumes: renderVolumes, networks: renderNetworks, builds: renderBuilds })[v]();
+  syncDrawerShell(DR_VIEWS.has(v));
 }
 
 function setVm(state, error) {
@@ -10969,7 +11262,7 @@ window.kiri = {
       case "composeprojects": case "composefile": case "composeplan": case "composelogs": case "composeapply": case "composeopened": case "composerestored": case "composeaction": case "composevars": cmpEvent(e); break;
       case "usb": usbList(e); break;
       case "usbdone": usbDone(e); break;
-      case "plugins": case "plugin-result": case "plugin-notice": case "plugin-refresh": case "plugin-prompt": case "plugin-activity": case "plugin-settings-error": case "plugin-settings-saved": case "plugin-catalog":
+      case "plugins": case "plugin-result": case "plugin-notice": case "plugin-refresh": case "plugin-prompt": case "plugin-install": case "plugin-activity": case "plugin-settings-error": case "plugin-settings-saved": case "plugin-catalog":
         window.KIRI_PLUGINS?.onEvent(e); break;
       case "buildpruned": ui.bwPruning = false; send("diskusage"); toast(e.error ? "error" : "ok", e.error ? tr("Couldn't clear the build cache: {error}", { error: e.error }) : e.freed ? tr("Build cache cleared: freed {size}", { size: size(e.freed) }) : tr("Build cache cleared")); if (ui.view === "settings") render(); break;
       case "hub":
@@ -11286,7 +11579,7 @@ window.kiri = {
         break;
       case "detail": openDetail(e.id); break;
       case "inspect":
-        if (ui.detail?.id === e.id) {
+        if (ui.detail?.id === e.id && (e.req == null || ui.detail.req == null || e.req >= ui.detail.req)) {
           ui.detail.info = e.info;
           // Save and start: the environment is in; start it if the engine didn't.
           const fx = ui.detail.fixing;
@@ -11330,7 +11623,7 @@ document.querySelectorAll("nav").forEach((n) => n.addEventListener("click", (ev)
   const b = ev.target.closest("button[data-view]");
   if (b) show(b.dataset.view);
 }));
-$("content").addEventListener("click", (ev) => {
+$("ws-split").addEventListener("click", (ev) => {
   const t = (sel) => ev.target.closest(sel);
   let el;
   // A click on a resize edge, or the one that ends a drag, doesn't sort.
@@ -11497,6 +11790,12 @@ $("content").addEventListener("click", (ev) => {
   else if ((el = t("[data-bw]"))) { const v = el.dataset.bw; if (ui.bw && !ui.bw.error && (v !== ui.bw.with || (v === "kiri" && !ui.bw.taken))) { ui.bw = { ...ui.bw, with: v }; send("buildwith", { value: v }); render(); } }
   else if ((el = t("[data-domains]"))) { if (!!+el.dataset.domains !== !!ui.domainsOn) send("domains", { value: !!+el.dataset.domains }); }
   else if ((el = t("[data-open-site]"))) send("open", { name: el.dataset.openSite });
+  else if ((el = t("[data-layout-pick]"))) {
+    const next = el.dataset.layoutPick === "split" ? "split" : "table";
+    ui.layoutHighlight = false;
+    if (!prefs.listLayoutSeen) { prefs.listLayoutSeen = true; send("setpref", { name: "listLayoutSeen", value: true }); }
+    setPref("listLayout", next);
+  }
   else if ((el = t("[data-updcheck]"))) { ui.updState = { ...(ui.updState || {}), checking: true }; send("updatecheck"); render(); }
   else if ((el = t("[data-updauto]"))) setPref("updateAuto", el.dataset.updauto === "1");
   else if ((el = t("[data-updaway]"))) setPref("updateAway", el.dataset.updaway === "1");
@@ -11542,16 +11841,35 @@ $("content").addEventListener("click", (ev) => {
   }
   else if ((el = t("[data-vmpower]"))) { el.disabled = true; powerEngine(el.dataset.vmpower); }
   else if ((el = t("[data-restartvm]"))) { el.disabled = true; el.textContent = tr("Restarting…"); restartVm(); }
-  else if ((el = t("[data-detail]"))) openDetail(el.dataset.detail);
+  else if ((el = t("[data-detail]"))) openDetail(el.dataset.detail, { drawer: ui.view === "containers" && !inFullDetail() });
   else if (t("[data-ctrcompose]")) show("compose");
-  else if ((el = t("[data-img]"))) openImage(el.dataset.img);
+  else if ((el = t("[data-img]"))) openImage(el.dataset.img, { drawer: ui.view === "images" && !inFullDetail() });
   else if ((el = t("[data-copy]"))) {
     send("copy", { name: el.dataset.copy }); copiedBtn(el);
   }
-  // Anywhere else on a row opens its page, unless the click was on a control
+  // Anywhere else on a row opens its drawer (or page in Compose), unless the click was on a control
   // or ended a text selection (copying an ID shouldn't navigate).
   else if ((el = t("tr[data-rowopen]")) && !t("button, a, input, select, label, .acts-row, .sh-ico, .shc") && !String(window.getSelection())) {
-    if (el.dataset.rowopen === "detail") openDetail(el.dataset.key); else openImage(el.dataset.key);
+    const kind = el.dataset.rowopen, d = DR_VIEWS.has(ui.view) && !inFullDetail();
+    if (kind === "detail") openDetail(el.dataset.key, { drawer: d });
+    else if (kind === "img") openImage(el.dataset.key, { drawer: d });
+    else if (kind === "vol") openVolume(el.dataset.key, { drawer: d });
+    else if (kind === "net") openNetwork(el.dataset.key, { drawer: d });
+    else if (kind === "pod") openPod(el.dataset.key, "info", { drawer: d });
+    else if (kind === "svc") openSvc(el.dataset.key, { drawer: d });
+  }
+  else if ((el = t("[data-nettab]"))) { if (ui.netd) { ui.netd.tab = el.dataset.nettab; render(); } }
+  else if ((el = t("[data-jumpctr]"))) { const id = el.dataset.jumpctr; if (ui.containers.some((c) => c.Id === id)) openDetail(id, { drawer: !ui.drawer.full }); }
+  else if ((el = t("[data-drexpand]"))) { ui.drawer.full = true; render(); }
+  else if ((el = t("[data-drclose]"))) closeDrawerAndFocus();
+  else if ((el = t(".sp-item")) && !t(".sp-act, button")) {
+    const v = el.dataset.spview, k = el.dataset.spkey;
+    if (v === "containers") openDetail(k, { drawer: true });
+    else if (v === "images") openImage(k, { drawer: true });
+    else if (v === "volumes") openVolume(k, { drawer: true });
+    else if (v === "networks") openNetwork(k, { drawer: true });
+    else if (v === "pods") openPod(k, "info", { drawer: true });
+    else if (v === "services") openSvc(k, { drawer: true });
   }
   else if ((el = t("[data-scan]"))) chooseScanner(el.dataset.scan);
   else if ((el = t("[data-scanat]"))) { const x = ui.scans.get(el.dataset.scanimg); x.open = +el.dataset.scanat; x.error = null; ui.scanf = { sev: "", fix: false, own: false }; if (x.result?.scanned !== x.open) send("scanopen", { name: el.dataset.scanimg, id: el.dataset.scanat }); rerenderScan(); }
@@ -11642,7 +11960,7 @@ $("vm-toggle").addEventListener("click", (ev) => {
 /* Not `chrome`: WebView2 has a window.chrome that older runtimes make
    non-configurable, and redeclaring it is a SyntaxError for this whole script. */
 const dragArea = ".strip, .toolbar, aside, .navlabel, .toolbar h2, .toolbar .sub, .toolbar .spacer, .ugdrag";
-const interactive = "button, input, a, select, textarea, nav, .vm, .gfind, .forgeout";
+const interactive = "button, input, a, select, textarea, nav, .vm, .gfind";
 document.addEventListener("mousedown", (ev) => {
   if (ev.button !== 0 || ev.detail > 1) return;
   const t = ev.target;
@@ -11793,10 +12111,17 @@ function k8sDo(op, value) {
 function renderK8s() {
   k8sAsk();
   $("subtitle").textContent = "";
-  if (k8s.state !== "running" || !k8s.ready) k8sOff();
-  else if (ui.view === "pods" && k8s.detail) renderPod();
-  else if (ui.view === "pods") renderPods();
-  else if (k8s.svc) renderSvc(); else renderServices();
+  if (k8s.state !== "running" || !k8s.ready) { syncDrawerShell(false); return k8sOff(); }
+  if (ui.view === "pods" && k8s.detail && ui.drawer.full) { syncDrawerShell(false); renderPod($("content"), false); renderFullBackChip(); return; }
+  if (ui.view === "services" && k8s.svc && ui.drawer.full) { syncDrawerShell(false); renderSvc($("content"), false); renderFullBackChip(); return; }
+  if (listMode() === "split") {
+    $("subtitle").textContent = [k8sContext(), k8sApi()].filter(Boolean).join(" · ");
+    renderSplitList(ui.view);
+    syncDrawerShell(true);
+    return;
+  }
+  if (ui.view === "pods") renderPods(); else renderServices();
+  syncDrawerShell(true);
 }
 
 /* Kubernetes wants about 2 GB. When the VM can't give it that, or its memory
@@ -11963,7 +12288,7 @@ function renderPods() {
 
 function podRow(p) {
   const key = esc(`${p.ns}/${p.name}`);
-  return `<tr class="row member${chosen("pods", p)}" data-key="${key}"${pickAt("pods", p)}>
+  return `<tr class="row member${chosen("pods", p)}" data-rowopen="pod" data-key="${key}"${pickAt("pods", p)}>
     ${pickCell("pods", p)}<td><div class="name" data-kpod="${key}">${tile(p.icon, "pods")}<div title="${esc(p.name)}"><span class="link">${esc(p.name)}</span></div></div></td>
     <td class="clip col-state">${podPill(p)}</td>
     <td class="num">${esc(p.ready)}</td>
@@ -11999,18 +12324,22 @@ function deletePod(key) {
 /* A pod's page: Info and Logs. Shares the numbered log console component with
    container logs (`makeLogConsole`, `appendLogParts`, `logToolbarHtml`). */
 const klogEl = makeLogConsole();
-function openPod(key, tab = "info") {
-  closePod();
+function openPod(key, tab = "info", opts = {}) {
   const [ns, name] = key.split("/");
+  const wantFull = !(opts?.drawer && ui.view === "pods");
+  if (!wantFull && !ui.drawer.full && k8s.detail?.ns === ns && k8s.detail?.name === name && (!tab || tab === "info" || k8s.detail.tab === tab)) return;
+  closePod();
+  ui.drawer.full = wantFull;
   k8s.detail = { ns, name, tab: "info", container: "", previous: false, follow: true, logNewest: false, logFilter: "", logLevel: "", logsOn: false, logKey: "" };
   clearLogConsole(klogEl, "klog-count", k8s.detail, k8s.partial, () => { k8s.logN = 0; });
   if (tab === "logs") podTab("logs"); else render();
-  $("content").scrollTop = 0;
+  (ui.drawer.full ? $("content") : $("dr-pane")).scrollTop = 0;
 }
 function closePod() {
   if (k8s.detail?.logsOn) send("k8s", { action: "logsstop" });
   k8s.detail = null;
   k8s.svc = null;
+  if (ui.drawer) ui.drawer.full = true;
 }
 function podTab(tab) {
   k8s.detail.tab = tab;
@@ -12041,22 +12370,22 @@ function bindPodLogBar(d) {
   $("klog-follow").addEventListener("change", (ev) => { d.follow = ev.target.checked; if (d.follow) klogEl.scrollTop = d.logNewest ? 0 : klogEl.scrollHeight; });
 }
 
-function renderPod() {
+function renderPod(content = $("content"), inDrawer = false) {
   const d = k8s.detail, p = podOf(d);
   // Gone (deleted, or replaced by its deployment): back to the list.
   if (!p) { closePod(); return render(); }
-  setHTML($("title"), `<span class="crumb"><button data-kback>Pods</button><span aria-hidden="true">›</span><span>${esc(p.name)}</span></span>`);
+  if (!inDrawer) setHTML($("title"), `<span class="crumb"><button data-kback>Pods</button><span aria-hidden="true">›</span><span>${esc(p.name)}</span></span>`);
   const tabs = [["info", tr("Info")], ["logs", tr("Logs")]].map(([id, label]) => `<button data-ktab="${id}" aria-current="${d.tab === id}">${label}</button>`).join("");
   const podKey = `${p.ns}/${p.name}`;
-  const heading = `${k8sMem()}<div class="dhead">
+  const heading = `${inDrawer ? "" : k8sMem()}<div class="dhead">
       ${tile(p.icon, "pods")}
       <div class="who"><b>${esc(p.name)}</b><span class="muted">${p.node ? tr("Pod in {ns} · on {node}", { ns: esc(p.ns), node: esc(p.node) }) : tr("Pod in {ns}", { ns: esc(p.ns) })}</span></div>
       ${podPill(p, "kpod-pill")}
+      ${inDrawer ? drawerControls() : ""}
     </div>
     <div class="dtabs" role="tablist">${tabs}<span class="spacer"></span><span class="dacts">
       ${btn(tr("Delete"), `data-kdel="${esc(podKey)}"`, "danger")}
     </span></div>`;
-  const content = $("content");
   let body = $("dbody");
   if (body?.parentNode === content && body.dataset.pod === podKey) {
     if (heading !== body._head) { morphBefore(content, body, heading); body._head = heading; }
@@ -12118,7 +12447,7 @@ function podInfo(p) {
   const waiting = p.containers.find((c) => c.message)?.message;
   const owner = p.owner === "ReplicaSet" ? tr("A deployment (its ReplicaSet)") : p.owner ? esc(p.owner) : "";
   const labels = Object.entries(p.labels || {});
-  const ports = p.containers.flatMap((c) => (c.ports || []).map((x) => `${x.containerPort}/${x.protocol || "TCP"}${x.name ? ` (${esc(x.name)})` : ""}`));
+  const ports = p.containers.flatMap((c) => (c.ports || []).map((x) => `${x.containerPort}/${esc(x.protocol || "TCP")}${x.name ? ` (${esc(x.name)})` : ""}`));
   return `<dl class="kv">
       ${row(tr("Status"), `${podPill(p)}${waiting ? `<div class="muted" style="margin-top:4px">${esc(waiting)}</div>` : ""}`)}
       ${row(tr("Namespace"), esc(p.ns))}
@@ -12162,7 +12491,7 @@ function renderServices() {
   if (!items.length) return noMatch(mem);
   const rows = (ui.sort.services ? items : [...items].sort((a, b) => nsOrder(a.ns, b.ns) || a.name.localeCompare(b.name))).map((s) => {
     const open = s.type === "LoadBalancer" && (s.ports || []).find(httpPort), key = esc(`${s.ns}/${s.name}`);
-    return `<tr class="row" data-key="${key}">
+    return `<tr class="row" data-rowopen="svc" data-key="${key}">
       <td><div class="name" data-ksvc="${key}">${tile(k8s.icon, "services")}<div title="${esc(s.name)}"><span>${esc(s.name)}</span>${kAddr("service", s)}</div></div></td>
       <td class="muted">${esc(s.ns)}</td>
       <td><span class="tag">${esc(s.type)}</span></td>
@@ -12363,17 +12692,20 @@ const kShName = (it) => kParse(it.source)?.name || it.source || it.target || "";
 const kShTile = (it) => (kParse(it.source) ? tile(k8s.icon, "services") : null);
 
 /* A service's page: Info and its Pods, with Share as a container's page has it. */
-function openSvc(key) {
-  closePod();
+function openSvc(key, opts = {}) {
   const [ns, name] = key.split("/");
+  const wantFull = !(opts?.drawer && ui.view === "services");
+  if (!wantFull && !ui.drawer.full && k8s.svc?.ns === ns && k8s.svc?.name === name) return;
+  closePod();
+  ui.drawer.full = wantFull;
   k8s.svc = { ns, name, tab: "info" };
   render();
-  $("content").scrollTop = 0;
+  (ui.drawer.full ? $("content") : $("dr-pane")).scrollTop = 0;
 }
-function renderSvc() {
+function renderSvc(content = $("content"), inDrawer = false) {
   const d = k8s.svc, s = kSvcOf(d.ns, d.name);
   if (!s) { k8s.svc = null; return render(); }
-  setHTML($("title"), `<span class="crumb"><button data-kback>Services</button><span aria-hidden="true">›</span><span>${esc(s.name)}</span></span>`);
+  if (!inDrawer) setHTML($("title"), `<span class="crumb"><button data-kback>Services</button><span aria-hidden="true">›</span><span>${esc(s.name)}</span></span>`);
   const it = kLive("service", s.ns, s.name), pods = k8s.pods.filter((p) => p.ns === s.ns && s.selector && Object.keys(s.selector).length && Object.entries(s.selector).every(([k, v]) => p.labels?.[k] === v));
   const open = s.type === "LoadBalancer" && (s.ports || []).find(httpPort);
   const tabs = [["info", tr("Info")], ["pods", `Pods <span class="muted">${pods.length}</span>`]].map(([id, label]) => `<button data-kstab="${id}" aria-current="${d.tab === id}">${label}</button>`).join("");
@@ -12383,13 +12715,13 @@ function renderSvc() {
     : `<button class="sh-ico lbl" data-ksh="${esc(`service|${s.ns}|${s.name}`)}" title="${tr("Give {name} a public https link", { name: esc(s.name) })}">${g}<span>${tr("Share")}</span></button>`;
   const chip = it?.url ? `<button class="sh-chip" data-shopen="${it.id}" title="${tr("Open {url}", { url: esc(it.url) })}"><span class="sh-led"></span><span>${esc(it.url.replace(/^https:\/\//, ""))}</span></button>` : "";
   const svcKey = `${s.ns}/${s.name}`;
-  const heading = `${k8sMem()}<div class="dhead">
+  const heading = `${inDrawer ? "" : k8sMem()}<div class="dhead">
       ${tile(k8s.icon, "services")}
       <div class="who"><b>${esc(s.name)}</b><span class="muted">${esc(s.ns)} · ${esc(s.type)}${s.clusterIP && s.clusterIP !== "None" ? ` · ${esc(s.clusterIP)}` : ""}</span></div>
       ${chip}
+      ${inDrawer ? drawerControls() : ""}
     </div>
     <div class="dtabs" role="tablist">${tabs}<span class="spacer"></span><span class="dacts">${share}${open ? ibtn("open", tr("Open {url}", { url: portUrl(open) }), `data-open="${portUrl(open)}"`) : ""}</span></div>`;
-  const content = $("content");
   let body = $("dbody");
   if (body?.parentNode === content && body.dataset.svc === svcKey) {
     if (heading !== body._head) { morphBefore(content, body, heading); body._head = heading; }
@@ -12426,7 +12758,7 @@ function renderSvc() {
   body._svcHtml = bodyHtml;
 }
 
-$("content").addEventListener("click", (ev) => {
+$("ws-split").addEventListener("click", (ev) => {
   if (!k8sShown()) return;
   const t = (sel) => ev.target.closest(sel);
   let el;
@@ -12434,8 +12766,12 @@ $("content").addEventListener("click", (ev) => {
   else if ((el = t("[data-ksh]"))) kShareClick(el);
   else if ((el = t("[data-kstop]"))) shStop(el.dataset.kstop);
   else if ((el = t("[data-kstab]"))) { k8s.svc.tab = el.dataset.kstab; render(); }
-  else if ((el = t("[data-ksvc]"))) openSvc(el.dataset.ksvc);
-  else if ((el = t("[data-kpod]"))) openPod(el.dataset.kpod, el.dataset.ktab);
+  else if ((el = t("[data-ksvc]"))) openSvc(el.dataset.ksvc, { drawer: ui.view === "services" && !inFullDetail() });
+  else if ((el = t("[data-kpod]"))) {
+    const inDrawer = !inFullDetail();
+    if (ui.view !== "pods") show("pods");
+    openPod(el.dataset.kpod, el.dataset.ktab, { drawer: inDrawer });
+  }
   else if ((el = t("[data-ktab]"))) podTab(el.dataset.ktab);
   else if (t("[data-kstart]")) k8sDo("start");
   else if (t("[data-ksettings]")) k8sSettings();
@@ -12457,8 +12793,8 @@ $("content").addEventListener("click", (ev) => {
   else if (t("[data-klogclear]")) clearLogConsole(klogEl, "klog-count", k8s.detail, k8s.partial, () => { k8s.logN = 0; });
 });
 $("title").addEventListener("click", (ev) => { if (ev.target.closest("[data-kback]")) { closePod(); render(); } });
-$("content").addEventListener("paste", envPaste);
-$("content").addEventListener("input", (ev) => {
+$("ws-split").addEventListener("paste", envPaste);
+$("ws-split").addEventListener("input", (ev) => {
   if (ev.target.closest("[data-envi]")) return envInput(ev);
   if (ev.target.id === "k8s-port") {
     k8s.portDraft = ev.target.value;
@@ -12496,7 +12832,11 @@ function setRail(on) {
   try { localStorage.setItem("kiri.rail", on ? "1" : ""); } catch {}
   const b = $("rail-toggle"), what = on ? tr("Show the sidebar") : tr("Fold the sidebar");
   b.title = `${what} (${WIN ? "Ctrl+B" : "⌘B"})`; b.setAttribute("aria-label", what); b.setAttribute("aria-pressed", String(!on));
-  document.querySelectorAll("nav button[data-view]").forEach((x) => (on ? (x.title = x.querySelector(".lbl")?.textContent || "") : x.removeAttribute("title")));
+  document.querySelectorAll("nav button[data-view]").forEach((x) => {
+    if (on) x.title = x.querySelector(".lbl")?.textContent || "";
+    else { x.removeAttribute("title"); x.removeAttribute("aria-label"); }
+  });
+  shRailTitle(document.querySelector('nav [data-view="share"]'));
   document.querySelector(".vm").title = on ? `${tr(VM)}: ${$("vm-state").textContent}` : "";
 }
 $("rail-toggle").addEventListener("click", () => setRail(!document.body.classList.contains("rail")));
@@ -12564,46 +12904,23 @@ document.addEventListener("keydown", (ev) => {
    container's page or an image's. Every render notes where the window is now. */
 // Kept on ui: render runs before this part of the script does.
 const navState = () => (ui.nav ||= { list: [], at: -1, going: false });
-const hereKey = (h) => `${h.view}|${h.cmp || ""}|${h.detail || ""}|${h.image || ""}|${h.share || ""}`;
-/* "Kiri Forge is out", under Builds until its × is pressed: prefs.forgeOutClosed, kept by the host like
-   the update card's skipped version. Nothing shows before the prefs arrive, so a closed card never flashes. */
-const FORGE_URL = "https://runkiri.com/forge/";
-const forgeOut = { drawn: "" };
-function renderForgeOut() {
-  const el = $("forgeout"), show = prefsIn && !prefs.forgeOutClosed, drawn = `${show}|${LANG}`;
-  if (drawn === forgeOut.drawn) return;
-  forgeOut.drawn = drawn;
-  el.hidden = !show;
-  el.setAttribute("aria-label", tr("Kiri Forge is out"));
-  el.innerHTML = !show ? "" : `<button class="ic" data-forgeout="more" title="${esc(tr("Kiri Forge is out"))}" aria-label="${esc(tr("Kiri Forge is out"))}">${WN_ANVIL}</button>
-    <span class="tx"><b>${tr("Kiri Forge is out")}</b><small>${tr("Now in {cmd}", { cmd: "<code>kiri build</code>" })}</small><button class="more" data-forgeout="more">${tr("Read more ↗")}</button></span>
-    <button class="close" data-forgeout="close" aria-label="${esc(tr("Close"))}" title="${esc(tr("Dismiss"))}">${UPD_ICON.x}</button>`;
-  fitForgeOut();
-}
-/* The whole card where the sidebar has room for it, one line where it has not, nothing where even that would push the VM card out. */
-function fitForgeOut() {
-  const el = $("forgeout");
-  if (!el || el.hidden) return;
-  const side = el.parentElement, over = () => side.scrollHeight > side.clientHeight + 1;
-  el.classList.remove("slim", "out");
-  if (!over()) return;
-  el.classList.add("slim");
-  if (over()) el.classList.replace("slim", "out");
-}
-$("forgeout").addEventListener("click", (ev) => {
-  const el = ev.currentTarget, a = ev.target.closest("[data-forgeout]")?.dataset.forgeout;
-  if (a === "close") { setPref("forgeOutClosed", true); toast("ok", tr("Closed. Forge stays in Settings → Builds.")); }
-  else if (a === "more" || (el.classList.contains("slim") && ev.target.closest(".tx"))) send("updatenotes", { name: FORGE_URL });
-});
-/* The sidebar grows and shrinks with the window, its lists and the VM card: fit the card again each time. */
-if (window.ResizeObserver) {
-  const ro = new ResizeObserver(() => fitForgeOut());
-  for (const n of [$("forgeout").parentElement, $("k8s-nav"), document.querySelector("aside .vm"), ...document.querySelectorAll("aside nav")].filter((n, i, all) => n && all.indexOf(n) === i)) ro.observe(n);
-}
+const hereKey = (h) => `${h.view}|${h.cmp || ""}|${h.detail || ""}|${h.image || ""}|${h.vol || ""}|${h.net || ""}|${h.pod || ""}|${h.svc || ""}|${h.full ? 1 : 0}|${h.share || ""}`;
 function navNote() {
   const nav = navState();
   if (nav.going) return;
-  const h = { view: ui.view, cmp: ui.view === "compose" && cmp.open || "", ctab: cmp.tab, detail: ui.detail?.id || "", image: ui.imgd?.name || "", share: ui.view === "share" && sh.open != null ? sh.open : "" };
+  const h = {
+    view: ui.view,
+    cmp: ui.view === "compose" && cmp.open || "",
+    ctab: cmp.tab,
+    detail: ui.detail?.id || "",
+    image: ui.imgd?.name || "",
+    vol: ui.vold?.name || "",
+    net: ui.netd?.id || "",
+    pod: k8s.detail ? `${k8s.detail.ns}/${k8s.detail.name}` : "",
+    svc: k8s.svc ? `${k8s.svc.ns}/${k8s.svc.name}` : "",
+    full: !!ui.drawer?.full,
+    share: ui.view === "share" && sh.open != null ? sh.open : "",
+  };
   // The same place: its project page's tab is the one last shown, for Back.
   if (nav.at >= 0 && hereKey(nav.list[nav.at]) === hereKey(h)) { if (!h.detail) nav.list[nav.at].ctab = h.ctab; return; }
   nav.list = nav.list.slice(0, nav.at + 1).concat([h]).slice(-50);
@@ -12625,10 +12942,15 @@ function navGo(step) {
     // A link's own page, while that link is still there; else the list.
     if (h.view === "share") sh.open = h.share !== "" && sh.items.has(h.share) ? h.share : null;
     show(h.view);
+    const dr = { drawer: !h.full };
     if (h.cmp && cmpProject(h.cmp)) { cmpOpen(h.cmp); cmp.tab = h.ctab || "structure"; }
-    if (h.detail && ui.containers.some((c) => c.Id === h.detail)) { openDetail(h.detail); render(); }
+    if (h.detail && ui.containers.some((c) => c.Id === h.detail)) { openDetail(h.detail, dr); render(); }
     else if (h.cmp) render();
-    else if (h.image) openImage(h.image);
+    else if (h.image && ui.images.some((x) => imgKey(x) === h.image || x.Id === h.image)) openImage(h.image, dr);
+    else if (h.vol && ui.volumes.some((x) => x.Name === h.vol)) openVolume(h.vol, dr);
+    else if (h.net && ui.networks.some((x) => x.Id === h.net)) openNetwork(h.net, dr);
+    else if (h.pod && k8s.pods.some((p) => `${p.ns}/${p.name}` === h.pod)) openPod(h.pod, "info", dr);
+    else if (h.svc && k8s.services.some((s) => `${s.ns}/${s.name}` === h.svc)) openSvc(h.svc, dr);
   } finally { nav.going = false; }
   nav.at = i;
   navButtons();
@@ -13308,8 +13630,9 @@ function shNav() {
   const b = document.querySelector('nav [data-view="share"]');
   if (!b) return;
   const n = shLive().length, live = shLive().filter((x) => x.state === "live").length;
-  b.querySelector(".sh-globes")?.remove();
-  if (shInUse()) b.insertAdjacentHTML("beforeend", shGlobes());
+  b.querySelectorAll(".sh-globes, .sh-count").forEach((x) => x.remove());
+  if (shInUse()) b.insertAdjacentHTML("beforeend", shGlobes() + shRailCount());
+  shRailTitle(b);
   $("vm-sh").hidden = $("vm-sh-l").hidden = !n;
   $("vm-sh").innerHTML = `<i class="${live < n ? "busy" : "on sh-calm"}"></i><span title="${live < n ? tr("{live} live, {starting} starting", { live, starting: n - live }) : tr("{n} live", { n: live })}">${live ? tr("{n} live", { n: live }) : tr("Starting")}</span>`;
   if ((n || shCli().length) && !sh.timer) sh.timer = setInterval(shTick, SH_TICK);
@@ -13588,13 +13911,14 @@ function shPane() {
   const it = ui.view === "share" && sh.open != null ? sh.items.get(sh.open) : null;
   // Open, the connection takes the whole view (laptop screens are short); Back brings the list again.
   $("content").hidden = !!it;
+  $("ws-split").hidden = !!it;
   if (!it) { sh.open = null; pane?.remove(); return; }
   if (!pane || pane.dataset.id !== String(it.id)) {
     pane?.remove();
     pane = document.createElement("section");
     pane.className = "sh-pane"; pane.id = "sh-pane"; pane.dataset.id = it.id;
     pane.setAttribute("aria-label", tr("Requests to {name}", { name: it.source }));
-    $("content").after(pane);
+    $("ws-split").after(pane);
     pane.innerHTML = `<div class="sh-panehead"><div class="sh-panewho" id="sh-panewho"></div><span class="spacer"></span><span class="sh-paneacts" id="sh-paneacts"></span></div>
       <div class="sh-health" id="sh-health"></div>
       <div class="logbar"><input class="field" id="sh-q" placeholder="${tr("Find a path, method or status")}" spellcheck="false" autocomplete="off">
@@ -13899,6 +14223,20 @@ function shGlobes() {
   const title = ext ? shSplit() : live < all.length ? tr("{live} live, {starting} starting", { live: live + cli, starting: all.length - live }) : tr("{n} live", { n: live + cli });
   return `<span class="sh-globes" title="${esc(title)}" aria-label="${tr("{n} shared", { n })}">${kinds.slice(0, 3).map(g).join("")}${n > 3 ? `<span class="more">+${n - 3}</span>` : ""}</span>`;
 }
+/* The folded sidebar's count of the same links (CSS shows it or the globes, never both). */
+function shRailCount() {
+  const all = shLive(), here = all.filter((x) => x.state === "live").length + shCli().length, n = all.length + shCli().length + shExt().length;
+  return `<span class="sh-count${here ? "" : all.length ? " wait" : " ext"}" aria-hidden="true">${n > 99 ? "99+" : n}</span>`;
+}
+/* Folded, Share's name on hover says what's live too: "Share · 3 live". */
+function shRailTitle(b) {
+  if (!b) return;
+  if (!document.body.classList.contains("rail")) { b.removeAttribute("aria-label"); return; }
+  const t = b.querySelector(".sh-globes")?.title;
+  const full = (b.querySelector(".lbl")?.textContent || "") + (t ? ` · ${t}` : "");
+  b.title = full;
+  b.setAttribute("aria-label", full);
+}
 /* "3 shared · 2 on this Mac, 1 on paul-desktop". */
 function shSplit() {
   const here = shLive().length + shCli().length, hosts = new Map();
@@ -14126,7 +14464,7 @@ function shClicks(ev) {
   else if (t("[data-shlogin]")) acOpen();
   else if (t("[data-shlogout]")) shSignOut();
 }
-$("content").addEventListener("click", shClicks);
+$("ws-split").addEventListener("click", shClicks);
 
 /* --- The list's head ------------------------------------------------------------------
    Containers, Images, Volumes, Networks, Builds, Pods and Services say what
@@ -14205,8 +14543,390 @@ const LISTS = {
   },
 };
 /* i18n */ void [tr("All"), tr("Running"), tr("Stopped"), tr("Failed"), tr("In use"), tr("Unused"), tr("Untagged"), tr("Building"), tr("Completed"), tr("Canceled"), tr("Waiting"), tr("Done"), tr("Failing"), tr("Start"), tr("Stop"), tr("Delete"), tr("Pull"), tr("containers"), tr("images"), tr("volumes"), tr("networks"), tr("builds"), tr("pods"), tr("services"), tr("failed containers"), tr("untagged images"), tr("failed builds"), tr("this Mac"), tr("this PC"), tr("Mac"), tr("PC"), tr("computer"), tr("Disconnecting…"), tr("Reconnecting…"), tr("Sharing…")];
-Object.assign(ui, { tab: {}, pick: { view: "", keys: new Set(), last: "", cur: "" }, batches: [], pulls: new Map(), logins: null, signin: new Map(), reg: { open: false, server: "" } });
+Object.assign(ui, { tab: {}, pick: { view: "", keys: new Set(), last: "", cur: "" }, batches: [], pulls: new Map(), logins: null, signin: new Map(), reg: { open: false, server: "" }, vold: null, netd: null, drawer: { full: true } });
 const tabOf = (v) => ui.tab[v] || "all";
+function hasActiveDetail(v = ui.view) {
+  if (v === "containers") return !!ui.detail;
+  if (v === "images") return !!ui.imgd;
+  if (v === "volumes") return !!ui.vold;
+  if (v === "networks") return !!ui.netd;
+  if (v === "pods") return !!k8s.detail;
+  if (v === "services") return !!k8s.svc;
+  return false;
+}
+function inFullDetail(v = ui.view) {
+  if (v === "compose") return !!ui.detail;
+  return hasActiveDetail(v) && !!ui.drawer?.full;
+}
+function activeKey(v = ui.view) {
+  if (v === "containers") return ui.detail?.id || "";
+  if (v === "images") return ui.imgd?.name || "";
+  if (v === "volumes") return ui.vold?.name || "";
+  if (v === "networks") return ui.netd?.id || "";
+  if (v === "pods") return k8s.detail ? `${k8s.detail.ns}/${k8s.detail.name}` : "";
+  if (v === "services") return k8s.svc ? `${k8s.svc.ns}/${k8s.svc.name}` : "";
+  return "";
+}
+function renderFullBackChip() {
+  const hr = $("hright");
+  if (!hr || !inFullDetail(ui.view)) return;
+  const label = listMode() === "split" ? tr("Back to split view") : tr("Back to drawer");
+  const cur = hr.querySelector("[data-drback]");
+  if (cur && hr.childElementCount === 1 && cur.querySelector("span")?.textContent === label) return;
+  hr.innerHTML = `<button type="button" class="dr-back-chip" data-drback>${SVG_DRBACK}<span>${label}</span></button>`;
+}
+function splitPullCard(p) {
+  const [repo, tag] = split(p.name), failed = p.phase === "failed", warn = failed && p.kind === "network", off = p.phase === "cancelled";
+  const art = failed ? `<div class="tile ${warn ? "wrn" : "err"}">${svgOf(p.kind === "auth" ? "lock" : warn ? "warning" : "xcircle")}</div>`
+    : off ? `<div class="tile">${svgOf("xcircle")}</div>`
+    : `<div class="tile blue">${p.phase === "done" ? svgOf("check") : '<span class="hspin"></span>'}</div>`;
+  const what = failed ? tr("Didn't pull") : off ? tr("Cancelled") : p.phase === "done" ? tr("Pulled") : p.phase === "asking" ? tr("Starting") : p.again ? tr("Updating") : tr("Pulling");
+  const n = esc(p.name);
+  const acts = pulling(p.name) ? ibtn("xcircle", tr("Cancel pull"), `data-pcancel="${n}"`)
+    : !failed ? "" : (["notfound", "notag"].includes(p.kind) || (p.kind === "auth" && loginsOn()) ? "" : btn(`${svgOf("restart")}${tr("Retry")}`, `data-pretry="${n}"`)) + btn(tr("Dismiss"), `data-pdismiss="${n}"`, "quiet");
+  return `<div class="sp-pull${failed ? (warn ? " warn" : " bad") : off ? " off" : ""}" data-key="pull:${n}" role="presentation">
+    <div class="sp-pull-top">${art}<div class="sp-txt"><div class="sp-name"><span>${esc(repo)}</span></div><div class="sp-sub">${esc(tag)} · ${what}</div></div><div class="sp-pull-acts">${acts}</div></div>
+    <div class="sp-pull-body" data-pcell="${n}">${pullCell(p)}</div></div>`;
+}
+function renderSplitList(v) {
+  const c = $("content");
+  const mem = K8S_VIEWS.has(v) ? k8sMem() : "";
+  if (v === "images") {
+    for (const [n, p] of ui.pulls) if (p.phase === "done" && (ui.images.some((i) => i.RepoTags?.includes(n)) || Date.now() - p.end > 5000)) ui.pulls.delete(n);
+  }
+  const pulls = v === "images" ? [...ui.pulls.values()].reverse() : [];
+  if (v === "containers" && !kept("containers").length && kept("compose").length) {
+    const inCmp = kept("compose").length;
+    const link = (s) => s.replace("<a>", '<button type="button" class="lnk" data-ctrcompose>').replace("</a>", "</button>");
+    return setHTML(c, html`<div class="empty ctr-allcmp"><div><svg class="i art" viewBox="0 0 256 256"><path d="${raw(PH.cube)}"/></svg>
+      <h3>${raw(link(trn(inCmp, "Your only container is in a <a>Compose project</a>", "All {n} containers are in <a>Compose projects</a>")))}</h3></div></div>`);
+  }
+  if (!kept(v).length && !pulls.length) return renderEmpty(v, mem);
+  const items = v === "volumes" ? sortBy(listed(v), "volumes", VOLUME_SORT)
+    : v === "pods" ? sortBy(listed(v), "pods", POD_SORT)
+    : v === "services" ? sortBy(listed(v), "services", SVC_SORT)
+    : listed(v);
+  if (!items.length && !pulls.length) return noMatch(mem);
+  const sel = activeKey(v);
+  let focusAssigned = false;
+  const keyList = v === "containers" ? items.map((x) => x.Id)
+    : v === "images" ? items.map(imgKey)
+    : v === "volumes" ? items.map((x) => x.Name)
+    : v === "networks" ? items.map((n) => n.Id)
+    : items.map((x) => `${x.ns}/${x.name}`);
+  const hasSel = !!sel && keyList.includes(sel);
+  const actBtn = (icon, title, attrs, cls = "") =>
+    `<button type="button" class="sp-act ${cls}" title="${esc(title)}" aria-label="${esc(title)}" ${attrs}><svg viewBox="0 0 256 256" aria-hidden="true"><path d="${PH[icon] || ""}"/></svg></button>`;
+  const row = (key, ico, nameHtml, subHtml, dot, acts) => {
+    const isSel = sel === key;
+    const tab = hasSel ? (isSel ? 0 : -1) : (!focusAssigned ? (focusAssigned = true, 0) : -1);
+    return `<div class="sp-row" data-key="sp:${esc(key)}" role="presentation">
+      <div class="sp-item" role="option" tabindex="${tab}" data-spview="${esc(v)}" data-spkey="${esc(key)}" aria-selected="${isSel}">
+        ${ico}<div class="sp-txt"><div class="sp-name">${dot ? `<i class="sp-dot ${dot}"></i>` : ""}<span>${nameHtml}</span></div><div class="sp-sub">${subHtml}</div></div>
+      </div>${acts ? `<div class="sp-acts">${acts}</div>` : ""}</div>`;
+  };
+  let out = `${mem}<div class="sp-list" role="listbox" aria-label="${esc(tr(v[0].toUpperCase() + v.slice(1)))}">`;
+  if (pulls.length) out += pulls.map(splitPullCard).join("");
+  if (v === "containers") {
+    const up = items.filter((x) => x.State === "running" || x.State === "paused");
+    const off = items.filter((x) => x.State !== "running" && x.State !== "paused");
+    const grp = (id, lbl, xs) => !xs.length ? "" : `<div class="sp-group" data-key="grp:${id}" role="presentation"><span>${lbl}</span><span>${xs.length}</span></div>` + xs.map((x) => {
+      const nm = cname(x), run = x.State === "running" || x.State === "paused", dom = run ? localUrl(x, nm) : "";
+      const sub = dom && x.Ports?.length ? esc(dom.replace(/^https?:\/\//, "")) : esc(refLabel(x.Image));
+      const failed = x.State === "dead" || /Exited \([1-9]/.test(x.Status || "");
+      const dot = x.State === "running" ? "running" : x.State === "paused" ? "paused" : failed ? "failed" : "";
+      const acts = (run ? actBtn("stop", tr("Stop"), `data-c="stop" data-id="${esc(x.Id)}"`) : actBtn("play", tr("Start"), `data-c="start" data-id="${esc(x.Id)}"`))
+        + (isKiriK8s(x) ? "" : actBtn("trash", tr("Remove"), `data-c="remove" data-id="${esc(x.Id)}"`, "danger"));
+      return row(x.Id, tile(x.icon, "cube"), esc(nm), sub, dot, acts);
+    }).join("");
+    out += grp("up", tr("Running"), up) + grp("off", tr("Stopped"), off);
+  } else if (v === "images") {
+    const used = items.filter((i) => usersOf(i).length > 0), unused = items.filter((i) => !usersOf(i).length);
+    const grp = (id, lbl, xs) => !xs.length ? "" : `<div class="sp-group" data-key="grp:${id}" role="presentation"><span>${lbl}</span><span>${xs.length}</span></div>` + xs.map((i) => {
+      const k = imgKey(i), sub = `${esc(size(i.Size))}${i.Created ? ` · ${esc(shortAgo(i.Created))}` : ""}`;
+      return row(k, tile(i.icon, "stack"), esc(untagged(i) ? short(i.Id) : k), sub, usersOf(i).length ? "running" : "", actBtn("trash", tr("Remove"), `data-rmi="${esc(k)}"`, "danger"));
+    }).join("");
+    out += grp("used", tr("In use"), used) + grp("unused", tr("Unused"), unused);
+  } else if (v === "volumes") {
+    out += items.map((x) => {
+      const s = volumeSizeOf(x), u = volumeUsers(x).length;
+      const sub = `${typeof s === "number" && Number.isFinite(s) && s >= 0 ? esc(size(s)) : "-"} · ${esc(x.Driver || "local")}`;
+      return row(x.Name, tile(null, "database"), esc(x.Name), sub, u ? "running" : "", actBtn("trash", tr("Remove"), `data-rmvol="${esc(x.Name)}"`, "danger"));
+    }).join("");
+  } else if (v === "networks") {
+    out += items.map((n) => {
+      const sub = esc(n.IPAM?.Config?.[0]?.Subnet || n.Driver || "");
+      const acts = BUILTIN_NETS.has(n.Name) ? "" : actBtn("trash", tr("Remove"), `data-rmnet="${esc(n.Id)}"`, "danger");
+      return row(n.Id, tile(null, "network"), esc(n.Name), sub, networkUsers(n).length ? "running" : "", acts);
+    }).join("");
+  } else if (v === "pods") {
+    out += items.map((p) => {
+      const k = `${p.ns}/${p.name}`, sub = `${esc(p.ns)} · ${esc(podWord(p.status))} · ${esc(p.ready)}`;
+      return row(k, tile(p.icon, "pods"), esc(p.name), sub, podClass(p), actBtn("trash", tr("Delete"), `data-kdel="${esc(k)}"`, "danger"));
+    }).join("");
+  } else if (v === "services") {
+    out += items.map((s) => {
+      const k = `${s.ns}/${s.name}`, sub = `${esc(s.ns)} · ${esc(s.type)}${s.clusterIP && s.clusterIP !== "None" ? ` · ${esc(s.clusterIP)}` : ""}`;
+      return row(k, tile(k8s.icon, "services"), esc(s.name), sub, "running", "");
+    }).join("");
+  }
+  out += `</div>`;
+  c._list = null;
+  const mounted = !!c.querySelector(".sp-list");
+  if (c._spHtml !== out || !mounted) {
+    const top = mounted ? c.scrollTop : 0;
+    if (mounted) morph(c, out);
+    else c.innerHTML = out;
+    c._spHtml = out;
+    if (mounted) c.scrollTop = top;
+  }
+}
+const DR_KEEP_SORT = {
+  containers: new Set(["name", "state"]),
+  images: new Set(["repo", "tag"]),
+  volumes: new Set(["name", "size"]),
+  pods: new Set(["name", "status"]),
+  services: new Set(["name", "type"]),
+};
+function markDrawerTable(v, hasDrawer) {
+  const tbl = $("content").querySelector("table[data-view]");
+  if (!tbl) return;
+  const sel = activeKey(v);
+  for (const r of tbl.querySelectorAll("tbody tr.row")) r.classList.toggle("inspected", !!sel && r.dataset.key === sel);
+  let changed = false;
+  const toggleHide = (cell, hide) => {
+    if (cell.classList.contains("dr-hide") !== hide) { cell.classList.toggle("dr-hide", hide); changed = true; }
+  };
+  if (!hasDrawer) {
+    for (const cell of tbl.querySelectorAll(".dr-hide")) toggleHide(cell, false);
+    if (changed) { spanRows(); fitColumns(); }
+    return;
+  }
+  const ths = [...(tbl.tHead?.rows[0]?.cells || [])];
+  const hasCk = !!ths[0]?.classList.contains("ck"), firstData = hasCk ? 1 : 0, lastIdx = ths.length - 1;
+  const keepSort = DR_KEEP_SORT[v];
+  const hideSet = new Set();
+  ths.forEach((th, idx) => {
+    if (idx === lastIdx || idx === firstData || th.classList.contains("ck")) return;
+    if (v === "networks") {
+      if (!th.classList.contains("col-subnet")) hideSet.add(idx);
+      return;
+    }
+    if (!keepSort || !keepSort.has(th.dataset.sort)) hideSet.add(idx);
+  });
+  ths.forEach((th, idx) => toggleHide(th, hideSet.has(idx)));
+  for (const trEl of tbl.querySelectorAll("tbody tr")) {
+    if (trEl.classList.contains("group") && trEl.querySelector("td[data-fill]")) continue;
+    if (trEl.classList.contains("prow")) {
+      const tagCell = trEl.querySelector("td.col-tag");
+      if (tagCell) toggleHide(tagCell, true);
+      continue;
+    }
+    [...trEl.children].forEach((cell, idx) => {
+      if (cell.classList.contains("ck") || cell.classList.contains("actions") || idx === firstData) toggleHide(cell, false);
+      else toggleHide(cell, hideSet.has(idx));
+    });
+  }
+  if (changed) { spanRows(); fitColumns(); }
+}
+function closeDrawerAndFocus() {
+  const v = ui.view, prevKey = activeKey(v);
+  closeDetail(); closePod(); render();
+  if (!prevKey) return;
+  const escKey = CSS.escape(prevKey);
+  const target = $("content").querySelector(`.sp-item[data-spkey="${escKey}"], tbody tr.row[data-key="${escKey}"]`);
+  if (target) {
+    if (!target.hasAttribute("tabindex")) target.setAttribute("tabindex", "-1");
+    target.focus({ preventScroll: true });
+  }
+}
+function drawerBounds(m, wsW) {
+  const narrow = window.innerWidth <= 900;
+  if (m === "split") {
+    const min = narrow ? 170 : 180;
+    const pct = narrow ? 0.42 : 0.46;
+    const max = Math.max(min, Math.min(480, Math.floor(wsW * pct), Math.floor(wsW - (narrow ? 200 : 260))));
+    return { min, max };
+  }
+  if (narrow || (wsW > 0 && wsW < 545)) return { min: 240, max: Math.max(240, Math.floor(wsW)) };
+  const max = Math.max(300, Math.min(Math.floor(wsW * 0.76), Math.floor(wsW - 245)));
+  return { min: 300, max };
+}
+function clampDrawerSize(m, raw, wsW) {
+  const { min, max } = drawerBounds(m, wsW);
+  return Math.max(min, Math.min(max, Math.round(raw)));
+}
+function applyDrawerVars(ws, m) {
+  const zoom = Number(prefs.scale) || 1;
+  const wsW = ws.getBoundingClientRect().width / zoom;
+  ws.classList.toggle("dr-overlay", m === "table" && ws.classList.contains("has-drawer") && wsW > 0 && wsW < 545);
+  const rawSplit = Number(prefs.splitLeftWidth);
+  if (prefs.splitLeftWidth != null && Number.isFinite(rawSplit) && rawSplit > 0) {
+    const val = wsW > 0 ? clampDrawerSize("split", rawSplit, wsW) : Math.max(170, Math.min(480, Math.round(rawSplit)));
+    ws.style.setProperty("--split-left-w", `${val}px`);
+  } else ws.style.removeProperty("--split-left-w");
+  const rawDrawer = Number(prefs.drawerWidth);
+  if (prefs.drawerWidth != null && Number.isFinite(rawDrawer) && rawDrawer > 0) {
+    const val = wsW > 0 ? clampDrawerSize("table", rawDrawer, wsW) : Math.max(240, Math.round(rawDrawer));
+    ws.style.setProperty("--drawer-w", `${val}px`);
+  } else ws.style.removeProperty("--drawer-w");
+  const grip = $("ws-grip");
+  if (grip && !grip.hidden && wsW > 0) {
+    const { min, max } = drawerBounds(m, wsW);
+    const measured = Math.round(((m === "split" ? $("content") : $("dr-pane")).getBoundingClientRect().width || 0) / zoom);
+    grip.setAttribute("aria-valuemin", String(min));
+    grip.setAttribute("aria-valuemax", String(max));
+    grip.setAttribute("aria-valuenow", String(clampDrawerSize(m, measured || (m === "split" ? 300 : Math.round(wsW * 0.52)), wsW)));
+  }
+}
+function syncDrawerShell(supported) {
+  const ws = $("ws-split"), pane = $("dr-pane"), grip = $("ws-grip"), v = ui.view;
+  const canSplit = supported && DR_VIEWS.has(v) && listPage(v);
+  if (!canSplit) {
+    ws.classList.remove("mode-table", "mode-split", "has-drawer", "dr-overlay");
+    pane.hidden = true; grip.hidden = true;
+    if (pane.childElementCount) { pane.innerHTML = ""; delete pane.dataset.imgd; pane._vnHtml = ""; }
+    return;
+  }
+  const m = listMode(), active = hasActiveDetail(v) && !ui.drawer.full, showPane = m === "split" || active;
+  ws.classList.toggle("mode-table", m === "table");
+  ws.classList.toggle("mode-split", m === "split");
+  ws.classList.toggle("has-drawer", showPane);
+  pane.hidden = !showPane;
+  grip.hidden = !showPane;
+  applyDrawerVars(ws, m);
+  const gripLabel = tr("Drag to resize, double-click to reset");
+  grip.title = gripLabel;
+  grip.setAttribute("aria-label", gripLabel);
+  if (m === "table") markDrawerTable(v, showPane);
+  if (!showPane) {
+    if (pane.childElementCount) { pane.innerHTML = ""; delete pane.dataset.imgd; pane._vnHtml = ""; }
+    return;
+  }
+  if (!active) {
+    const ico = { containers: "cube", images: "stack", volumes: "database", networks: "network", pods: "pods", services: "services" }[v] || "cube";
+    const emptyHtml = `<div class="dr-empty"><div class="dr-empty-in"><svg viewBox="0 0 256 256" aria-hidden="true"><path d="${PH[ico]}"/></svg><h3>${tr("No selection")}</h3><p>${tr("Select an item to inspect its details.")}</p></div></div>`;
+    if (pane._emptyHtml !== emptyHtml || !pane.firstElementChild?.classList.contains("dr-empty")) {
+      pane.innerHTML = emptyHtml; pane._emptyHtml = emptyHtml; pane._vnHtml = ""; delete pane.dataset.imgd;
+    }
+    return;
+  }
+  pane._emptyHtml = "";
+  if (v === "containers") {
+    const f = document.activeElement, at = f?.closest?.("[data-envi]");
+    const keep = at && pane.contains(f) && [at.dataset.envi, f.classList.contains("k") ? "k" : "v", f.selectionStart, f.selectionEnd];
+    renderDetail(pane, true);
+    if (keep) { const el = pane.querySelector(`[data-envi="${keep[0]}"] .${keep[1]}`); el?.focus(); el?.setSelectionRange(keep[2], keep[3]); }
+  } else if (v === "images") renderImageDetail(pane, true);
+  else if (v === "volumes") renderVolumeDetail(pane, true);
+  else if (v === "networks") renderNetworkDetail(pane, true);
+  else if (v === "pods") renderPod(pane, true);
+  else if (v === "services") renderSvc(pane, true);
+}
+window.addEventListener("resize", () => {
+  const ws = $("ws-split");
+  if (ws && ws.classList.contains("has-drawer")) applyDrawerVars(ws, listMode());
+});
+$("hright").addEventListener("click", (ev) => {
+  if (!ev.target.closest("[data-drback]")) return;
+  ev.stopImmediatePropagation();
+  ui.drawer.full = false;
+  render();
+});
+$("dr-pane").addEventListener("scroll", closeMenu);
+$("ws-grip").addEventListener("pointerdown", (ev) => {
+  if (ev.button !== 0) return;
+  ev.preventDefault();
+  const grip = ev.currentTarget, ws = $("ws-split"), m = listMode(), zoom = Number(prefs.scale) || 1;
+  try { grip.setPointerCapture(ev.pointerId); } catch {}
+  document.body.classList.add("dr-resizing");
+  const rect = ws.getBoundingClientRect(), wsW = rect.width / zoom;
+  let lastVal = null;
+  const onMove = (e) => {
+    const isRtl = rtl();
+    if (m === "split") {
+      const raw = isRtl ? (rect.right - e.clientX) / zoom : (e.clientX - rect.left) / zoom;
+      lastVal = clampDrawerSize("split", raw, wsW);
+      ws.style.setProperty("--split-left-w", `${lastVal}px`);
+    } else {
+      const raw = isRtl ? (e.clientX - rect.left) / zoom : (rect.right - e.clientX) / zoom;
+      lastVal = clampDrawerSize("table", raw, wsW);
+      ws.style.setProperty("--drawer-w", `${lastVal}px`);
+    }
+    grip.setAttribute("aria-valuenow", String(lastVal));
+  };
+  const onUp = () => {
+    document.body.classList.remove("dr-resizing");
+    try { grip.releasePointerCapture(ev.pointerId); } catch {}
+    document.removeEventListener("pointermove", onMove);
+    document.removeEventListener("pointerup", onUp);
+    document.removeEventListener("pointercancel", onUp);
+    if (lastVal != null) setPref(m === "split" ? "splitLeftWidth" : "drawerWidth", lastVal);
+  };
+  document.addEventListener("pointermove", onMove);
+  document.addEventListener("pointerup", onUp);
+  document.addEventListener("pointercancel", onUp);
+});
+$("ws-grip").addEventListener("dblclick", () => setPref(listMode() === "split" ? "splitLeftWidth" : "drawerWidth", null));
+$("ws-grip").addEventListener("keydown", (ev) => {
+  const m = listMode(), key = m === "split" ? "splitLeftWidth" : "drawerWidth";
+  if (ev.key === "Home" || ev.key === "Enter") { ev.preventDefault(); setPref(key, null); return; }
+  if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+  ev.preventDefault();
+  const ws = $("ws-split"), grip = ev.currentTarget, zoom = Number(prefs.scale) || 1, wsW = ws.getBoundingClientRect().width / zoom;
+  const dir = (ev.key === "ArrowRight" ? 1 : -1) * (rtl() ? -1 : 1);
+  const delta = (m === "split" ? dir : -dir) * (ev.shiftKey ? 40 : 20);
+  const measured = ((m === "split" ? $("content") : $("dr-pane")).getBoundingClientRect().width || 0) / zoom;
+  const cur = measured > 0 ? clampDrawerSize(m, measured, wsW) : clampDrawerSize(m, Number(prefs[key]) || (m === "split" ? 300 : Math.round(wsW * 0.52)), wsW);
+  const next = clampDrawerSize(m, cur + delta, wsW);
+  ws.style.setProperty(m === "split" ? "--split-left-w" : "--drawer-w", `${next}px`);
+  const { min, max } = drawerBounds(m, wsW);
+  grip.setAttribute("aria-valuemin", String(min));
+  grip.setAttribute("aria-valuemax", String(max));
+  grip.setAttribute("aria-valuenow", String(next));
+  setPref(key, next);
+});
+$("content").addEventListener("keydown", (ev) => {
+  const item = ev.target.closest?.(".sp-item[data-spkey]");
+  if (!item) return;
+  const items = [...$("content").querySelectorAll(".sp-item[data-spkey]")];
+  const i = items.indexOf(item);
+  if (i < 0) return;
+  if (ev.key === "Enter" || ev.key === " ") {
+    ev.preventDefault();
+    item.click();
+    return;
+  }
+  const to = { ArrowDown: Math.min(items.length - 1, i + 1), ArrowUp: Math.max(0, i - 1), Home: 0, End: items.length - 1 }[ev.key];
+  if (to === undefined) return;
+  ev.preventDefault();
+  const next = items[to];
+  if (!next) return;
+  next.click();
+  const live = $("content").querySelector(`.sp-item[data-spkey="${CSS.escape(next.dataset.spkey)}"]`);
+  if (live) { live.focus(); live.scrollIntoView({ block: "nearest" }); }
+});
+let escHadLayer = false;
+window.addEventListener("keydown", (ev) => {
+  if (ev.key !== "Escape") return;
+  escHadLayer = Boolean(
+    document.querySelector(".scrim, .menu, #sh-modal, #sh-signin, #plpop, .need, dialog[open]") ||
+    !appCtxEl.hidden ||
+    pp.open ||
+    ($("pal") && !$("pal").hidden) ||
+    ($("updgate") && !$("updgate").hidden) ||
+    ui.need ||
+    (typeof star !== "undefined" && star.el) ||
+    ui.pick.keys.size ||
+    ui.pick.cur
+  );
+}, true);
+document.addEventListener("keydown", (ev) => {
+  if (ev.target.closest?.("input, textarea, select, [contenteditable]")) return;
+  if (ev.key === "Escape" && !escHadLayer && !ev.defaultPrevented && DR_VIEWS.has(ui.view) && hasActiveDetail(ui.view) && !ui.drawer.full && !document.querySelector(".scrim, .menu, #sh-modal, #sh-signin, #plpop, .need, dialog[open]")) {
+    closeDrawerAndFocus();
+  }
+});
 /* What a list holds less what's held for removal; then what the tab and the search leave. */
 function kept(v) {
   const L = LISTS[v], held = new Set(ui.batches.filter((b) => b.view === v).flatMap((b) => [...b.keys]));
@@ -14222,9 +14942,11 @@ const picks = (v) => (ui.pick.view === v ? ui.pick.keys : new Set());
 /* A list showing, not one thing's page and not an empty or stopped state. */
 function listPage(v = ui.view) {
   if (!LISTS[v] || ui.vm === "stopped") return false;
-  if (v === "containers") return !ui.detail;
-  if (v === "images") return !ui.imgd;
-  if (K8S_VIEWS.has(v)) return k8s.state === "running" && k8s.ready && !(v === "pods" ? k8s.detail : k8s.svc);
+  if (v === "containers") return !inFullDetail(v);
+  if (v === "images") return !inFullDetail(v);
+  if (v === "volumes") return !inFullDetail(v);
+  if (v === "networks") return !inFullDetail(v);
+  if (K8S_VIEWS.has(v)) return k8s.state === "running" && k8s.ready && !inFullDetail(v);
   if (v === "compose") return !cmp.open && !ui.detail;
   return v !== "builds" || ui.bl.items !== null;
 }
@@ -14360,8 +15082,8 @@ function pickAll(v) {
   render();
 }
 // A project's box: picks all its containers, or clears them when all are picked.
-// Opening a row is its name's click.
-const openRow = (tr) => tr?.querySelector(".link")?.click();
+// Opening a row is its name's click, or the row itself when it has no .link (Volumes, Networks).
+const openRow = (tr) => (tr?.querySelector(".link") || tr)?.click();
 $("content").addEventListener("click", (ev) => {
   if (!listPage() || !LISTS[ui.view].bulk) return;
   if (ev.target === $("content")) { if (ui.pick.keys.size || ui.pick.cur) unpick(); return; }
@@ -14378,7 +15100,7 @@ $("content").addEventListener("click", (ev) => {
    asks about deleting the picked ones. A focused button keeps Space and Return. */
 document.addEventListener("keydown", (ev) => {
   const v = ui.view, L = listPage() && LISTS[v], at = document.activeElement;
-  if (!L?.bulk || ev.altKey || document.querySelector(".scrim, .menu") || pp.open || ev.target.closest?.("input, textarea, select, [contenteditable]")) return;
+  if (!L?.bulk || (listMode() === "split" && DR_VIEWS.has(v)) || ev.altKey || document.querySelector(".scrim, .menu") || pp.open || ev.target.closest?.("input, textarea, select, [contenteditable]")) return;
   if (at && at !== document.body && !at.closest("#content table")) return;
   const pick = ui.pick, k = ev.key;
   if (MOD(ev) && !ev.shiftKey && k.toLowerCase() === "a") {
@@ -14829,7 +15551,7 @@ function ppPick(it) {
   return hostOf(repo) === HUB && !it.ref.includes("@") ? ppTo(repo, tag) : pullRef(it.ref);
 }
 function openPull(q = "") {
-  if (ui.view !== "images" || ui.imgd) show("images");
+  if (ui.view !== "images" || inFullDetail("images")) show("images");
   if (ui.pick.keys.size) unpick();
   Object.assign(pp, { open: true, q, sel: 0, repo: "", hub: null, signin: false });
   $("pp").hidden = false;
@@ -14916,7 +15638,7 @@ function cancelPull(name) {
   pullsChanged();
   setTimeout(() => { if (ui.pulls.get(name) === p) { ui.pulls.delete(name); pullsChanged(); } }, 2500);
 }
-const pullsChanged = () => (ui.view === "images" && !ui.imgd ? render() : renderStatus());
+const pullsChanged = () => (ui.view === "images" && !inFullDetail("images") ? render() : renderStatus());
 const pulling = (name) => ["asking", "pulling"].includes(ui.pulls.get(name)?.phase);
 const pullPct = (p) => (p.total ? Math.min(100, Math.floor(p.got / p.total * 100)) : 0);
 function pullEvent(e) {
@@ -14937,7 +15659,7 @@ function pullEvent(e) {
     if (e.error) {
       Object.assign(p, { phase: "failed", error: e.error, kind: pullKind(e.error, e.name) });
       // Away from Images, its row isn't there to say so.
-      if (ui.view !== "images" || ui.imgd) toast("error", e.error, e.op);
+      if (ui.view !== "images" || inFullDetail("images")) toast("error", e.error, e.op);
       if (p.kind === "notfound") hubAsk("search", split(e.name)[0].toLowerCase());
     } else Object.assign(p, { phase: "done", end: Date.now() });
   }
@@ -14993,7 +15715,7 @@ function pullRow(p) {
 function pullTick(p) {
   const t = $("sb-pullt");
   if (t) t.textContent = pullWord(); else renderStatus();
-  if (ui.view !== "images" || ui.imgd) return;
+  if (ui.view !== "images" || inFullDetail("images")) return;
   const cell = [...$("content").querySelectorAll("[data-pcell]")].find((c) => c.dataset.pcell === p.name), bar = cell?.querySelector(".pbar span");
   if (!cell) return listPage() ? render() : undefined;
   if (!bar) { cell.innerHTML = pullCell(p); return; }

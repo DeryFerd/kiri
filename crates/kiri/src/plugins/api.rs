@@ -269,6 +269,7 @@ pub fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream) -> Option<
                             continue;
                         }
                         // M3: sanitize directory mark fields (never pass raw SVG/HTML through to the window).
+                        // The icon goes through the same check as an installed plugin's.
                         let letters: String = entry["mark"]["letters"]
                             .as_str()
                             .unwrap_or("")
@@ -280,6 +281,7 @@ pub fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream) -> Option<
                             .as_str()
                             .filter(|c| c.len() == 7 && c.starts_with('#') && c[1..].bytes().all(|b| b.is_ascii_hexdigit()))
                             .unwrap_or("#64748B");
+                        let (svg, vb) = directory_icon(&entry["mark"]);
                         items.push(json!({
                             "id": id,
                             "name": entry["title"].as_str().unwrap_or(id),
@@ -296,7 +298,7 @@ pub fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream) -> Option<
                             "version": entry["version"].as_str().unwrap_or("0.1.0"),
                             "description": entry["description"].as_str().unwrap_or(""),
                             "runs": entry["runtime"].as_str().unwrap_or("wasm"),
-                            "mark": { "letters": letters, "colour": colour, "svg": "" },
+                            "mark": { "letters": letters, "colour": colour, "svg": svg, "vb": vb },
                             "perms": entry["perms"],
                             "sites": entry["sites"],
                             "bundle": entry["bundle"],
@@ -404,6 +406,17 @@ pub fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream) -> Option<
     Some(res)
 }
 
+/// A directory plugin's icon: the SVG file in the signed index's `mark.icon`, as the
+/// checked `<path>` and `viewBox` an installed plugin's icon gives. Empty when
+/// there is none or it doesn't pass, and the window shows the letters.
+fn directory_icon(mark: &Value) -> (String, String) {
+    let icon = mark["icon"].as_str().unwrap_or("").as_bytes();
+    match super::manifest::icon_path(icon) {
+        Some(path) => (path, super::manifest::icon_viewbox(icon)),
+        None => (String::new(), "0 0 24 24".into()),
+    }
+}
+
 fn stream_events(plugins: &super::Plugins, w: &mut UnixStream) -> io::Result<()> {
     let rx = plugins.subscribe();
     http::begin_stream(w, 200, "application/x-ndjson")?;
@@ -416,4 +429,21 @@ fn stream_events(plugins: &super::Plugins, w: &mut UnixStream) -> io::Result<()>
     }
     let _ = http::end(w);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_icon_passes_only_checked_paths() {
+        let good = json!({ "icon": r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 117"><path fill="red" d="M1 2h3z"/></svg>"# });
+        assert_eq!(directory_icon(&good), (r#"<path d="M1 2h3z"/>"#.to_owned(), "0 0 256 117".to_owned()));
+
+        let none = (String::new(), "0 0 24 24".to_owned());
+        assert_eq!(directory_icon(&json!({ "letters": "CF" })), none);
+        assert_eq!(directory_icon(&json!({ "icon": 7 })), none);
+        assert_eq!(directory_icon(&json!({ "icon": "<svg onload=\"alert(1)\"><script>alert(1)</script></svg>" })), none);
+        assert_eq!(directory_icon(&json!({ "icon": r#"<svg><path d="M0 0&quot; onload=x"/></svg>"# })), none);
+    }
 }

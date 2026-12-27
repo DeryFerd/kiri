@@ -1,6 +1,6 @@
 //! Accepts docker clients on the pipe and carries them over the bridge.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Stdio};
@@ -2418,22 +2418,28 @@ fn serve_shared(hub: &Hub, pipe: Arc<Pipe>) {
     // Whether the client's request has come, and is a HEAD: a refusal
     // waits for it (see `refuse_new`).
     let request = Arc::new(Arrival::default());
-    let port_op = Arc::new(AtomicBool::new(false));
+    let port_ops = Arc::new(Mutex::new(VecDeque::new()));
+    let upgraded = Arc::new(AtomicBool::new(false));
+    let overflowed = Arc::new(AtomicBool::new(false));
+    let mut req_tracker = HttpReqTracker::default();
+    let mut saw_port_op = false;
     let stopped_req = Arc::new(AtomicBool::new(false));
     let stop_seq = Arc::new(AtomicU64::new(0));
     let writer_done = Arc::new(AtomicBool::new(false));
-    let (p, b, w, r, po, sr, ss, wd) = (
+    let (p, b, w, r, po, up, ov, sr, ss, wd) = (
         pipe.clone(),
         bridge.clone(),
         window.clone(),
         request.clone(),
-        port_op.clone(),
+        port_ops.clone(),
+        upgraded.clone(),
+        overflowed.clone(),
         stopped_req.clone(),
         stop_seq.clone(),
         writer_done.clone(),
     );
     let Ok(writer) = crate::win::spawn_thread("kiri-pipe-tx", move || {
-        let ok = to_client(&p, &rx, &queued, &b, w.as_deref().map(|w| (id, w)), &r, &po, &sr, &ss);
+        let ok = to_client(&p, &rx, &queued, &b, w.as_deref().map(|w| (id, w)), &r, &po, &up, &ov, &sr, &ss);
         wd.store(true, Ordering::SeqCst);
         if let Some(ref w) = w {
             w.close();
@@ -2477,10 +2483,14 @@ fn serve_shared(hub: &Hub, pipe: Arc<Pipe>) {
                 set_stopped(false);
                 woke = true;
             }
-            if crate::ports::is_port_affecting_request(chunk) {
-                port_op.store(true, Ordering::SeqCst);
-                crate::ports::before_container_op();
-            }
+        }
+        // Incrementally frame every HTTP/1.x request on pooled/keep-alive pipe
+        // connections (skipping request bodies and stopping after 101 upgrades)
+        // so subsequent container create/start/stop/remove calls synchronize
+        // Windows port forwarding before returning.
+        if req_tracker.feed(chunk, &port_ops, &upgraded, &overflowed) {
+            saw_port_op = true;
+            crate::ports::before_container_op();
         }
         request.set(is_head(chunk));
         // Out of credit with the client gone (nothing to read its
@@ -2521,7 +2531,7 @@ fn serve_shared(hub: &Hub, pipe: Arc<Pipe>) {
             crate::engine::on_external_stop(seq);
         }
     }
-    if port_op.load(Ordering::Relaxed) {
+    if saw_port_op {
         crate::ports::notify();
     }
     let aborted = pipe.is_aborted();
@@ -2651,6 +2661,484 @@ fn gave_up(waited: Duration) -> bool {
     waited + BRIDGE_RETRY > BRIDGE_WAIT
 }
 
+const MAX_TRACKED_PORT_OPS: usize = 256;
+const MAX_HTTP_HEADER_BUF: usize = 64 * 1024;
+const MAX_STATUS_LINE_BUF: usize = 256;
+const MAX_CHUNK_LINE_BUF: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PortOpEntry {
+    port_op: bool,
+    is_head: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyFraming {
+    Fixed(usize),
+    Chunked,
+    UntilEof,
+}
+
+#[derive(Debug)]
+enum BodySkip {
+    Fixed(usize),
+    ChunkSize(Vec<u8>),
+    ChunkData(usize),
+    ChunkCrlf(usize),
+    ChunkTrailers(Vec<u8>),
+    UntilEof,
+}
+
+impl BodySkip {
+    /// Advances over `input`, returning `(bytes_consumed, finished)`.
+    fn advance(&mut self, input: &[u8]) -> (usize, bool) {
+        let mut pos = 0usize;
+        while pos < input.len() {
+            match self {
+                BodySkip::Fixed(rem) => {
+                    if *rem == 0 {
+                        return (pos, true);
+                    }
+                    let take = (*rem).min(input.len() - pos);
+                    *rem -= take;
+                    pos += take;
+                    if *rem == 0 {
+                        return (pos, true);
+                    }
+                }
+                BodySkip::ChunkSize(buf) => {
+                    let slice = &input[pos..];
+                    if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+                        let take = nl + 1;
+                        if buf.len().saturating_add(take) > MAX_CHUNK_LINE_BUF {
+                            *self = BodySkip::UntilEof;
+                            return (input.len(), false);
+                        }
+                        buf.extend_from_slice(&slice[..take]);
+                        pos += take;
+                        let line = std::str::from_utf8(buf).unwrap_or("").trim();
+                        let hex = line.split(';').next().unwrap_or("").trim();
+                        let Ok(sz) = usize::from_str_radix(hex, 16) else {
+                            *self = BodySkip::UntilEof;
+                            return (input.len(), false);
+                        };
+                        if sz == 0 {
+                            *self = BodySkip::ChunkTrailers(Vec::new());
+                        } else {
+                            *self = BodySkip::ChunkData(sz);
+                        }
+                    } else {
+                        if buf.len().saturating_add(slice.len()) > MAX_CHUNK_LINE_BUF {
+                            *self = BodySkip::UntilEof;
+                            return (input.len(), false);
+                        }
+                        buf.extend_from_slice(slice);
+                        return (input.len(), false);
+                    }
+                }
+                BodySkip::ChunkData(rem) => {
+                    let take = (*rem).min(input.len() - pos);
+                    *rem -= take;
+                    pos += take;
+                    if *rem == 0 {
+                        *self = BodySkip::ChunkCrlf(2);
+                    }
+                }
+                BodySkip::ChunkCrlf(rem) => {
+                    let take = (*rem).min(input.len() - pos);
+                    *rem -= take;
+                    pos += take;
+                    if *rem == 0 {
+                        *self = BodySkip::ChunkSize(Vec::new());
+                    }
+                }
+                BodySkip::ChunkTrailers(buf) => {
+                    let slice = &input[pos..];
+                    if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+                        let take = nl + 1;
+                        if buf.len().saturating_add(take) > MAX_HTTP_HEADER_BUF {
+                            *self = BodySkip::UntilEof;
+                            return (input.len(), false);
+                        }
+                        buf.extend_from_slice(&slice[..take]);
+                        pos += take;
+                        let is_empty_line = buf.as_slice() == b"\r\n" || buf.as_slice() == b"\n";
+                        buf.clear();
+                        if is_empty_line {
+                            return (pos, true);
+                        }
+                    } else {
+                        if buf.len().saturating_add(slice.len()) > MAX_HTTP_HEADER_BUF {
+                            *self = BodySkip::UntilEof;
+                            return (input.len(), false);
+                        }
+                        buf.extend_from_slice(slice);
+                        return (input.len(), false);
+                    }
+                }
+                BodySkip::UntilEof => return (input.len(), false),
+            }
+        }
+        (pos, matches!(self, BodySkip::Fixed(0)))
+    }
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+}
+
+fn parse_content_length_value(val: &str) -> Option<usize> {
+    let mut agreed: Option<usize> = None;
+    for part in val.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let n = trimmed.parse::<usize>().ok()?;
+        match agreed {
+            Some(prev) if prev != n => return None,
+            _ => agreed = Some(n),
+        }
+    }
+    agreed
+}
+
+fn parse_body_framing(headers: &[u8], no_body: bool, is_request: bool) -> BodyFraming {
+    if no_body {
+        return BodyFraming::Fixed(0);
+    }
+    let text = std::str::from_utf8(headers).unwrap_or("");
+    let mut chunked = false;
+    let mut content_length: Option<usize> = None;
+    let mut bad_length = false;
+    for line in text.split("\r\n").skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            if val.to_ascii_lowercase().contains("chunked") {
+                chunked = true;
+            }
+        } else if name.eq_ignore_ascii_case("content-length") {
+            match parse_content_length_value(val) {
+                Some(n) => {
+                    if let Some(prev) = content_length
+                        && prev != n
+                    {
+                        bad_length = true;
+                    }
+                    content_length = Some(n);
+                }
+                None => bad_length = true,
+            }
+        }
+    }
+    if chunked {
+        BodyFraming::Chunked
+    } else if bad_length {
+        BodyFraming::UntilEof
+    } else if let Some(n) = content_length {
+        BodyFraming::Fixed(n)
+    } else if is_request {
+        BodyFraming::Fixed(0)
+    } else {
+        BodyFraming::UntilEof
+    }
+}
+
+/// Incremental HTTP/1.x request framer for the client -> engine stream.
+/// Handles split request headers, multiple pipelined requests in one chunk,
+/// Content-Length and chunked bodies, and stops immediately after 101 upgrades.
+#[derive(Debug)]
+enum HttpReqTracker {
+    Head(Vec<u8>),
+    Body(BodySkip),
+    Stopped,
+}
+
+impl Default for HttpReqTracker {
+    fn default() -> Self {
+        Self::Head(Vec::new())
+    }
+}
+
+impl HttpReqTracker {
+    fn feed(
+        &mut self,
+        chunk: &[u8],
+        port_ops: &Mutex<VecDeque<PortOpEntry>>,
+        upgraded: &AtomicBool,
+        overflowed: &AtomicBool,
+    ) -> bool {
+        let mut saw_port_op = false;
+        let mut pos = 0usize;
+        while pos < chunk.len() {
+            if upgraded.load(Ordering::Acquire) {
+                *self = Self::Stopped;
+                break;
+            }
+            match self {
+                Self::Stopped => break,
+                Self::Head(buf) => {
+                    let prev_len = buf.len();
+                    let rem = &chunk[pos..];
+                    let search_start = prev_len.saturating_sub(3);
+                    let take = rem.len().min(MAX_HTTP_HEADER_BUF.saturating_sub(prev_len) + 4);
+                    buf.extend_from_slice(&rem[..take]);
+                    if let Some(end) = find_header_end(&buf[search_start..]).map(|i| search_start + i) {
+                        let consumed_from_chunk = end - prev_len;
+                        pos += consumed_from_chunk;
+                        let head = buf[..end].to_vec();
+                        let port_op = crate::ports::is_port_affecting_request(&head);
+                        let head_req = is_head(&head);
+                        if port_op {
+                            saw_port_op = true;
+                        }
+                        {
+                            let mut q = port_ops.lock().unwrap_or_else(PoisonError::into_inner);
+                            if overflowed.load(Ordering::Acquire) || q.len() >= MAX_TRACKED_PORT_OPS {
+                                // Once overflow triggers, stop pushing new entries so
+                                // already-queued requests stay 1:1 aligned with their
+                                // replies and all later 2xx responses hit the overflow
+                                // fallback once the queue drains.
+                                overflowed.store(true, Ordering::Release);
+                            } else {
+                                q.push_back(PortOpEntry { port_op, is_head: head_req });
+                            }
+                        }
+                        match parse_body_framing(&head, false, true) {
+                            BodyFraming::Fixed(0) => {
+                                buf.clear();
+                            }
+                            BodyFraming::Fixed(n) => {
+                                *self = Self::Body(BodySkip::Fixed(n));
+                            }
+                            BodyFraming::Chunked => {
+                                *self = Self::Body(BodySkip::ChunkSize(Vec::new()));
+                            }
+                            BodyFraming::UntilEof => {
+                                *self = Self::Stopped;
+                            }
+                        }
+                    } else if buf.len() > MAX_HTTP_HEADER_BUF {
+                        *self = Self::Stopped;
+                        break;
+                    } else {
+                        pos += take;
+                    }
+                }
+                Self::Body(skip) => {
+                    let (consumed, done) = skip.advance(&chunk[pos..]);
+                    pos += consumed;
+                    if done {
+                        *self = Self::Head(Vec::new());
+                    }
+                }
+            }
+        }
+        saw_port_op
+    }
+}
+
+fn parse_http_status_code(line: &[u8]) -> Option<u16> {
+    let rest = line.strip_prefix(b"HTTP/1.1 ").or_else(|| line.strip_prefix(b"HTTP/1.0 "))?;
+    if rest.len() < 3 {
+        return None;
+    }
+    std::str::from_utf8(&rest[..3]).ok()?.parse::<u16>().ok()
+}
+
+fn could_be_http_status_prefix(buf: &[u8]) -> bool {
+    const P11: &[u8] = b"HTTP/1.1 ";
+    const P10: &[u8] = b"HTTP/1.0 ";
+    let n = buf.len().min(P11.len());
+    buf[..n] == P11[..n] || buf[..n] == P10[..n]
+}
+
+/// Incremental HTTP/1.x response framer for the engine -> client stream.
+/// Holds an incomplete status line (up to `\r\n`) so split writes like
+/// `"HTTP/1.1 "` + `"204 No Content\r\n"` never lose port synchronization,
+/// emits `(sync_before_write, bytes)` segments, skips response bodies, and
+/// transitions both directions to pass-through on `101 Switching Protocols`.
+#[derive(Debug)]
+enum HttpRespTracker {
+    StatusLine(Vec<u8>),
+    InterimHeaders(Vec<u8>),
+    Headers { status: u16, is_head: bool, buf: Vec<u8> },
+    Body(BodySkip),
+    Upgraded,
+}
+
+impl Default for HttpRespTracker {
+    fn default() -> Self {
+        Self::StatusLine(Vec::new())
+    }
+}
+
+impl HttpRespTracker {
+    fn push_bytes(out: &mut Vec<(bool, Vec<u8>)>, sync_before: bool, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if !sync_before
+            && let Some(last) = out.last_mut()
+        {
+            last.1.extend_from_slice(bytes);
+            return;
+        }
+        out.push((sync_before, bytes.to_vec()));
+    }
+
+    fn feed(
+        &mut self,
+        chunk: &[u8],
+        port_ops: &Mutex<VecDeque<PortOpEntry>>,
+        upgraded: &AtomicBool,
+        overflowed: &AtomicBool,
+    ) -> Vec<(bool, Vec<u8>)> {
+        let mut out: Vec<(bool, Vec<u8>)> = Vec::new();
+        let mut pos = 0usize;
+        while pos < chunk.len() {
+            match self {
+                Self::Upgraded => {
+                    Self::push_bytes(&mut out, false, &chunk[pos..]);
+                    break;
+                }
+                Self::StatusLine(buf) => {
+                    let slice = &chunk[pos..];
+                    if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+                        let take = nl + 1;
+                        buf.extend_from_slice(&slice[..take]);
+                        pos += take;
+                        let line = std::mem::take(buf);
+                        let Some(status) = parse_http_status_code(&line) else {
+                            Self::push_bytes(&mut out, false, &line);
+                            *self = Self::Upgraded;
+                            continue;
+                        };
+                        if status == 101 {
+                            upgraded.store(true, Ordering::Release);
+                            let _ = port_ops.lock().unwrap_or_else(PoisonError::into_inner).pop_front();
+                            Self::push_bytes(&mut out, false, &line);
+                            *self = Self::Upgraded;
+                        } else if (100..200).contains(&status) {
+                            // Interim 1xx (e.g. 100 Continue): keep the request entry.
+                            Self::push_bytes(&mut out, false, &line);
+                            *self = Self::InterimHeaders(Vec::new());
+                        } else {
+                            let entry = port_ops
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .pop_front();
+                            let (port_op, is_head) = match entry {
+                                Some(e) => (e.port_op, e.is_head),
+                                None => (overflowed.load(Ordering::Acquire), false),
+                            };
+                            let sync = port_op && (200..300).contains(&status);
+                            Self::push_bytes(&mut out, sync, &line);
+                            *self = Self::Headers { status, is_head, buf: line };
+                        }
+                    } else {
+                        buf.extend_from_slice(slice);
+                        pos = chunk.len();
+                        if buf.len() > MAX_STATUS_LINE_BUF || !could_be_http_status_prefix(buf) {
+                            let flush = std::mem::take(buf);
+                            Self::push_bytes(&mut out, false, &flush);
+                            *self = Self::Upgraded;
+                        }
+                    }
+                }
+                Self::InterimHeaders(buf) => {
+                    let slice = &chunk[pos..];
+                    if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+                        let take = nl + 1;
+                        Self::push_bytes(&mut out, false, &slice[..take]);
+                        buf.extend_from_slice(&slice[..take]);
+                        pos += take;
+                        let is_empty = buf.as_slice() == b"\r\n" || buf.as_slice() == b"\n";
+                        buf.clear();
+                        if is_empty {
+                            *self = Self::StatusLine(Vec::new());
+                        }
+                    } else {
+                        Self::push_bytes(&mut out, false, slice);
+                        buf.extend_from_slice(slice);
+                        pos = chunk.len();
+                        if buf.len() > MAX_HTTP_HEADER_BUF {
+                            *self = Self::Upgraded;
+                        }
+                    }
+                }
+                Self::Headers { status, is_head, buf } => {
+                    let prev_len = buf.len();
+                    let rem = &chunk[pos..];
+                    let search_start = prev_len.saturating_sub(3);
+                    let take = rem.len().min(MAX_HTTP_HEADER_BUF.saturating_sub(prev_len) + 4);
+                    buf.extend_from_slice(&rem[..take]);
+                    if let Some(end) = find_header_end(&buf[search_start..]).map(|i| search_start + i) {
+                        let consumed = end - prev_len;
+                        Self::push_bytes(&mut out, false, &rem[..consumed]);
+                        pos += consumed;
+                        let no_body = *is_head || *status == 204 || *status == 304 || (100..200).contains(status);
+                        match parse_body_framing(&buf[..end], no_body, false) {
+                            BodyFraming::Fixed(0) => {
+                                *self = Self::StatusLine(Vec::new());
+                            }
+                            BodyFraming::Fixed(n) => {
+                                *self = Self::Body(BodySkip::Fixed(n));
+                            }
+                            BodyFraming::Chunked => {
+                                *self = Self::Body(BodySkip::ChunkSize(Vec::new()));
+                            }
+                            BodyFraming::UntilEof => {
+                                *self = Self::Body(BodySkip::UntilEof);
+                            }
+                        }
+                    } else {
+                        Self::push_bytes(&mut out, false, &rem[..take]);
+                        pos += take;
+                        if buf.len() > MAX_HTTP_HEADER_BUF {
+                            *self = Self::Upgraded;
+                        }
+                    }
+                }
+                Self::Body(skip) => {
+                    let (consumed, done) = skip.advance(&chunk[pos..]);
+                    Self::push_bytes(&mut out, false, &chunk[pos..pos + consumed]);
+                    pos += consumed;
+                    if done {
+                        *self = Self::StatusLine(Vec::new());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn finish(
+        &mut self,
+        port_ops: &Mutex<VecDeque<PortOpEntry>>,
+        upgraded: &AtomicBool,
+        overflowed: &AtomicBool,
+    ) -> (bool, Vec<u8>) {
+        let held = match self {
+            Self::StatusLine(buf) => std::mem::take(buf),
+            _ => Vec::new(),
+        };
+        let sync = !upgraded.load(Ordering::Acquire)
+            && (overflowed.load(Ordering::Acquire)
+                || port_ops
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .drain(..)
+                    .any(|e| e.port_op));
+        (sync, held)
+    }
+}
+
 /// Writes the bridge's replies to the client, acknowledging them to the
 /// bridge (`credit`) as they go when it does flow control. True if they
 /// ended with EOF, or the client was told why the engine could not serve
@@ -2663,12 +3151,15 @@ fn to_client(
     bridge: &Bridge,
     credit: Option<(u32, &Window)>,
     request: &Arrival,
-    port_op: &AtomicBool,
+    port_ops: &Mutex<VecDeque<PortOpEntry>>,
+    upgraded: &AtomicBool,
+    overflowed: &AtomicBool,
     stopped_req: &AtomicBool,
     stop_seq: &AtomicU64,
 ) -> bool {
     let mut done = 0usize;
     let mut answered = false;
+    let mut resp_tracker = HttpRespTracker::default();
     loop {
         if pipe.is_aborted() {
             break;
@@ -2683,19 +3174,33 @@ fn to_client(
         }
         match reply {
             Reply::Data(d) => {
-                if !answered
-                    && stopped_req.load(Ordering::SeqCst)
-                    && (d.starts_with(b"HTTP/1.1 2") || d.starts_with(b"HTTP/1.0 2"))
-                {
-                    stop_seq.store(set_stopped(true), Ordering::SeqCst);
+                // Synchronize Windows port forwarders BEFORE returning the HTTP
+                // response for a port-affecting request so immediate client
+                // connections on pooled keep-alive sockets never race forwarding.
+                let segments = resp_tracker.feed(&d, port_ops, upgraded, overflowed);
+                let mut write_err = false;
+                for (sync_before, bytes) in segments {
+                    if !answered
+                        && stopped_req.load(Ordering::SeqCst)
+                        && (bytes.starts_with(b"HTTP/1.1 2") || bytes.starts_with(b"HTTP/1.0 2"))
+                    {
+                        stop_seq.store(set_stopped(true), Ordering::SeqCst);
+                    }
+                    if sync_before {
+                        crate::ports::after_container_op();
+                    }
+                    if pipe.write(&bytes).is_err() {
+                        write_err = true;
+                        break;
+                    }
+                    if !answered {
+                        bridge.told(None);
+                    }
+                    answered = true;
                 }
-                if pipe.write(&d).is_err() {
+                if write_err {
                     break;
                 }
-                if !answered {
-                    bridge.told(None);
-                }
-                answered = true;
                 queued.fetch_sub(d.len(), Ordering::SeqCst);
                 done += d.len();
                 if let Some((id, _)) = credit
@@ -2709,8 +3214,12 @@ fn to_client(
             // that is EOF reads as one only with no data queued ahead of
             // it; behind data it is merged away and the client waits on.
             Reply::Eof => {
-                if port_op.load(Ordering::Relaxed) {
+                let (pending_port, held) = resp_tracker.finish(port_ops, upgraded, overflowed);
+                if pending_port {
                     crate::ports::after_container_op();
+                }
+                if !held.is_empty() && pipe.write(&held).is_err() {
+                    break;
                 }
                 pipe.flush();
                 let ok = !pipe.is_aborted() && pipe.write(&[]).is_ok();
@@ -4561,5 +5070,122 @@ mod tests {
             assert_eq!(String::from_utf8_lossy(&reply), "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK");
             srv.join().unwrap();
         }
+    }
+
+    #[test]
+    fn pooled_keep_alive_port_ops_sync_before_2xx_and_skip_1xx_and_errors() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let port_ops = Mutex::new(VecDeque::new());
+        let upgraded = AtomicBool::new(false);
+        let overflowed = AtomicBool::new(false);
+        let mut req = super::HttpReqTracker::default();
+        let mut resp = super::HttpRespTracker::default();
+
+        // 1. Two pipelined requests in ONE chunk (GET /_ping + POST /start),
+        //    with both responses arriving in ONE chunk: ping does not sync,
+        //    start syncs BEFORE its 204 bytes are emitted.
+        assert!(req.feed(
+            b"GET /_ping HTTP/1.1\r\nHost: d\r\n\r\nPOST /v1.47/containers/x/start HTTP/1.1\r\nHost: d\r\n\r\n",
+            &port_ops,
+            &upgraded,
+            &overflowed,
+        ));
+        let segs = resp.feed(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2, 2\r\n\r\nOKHTTP/1.1 204 No Content\r\n\r\n",
+            &port_ops,
+            &upgraded,
+            &overflowed,
+        );
+        assert_eq!(segs.len(), 2);
+        assert!(!segs[0].0);
+        assert_eq!(segs[0].1, b"HTTP/1.1 200 OK\r\nContent-Length: 2, 2\r\n\r\nOK");
+        assert!(segs[1].0, "POST /start 204 must sync before write");
+        assert_eq!(segs[1].1, b"HTTP/1.1 204 No Content\r\n\r\n");
+        assert!(port_ops.lock().unwrap().is_empty());
+
+        // 2. Fragmented request line + fragmented response status line ("HTTP/1.1 "
+        //    separate from "204 No Content\r\n") + 100 Continue interim response.
+        assert!(!req.feed(b"POST /v1.47/containers/", &port_ops, &upgraded, &overflowed));
+        assert!(req.feed(b"x/start HTTP/1.1\r\nHost: d\r\n\r\n", &port_ops, &upgraded, &overflowed));
+        let s_cont = resp.feed(b"HTTP/1.1 100 Continue\r\n\r\n", &port_ops, &upgraded, &overflowed);
+        assert_eq!(s_cont, vec![(false, b"HTTP/1.1 100 Continue\r\n\r\n".to_vec())]);
+        assert!(resp.feed(b"HTTP/1.1 ", &port_ops, &upgraded, &overflowed).is_empty(), "incomplete status line held");
+        let s_204 = resp.feed(b"204 No Content\r\n\r\n", &port_ops, &upgraded, &overflowed);
+        assert_eq!(s_204, vec![(true, b"HTTP/1.1 204 No Content\r\n\r\n".to_vec())]);
+        assert!(port_ops.lock().unwrap().is_empty());
+
+        // 3. Request body chunk beginning with `GET / HTTP/1.1` (PUT /archive)
+        //    and chunked body with a 512-byte chunk extension (>256, <=1024)
+        //    must NOT shift the port_ops queue for the following POST /start.
+        let fake_tar_body = b"GET / HTTP/1.1\r\nHost: fake\r\n\r\n";
+        let put_head = format!(
+            "PUT /v1.47/containers/x/archive?path=/tmp HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            fake_tar_body.len()
+        );
+        assert!(!req.feed(put_head.as_bytes(), &port_ops, &upgraded, &overflowed));
+        assert!(!req.feed(fake_tar_body, &port_ops, &upgraded, &overflowed));
+        let ext = "x".repeat(512);
+        let chunked_put = format!(
+            "PUT /v1.47/containers/x/archive?path=/tmp HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2;{ext}\r\nhi\r\n0\r\n\r\n"
+        );
+        assert!(!req.feed(chunked_put.as_bytes(), &port_ops, &upgraded, &overflowed));
+        assert!(req.feed(b"POST /v1.47/containers/x/start HTTP/1.1\r\n\r\n", &port_ops, &upgraded, &overflowed));
+        let s_put1 = resp.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", &port_ops, &upgraded, &overflowed);
+        assert_eq!(s_put1, vec![(false, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec())]);
+        let s_put2 = resp.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", &port_ops, &upgraded, &overflowed);
+        assert_eq!(s_put2, vec![(false, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec())]);
+        let s_start = resp.feed(b"HTTP/1.1 204 No Content\r\n\r\n", &port_ops, &upgraded, &overflowed);
+        assert_eq!(s_start, vec![(true, b"HTTP/1.1 204 No Content\r\n\r\n".to_vec())]);
+        assert!(port_ops.lock().unwrap().is_empty());
+
+        // 4. Failed port op (404) pops without syncing; POST /exec is non-port-affecting.
+        assert!(req.feed(b"DELETE /v1.47/containers/y?force=1 HTTP/1.1\r\n\r\n", &port_ops, &upgraded, &overflowed));
+        let s_404 = resp.feed(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", &port_ops, &upgraded, &overflowed);
+        assert_eq!(s_404, vec![(false, b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec())]);
+        assert!(!req.feed(b"POST /v1.47/containers/x/exec HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}", &port_ops, &upgraded, &overflowed));
+        let s_exec = resp.feed(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{}", &port_ops, &upgraded, &overflowed);
+        assert_eq!(s_exec, vec![(false, b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{}".to_vec())]);
+
+        // 5. FIFO overflow latches fallback and NEVER re-queues after draining a slot,
+        //    so queued entries 1..=256 stay 1:1 aligned and #257 (/start) syncs on time.
+        let ov_q = Mutex::new(VecDeque::new());
+        let ov_up = AtomicBool::new(false);
+        let ov_flag = AtomicBool::new(false);
+        let mut ov_req = super::HttpReqTracker::default();
+        let mut ov_resp = super::HttpRespTracker::default();
+        for _ in 0..super::MAX_TRACKED_PORT_OPS {
+            ov_req.feed(b"GET /_ping HTTP/1.1\r\n\r\n", &ov_q, &ov_up, &ov_flag);
+        }
+        assert!(!ov_flag.load(Ordering::Acquire));
+        // Request #257 overflows the FIFO.
+        assert!(ov_req.feed(b"POST /v1.47/containers/x/start HTTP/1.1\r\n\r\n", &ov_q, &ov_up, &ov_flag));
+        assert!(ov_flag.load(Ordering::Acquire));
+        // Drain one reply, then send another ping (#258): must NOT re-enter the queue.
+        let r1 = ov_resp.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK", &ov_q, &ov_up, &ov_flag);
+        assert_eq!(r1, vec![(false, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".to_vec())]);
+        assert!(!ov_req.feed(b"GET /_ping HTTP/1.1\r\n\r\n", &ov_q, &ov_up, &ov_flag));
+        assert_eq!(ov_q.lock().unwrap().len(), super::MAX_TRACKED_PORT_OPS - 1);
+        // Drain remaining 255 queued pings (none sync).
+        for _ in 1..super::MAX_TRACKED_PORT_OPS {
+            let r = ov_resp.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK", &ov_q, &ov_up, &ov_flag);
+            assert!(!r[0].0);
+        }
+        // Reply #257 (POST /start 204) hits the overflow fallback and syncs before write.
+        let s_ov = ov_resp.feed(b"HTTP/1.1 204 No Content\r\n\r\n", &ov_q, &ov_up, &ov_flag);
+        assert_eq!(s_ov, vec![(true, b"HTTP/1.1 204 No Content\r\n\r\n".to_vec())]);
+
+        // 6. Upgraded stream (101 Switching Protocols) stops BOTH request and response
+        //    tracking so stdin/stdout containing HTTP lines never sync or grow the queue.
+        assert!(!req.feed(b"POST /v1.47/containers/x/attach HTTP/1.1\r\n\r\n", &port_ops, &upgraded, &overflowed));
+        let s_101 = resp.feed(b"HTTP/1.1 101 UPGRADED\r\n\r\n", &port_ops, &upgraded, &overflowed);
+        assert_eq!(s_101, vec![(false, b"HTTP/1.1 101 UPGRADED\r\n\r\n".to_vec())]);
+        assert!(upgraded.load(Ordering::Acquire));
+        assert!(!req.feed(b"POST /v1.47/containers/x/start HTTP/1.1\r\n\r\n", &port_ops, &upgraded, &overflowed));
+        assert!(port_ops.lock().unwrap().is_empty());
+        let s_raw = resp.feed(b"HTTP/1.1 200 OK\r\n\r\n", &port_ops, &upgraded, &overflowed);
+        assert_eq!(s_raw, vec![(false, b"HTTP/1.1 200 OK\r\n\r\n".to_vec())]);
     }
 }

@@ -13,8 +13,9 @@
    same-repo `#N` matched by GitHub's closing keywords (`fix`, `fixes`, `fixed`,
    `close`, `closes`, `closed`, `resolve`, `resolves`, `resolved`) in commit
    messages in `base..head`, `PR_TITLE`, or `PR_BODY` must appear in the second
-   column of `tests/regressions.tsv`, unless `--skip-issue-check` is set (from
-   the `no-regression-needed` pull request label).
+   column of `tests/regressions/*.tsv` (or `tests/regressions.tsv`), unless
+   `--skip-issue-check` is set (from the `no-regression-needed` pull request
+   label).
 
 Standard library only.
 
@@ -482,21 +483,75 @@ def extract_closing_issues(text):
     return out
 
 
-def regressions_issues(table_path):
+def _has_symlink_component(repo, rel_posix):
+    cur = pathlib.Path(repo)
+    for part in pathlib.PurePosixPath(rel_posix).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
+def regressions_issues(table_path, repo=None):
+    if table_path is None:
+        return set()
+    path = pathlib.Path(table_path)
+    if path.is_symlink():
+        return set()
+    if repo is not None:
+        repo = pathlib.Path(repo)
+        if path.is_relative_to(repo):
+            rel = pathlib.Path(os.path.relpath(path, repo)).as_posix()
+            if _has_symlink_component(repo, rel):
+                return set()
+    if path.is_dir():
+        files = sorted(
+            p
+            for p in path.iterdir()
+            if not p.is_symlink() and p.is_file() and p.name.endswith(".tsv") and not p.name.startswith(".")
+        )
+    elif path.is_file():
+        files = [path]
+    else:
+        files = []
     issues = set()
-    for line in pathlib.Path(table_path).read_text(encoding="utf-8").splitlines():
-        if not line.strip() or line.startswith("#"):
-            continue
-        cols = line.split("\t")
-        if len(cols) == 3 and re.fullmatch(r"#[0-9]+", cols[1]) and cols[2].strip():
-            issues.add(cols[1])
+    for f in files:
+        for line in f.read_text(encoding="utf-8").splitlines():
+            if not line.strip() or line.startswith("#"):
+                continue
+            cols = line.split("\t")
+            if len(cols) == 3 and re.fullmatch(r"#[0-9]+", cols[1]) and cols[2].strip():
+                issues.add(cols[1])
     return issues
+
+
+def default_regressions_table(repo):
+    repo = pathlib.Path(repo)
+    if (repo / "tests").is_symlink():
+        return None, "tests/regressions/"
+    reg_dir = repo / "tests/regressions"
+    legacy = repo / "tests/regressions.tsv"
+    reg_present = reg_dir.exists() or reg_dir.is_symlink()
+    legacy_present = legacy.exists() or legacy.is_symlink()
+    if reg_present and legacy_present:
+        return None, "tests/regressions/"
+    if reg_dir.is_symlink() or legacy.is_symlink():
+        return None, "tests/regressions/"
+    if reg_dir.is_dir():
+        return reg_dir, "tests/regressions/"
+    return legacy, "tests/regressions.tsv"
 
 
 def check_closing_issues(repo=REPO, commit_messages=(), pr_title="", pr_body="", table_path=None):
     repo = pathlib.Path(repo)
-    table = pathlib.Path(table_path) if table_path is not None else repo / "tests/regressions.tsv"
-    covered = regressions_issues(table)
+    if table_path is not None:
+        table = pathlib.Path(table_path)
+        table_label = (
+            os.path.relpath(table, repo) if table.is_relative_to(repo) else str(table)
+        )
+    else:
+        table, table_label = default_regressions_table(repo)
+    covered = regressions_issues(table, repo=repo)
     sources = []
     for msg in commit_messages:
         for issue in extract_closing_issues(msg):
@@ -520,8 +575,8 @@ def check_closing_issues(repo=REPO, commit_messages=(), pr_title="", pr_body="",
         if issue not in covered:
             places = ", ".join(by_issue[issue])
             errors.append(
-                f"tests/regressions.tsv: missing regression check for {issue} (referenced in {places}). "
-                f"Add an executable check for {issue} to tests/regressions.tsv, or add the pull request "
+                f"{table_label}: missing regression check for {issue} (referenced in {places}). "
+                f"Add an executable check for {issue} to {table_label}, or add the pull request "
                 "label no-regression-needed if no regression test applies."
             )
     return errors
@@ -598,7 +653,7 @@ def main(argv=None):
     parser.add_argument(
         "--skip-issue-check",
         action="store_true",
-        help="Skip the Fixes/Closes/Resolves #N -> tests/regressions.tsv check (label no-regression-needed)",
+        help="Skip the Fixes/Closes/Resolves #N -> regressions table check (label no-regression-needed)",
     )
     args = parser.parse_args(argv)
 

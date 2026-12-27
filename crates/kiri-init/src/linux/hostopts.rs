@@ -124,6 +124,9 @@ pub struct HostOpts {
     /// The AppArmor profile the process runs under (see `apparmor`); none
     /// leaves it as the agent is.
     pub apparmor: Option<String>,
+    /// True when the daemon confirmed the selected AppArmor profile enforces
+    /// `deny network vsock,` (blocking `IORING_OP_SOCKET(AF_VSOCK)`).
+    pub apparmor_vsock_deny: bool,
     /// SELinux process execution label (`system_u:system_r:container_t:s0:cX,cY`).
     pub selinux: Option<String>,
     /// SELinux private mount label (`system_u:object_r:container_file_t:s0:cX,cY`).
@@ -261,6 +264,7 @@ pub fn parse(list: StrList<'_>) -> io::Result<HostOpts> {
             ["devsync", "loop"] => o.devsync_loop = true,
             ["rootfs_prop", "rshared"] => o.rootfs_rshared = true,
             ["apparmor", p] if valid_profile(p) => o.apparmor = Some((*p).to_owned()),
+            ["apparmor-vsock-deny", "1"] => o.apparmor_vsock_deny = true,
             ["selinux", c] if super::selinux::valid_context(c) => o.selinux = Some((*c).to_owned()),
             ["selinux-mount", c] if super::selinux::valid_context(c) => o.selinux_mount = Some((*c).to_owned()),
             ["selinux-shared", c] if super::selinux::valid_context(c) => o.selinux_shared = Some((*c).to_owned()),

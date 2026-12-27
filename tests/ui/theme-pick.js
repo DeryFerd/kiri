@@ -19,7 +19,7 @@ R.push(`INFO engine reports ${sysDark ? "dark" : "light"}`);
 for (const v of ["light", "dark", "light", "system", "dark", "system"]) {
   const want = v === "system" ? (sysDark ? "dark" : "light") : v;
   t(`after picking ${v}: the page is ${want} (background, panel, text, color-scheme, terminal)`, () => { pick(v); eq(seen(), WANT[want], v); });
-  t(`after picking ${v}: the theme card marked In use is ${want}`, () => eq(document.querySelector('.tcard[aria-pressed="true"]')?.dataset.themePick, want, "in use"));
+  t(`after picking ${v}: the Theme toggle marks ${v} active`, () => eq(document.querySelector('[data-theme-pick][aria-pressed="true"]')?.dataset.themePick, v, "active toggle"));
   t(`after picking ${v}: the strip's theme button agrees`, () => eq(darkNow(), want === "dark", "darkNow"));
 }
 t("the host was told each pick (setpref theme)", () => eq(sent.filter((s) => s.type === "setpref" && s.name === "theme").map((s) => s.value), ["light", "dark", "light", "system", "dark", "system"], "sent"));

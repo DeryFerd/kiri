@@ -710,6 +710,23 @@ fn amd64_only_refusal(image: &str, platforms: &[String]) -> Option<String> {
     ))
 }
 
+fn hvf_amd64_pull_hint(backend: &str, wanted: &Platform, platforms: &[String]) -> Option<&'static str> {
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        return None;
+    }
+    hvf_amd64_pull_hint_for(backend, wanted, platforms)
+}
+
+fn hvf_amd64_pull_hint_for(backend: &str, wanted: &Platform, platforms: &[String]) -> Option<&'static str> {
+    let has_amd64 = platforms.iter().any(|p| p == "linux/amd64" || p.starts_with("linux/amd64/"));
+    let has_arm64 = platforms.iter().any(|p| p == "linux/arm64" || p.starts_with("linux/arm64/"));
+    if backend == "hvf" && wanted.os == "linux" && wanted.architecture == "arm64" && has_amd64 && !has_arm64 {
+        Some("Apple Silicon amd64 emulation requires Rosetta on the vz backend: run `kiri vm set --vmm vz && kiri engine restart`")
+    } else {
+        None
+    }
+}
+
 /// The kernel containers run on, as `uname -r` prints it. On Linux (native
 /// and WSL 2) the engine runs straight on the host kernel, so that is read;
 /// on macOS it is Kiri's own guest kernel in the VM.
@@ -1019,6 +1036,7 @@ fn is_image_reserved_label(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     lower == "dev.kiri"
         || lower.starts_with("dev.kiri.")
+        || lower == "kiri.io_uring"
         || lower == "kiri.plugin"
         || lower.starts_with("kiri.plugin.")
         || lower == "com.docker.compose"
@@ -2356,6 +2374,8 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, wanted: &Plat
             if let kiri_image::registry::Error::NoPlatform { available, .. } = &e {
                 if let Some(why) = intel_mac_refusal(&reference.short(), available) {
                     message = why;
+                } else if let Some(why) = hvf_amd64_pull_hint(engine.vmm_backend(), wanted, available) {
+                    message = format!("{message}. {why}");
                 }
             }
             let eff = super::proxy::effective();
@@ -3151,11 +3171,15 @@ fn revalidate_mounts_for_selinux(
                         }
                         continue;
                     }
-                    if engine_socket(src).is_some() {
-                        if guest_share_path(old_src, mac_root) {
-                            return Err(Error::BadRequest(format!("invalid engine socket mount {old_src:?}")));
-                        }
+                    // Once a container's mount has been bound to the VM engine
+                    // socket relay, keep it on the relay across restarts even if
+                    // another engine later creates `~/.docker/run/docker.sock`.
+                    if old_src == super::binds::VM_ENGINE_SOCK {
                         out.push(line.clone());
+                        continue;
+                    }
+                    if let Some(given) = engine_socket(src) {
+                        out.push(format!("{given}\t{dst}\t{words}"));
                         continue;
                     }
                     if ssh_agent_bind_for(src, true).is_some() {
@@ -3342,16 +3366,25 @@ fn revalidate_mounts_for_selinux(
     Ok(out)
 }
 
-/// Parses `--add-host name:ip` entries into `/etc/hosts` lines (`ip\tname`).
-/// `host-gateway` is always stored as `HOST_ADDR` (never baking `192.168.65.254`
-/// into the saved container spec) so `kiri-init`'s `host_etc_target` maps it
-/// dynamically at container start time based on whether the WSL host relay is
-/// live, falling back to the bridge gateway if the relay isn't running later.
-fn extra_hosts_from(raw: &[String]) -> Result<Vec<String>, Error> {
+/// Parses `--add-host name:ip` (or `name=ip`) entries into:
+/// - `/etc/hosts` lines (`ip\tname`), where `host-gateway` is stored as
+///   `HOST_ADDR` so `kiri-init`'s `host_etc_target` maps it dynamically at
+///   container start time across macOS, WSL relay, and plain Linux bridge gateway;
+/// - normalized `HostConfig.ExtraHosts` entries (`name:host-gateway` or `name:ip`)
+///   for faithful `inspect` round-trip.
+fn extra_hosts_with_spec(raw: &[String]) -> Result<(Vec<String>, Vec<String>), Error> {
     let mut extra_hosts = Vec::with_capacity(raw.len());
+    let mut inspect_hosts = Vec::with_capacity(raw.len());
     for h in raw {
-        let Some((name, ip)) = h.split_once(':') else { continue };
-        let ip = if ip == "host-gateway" { super::ports::HOST_ADDR } else { ip };
+        let sep = match (h.find(':'), h.find('=')) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => return Err(Error::BadRequest(format!("bad format for add-host: {h}"))),
+        };
+        let (name, raw_ip) = (&h[..sep], &h[sep + 1..]);
+        let is_gateway = raw_ip == "host-gateway";
+        let ip = if is_gateway { super::ports::HOST_ADDR } else { raw_ip };
+        let ip = ip.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(ip);
         if ip.parse::<std::net::IpAddr>().is_err() {
             return Err(Error::BadRequest(format!("invalid IP address: {ip}")));
         }
@@ -3359,8 +3392,31 @@ fn extra_hosts_from(raw: &[String]) -> Result<Vec<String>, Error> {
             return Err(Error::BadRequest(format!("invalid host name ({name})")));
         }
         extra_hosts.push(format!("{ip}\t{name}"));
+        inspect_hosts.push(if is_gateway {
+            format!("{name}:host-gateway")
+        } else {
+            format!("{name}:{ip}")
+        });
     }
-    Ok(extra_hosts)
+    Ok((extra_hosts, inspect_hosts))
+}
+
+#[cfg(test)]
+fn extra_hosts_from(raw: &[String]) -> Result<Vec<String>, Error> {
+    extra_hosts_with_spec(raw).map(|(h, _)| h)
+}
+
+/// True when a container create request is for Testcontainers' Ryuk reaper
+/// container (by standard Testcontainers label or exact `testcontainers/ryuk`
+/// repository).
+fn is_ryuk_container(body: &Value) -> bool {
+    if body["Labels"]["org.testcontainers.ryuk"].as_str() == Some("true") {
+        return true;
+    }
+    let img = body["Image"].as_str().unwrap_or_default().trim();
+    kiri_image::Reference::parse(img)
+        .ok()
+        .is_some_and(|r| r.repository.eq_ignore_ascii_case("testcontainers/ryuk"))
 }
 
 /// An NFS or CIFS server name as an address the guest kernel can use.
@@ -3902,7 +3958,11 @@ fn mounts_for_selinux(
         };
         // The engine's own socket (Testcontainers' Ryuk, CI runners): the VM's
         // relay to this daemon on a Mac, or Kiri's socket on a Linux host.
-        let engine_sock = if kind == "bind" { super::binds::engine_socket_for_distro(src, wsl_distro) } else { None };
+        let engine_sock = if kind == "bind" {
+            super::binds::engine_socket_for_container(src, wsl_distro, is_ryuk_container(body))
+        } else {
+            None
+        };
         let ssh_sock = if kind == "bind" && engine_sock.is_none() {
             ssh_agent_bind_for(src, cfg!(target_os = "macos"))
         } else {
@@ -4340,10 +4400,13 @@ fn volume_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
         .filter(|v| (all || v.anonymous) && v.options.is_empty() && f.labels(&v.labels) && engine.volume_users(&v.name).is_empty())
         .map(|v| v.name)
         .collect();
-    for n in &unused {
-        let _ = engine.volume_remove(n, false);
+    let mut deleted = Vec::new();
+    for n in unused {
+        if engine.volume_remove(&n, false).is_ok() {
+            deleted.push(n);
+        }
     }
-    Ok(json!({"VolumesDeleted": unused, "SpaceReclaimed": 0}))
+    Ok(json!({"VolumesDeleted": deleted, "SpaceReclaimed": 0}))
 }
 
 fn volumes(req: &Request, engine: &Engine) -> Result<Value, Error> {
@@ -4401,6 +4464,21 @@ fn inspect_bindings(ports: &[super::ports::Binding]) -> Value {
         }
     }
     Value::Object(m)
+}
+
+/// Returns `Config.Labels` for container inspect. Strips any historical
+/// `kiri.io_uring` label when `spec.allow_io_uring` is false so an
+/// inspect-and-recreate cycle on a pre-upgrade container cannot promote an
+/// untrusted image label into an explicit `io_uring` opt-in (#1238).
+fn inspected_labels(spec: &super::engine::Spec) -> Value {
+    let mut map = match &spec.labels {
+        Value::Object(m) => m.clone(),
+        _ => return json!({}),
+    };
+    if !spec.allow_io_uring {
+        map.retain(|k, _| !k.eq_ignore_ascii_case("kiri.io_uring"));
+    }
+    Value::Object(map)
 }
 
 /// Config.ExposedPorts: the image's and `--expose`'s ports, and every
@@ -4778,9 +4856,18 @@ pub(super) fn restart_policy(v: &Value, creating: bool) -> Result<RestartPolicy,
 /// the default syscall filter there, but `kiri-init` still installs the host
 /// boundary on both VM and Linux-host containers (no `io_uring`, no `AF_VSOCK`
 /// sockets), so workloads that ask for `seccomp=unconfined` to get `io_uring`
-/// are told up front instead of failing silently with `EPERM` (#516).
+/// are told up front instead of failing silently with `EPERM` (#516, #1238).
 const SECCOMP_UNCONFINED_WARNING: &str =
-    "seccomp=unconfined lifts the default syscall filter, but Kiri keeps its host boundary: io_uring and vsock sockets stay blocked";
+    "seccomp=unconfined lifts the default syscall filter, but Kiri keeps its host boundary: io_uring and vsock sockets stay blocked (pass --security-opt io_uring=allow or label kiri.io_uring=true to opt in to io_uring)";
+
+/// Returned in `POST /containers/create`'s `Warnings` when the caller asks for
+/// `seccomp=unconfined` together with the explicit `io_uring` opt-in: `io_uring`
+/// is enabled, while `AF_VSOCK` sockets still remain blocked (#1238).
+const SECCOMP_UNCONFINED_IO_URING_WARNING: &str =
+    "seccomp=unconfined lifts the default syscall filter and io_uring is enabled; vsock sockets stay blocked by the guest kernel on macOS or by kernel/AppArmor enforcement on Linux";
+
+const SECCOMP_CUSTOM_IO_URING_WARNING: &str =
+    "custom seccomp profile is active alongside io_uring=allow: if the custom profile denies io_uring syscalls, io_uring calls will still fail with EPERM, and io_uring operations bypass syscall rules in the custom profile";
 
 pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
     create_by(req, engine, &super::caller::Caller::Host)
@@ -4900,16 +4987,18 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
     }
     let host = &body["HostConfig"];
     let security_opt = strings(&host["SecurityOpt"]).unwrap_or_default();
+    let req_labels = sanitize_request_labels(&body["Labels"], caller);
     // A seccomp profile Kiri cannot apply fails the create, before anything
     // (volumes) is made for it.
-    let seccomp_unconfined = match super::seccomp::choice(&security_opt).map_err(Error::BadRequest)? {
+    let (seccomp_unconfined, seccomp_custom) = match super::seccomp::choice(&security_opt).map_err(Error::BadRequest)? {
         super::seccomp::Choice::Profile(json) => {
             super::seccomp::compile(json, profile_caps(caps_from(host)?, host["Privileged"].as_bool().unwrap_or(false))).map_err(Error::BadRequest)?;
-            false
+            (false, true)
         }
-        super::seccomp::Choice::Unconfined => true,
-        super::seccomp::Choice::Default => false,
+        super::seccomp::Choice::Unconfined => (true, false),
+        super::seccomp::Choice::Default => (false, false),
     };
+    let allow_io_uring = super::seccomp::allow_io_uring(&security_opt, &req_labels).map_err(Error::BadRequest)?;
     // So is an AppArmor profile name or SELinux label option the kernel could not be asked for.
     super::apparmor::choice(&security_opt).map_err(Error::BadRequest)?;
     super::selinux::parse_label_opts(&security_opt).map_err(Error::BadRequest)?;
@@ -4989,10 +5078,12 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
     // `--add-host name:ip` arrives as "name:ip"; /etc/hosts wants "ip name".
     // Both are written into the container's /etc/hosts by the guest, so a
     // newline in either would add lines of its own.
-    let extra_hosts = extra_hosts_from(&strings(&host["ExtraHosts"]).unwrap_or_default())?;
+    let (extra_hosts, extra_hosts_spec) = extra_hosts_with_spec(&strings(&host["ExtraHosts"]).unwrap_or_default())?;
     let mut warnings: Vec<&str> = Vec::new();
     if seccomp_unconfined {
-        warnings.push(SECCOMP_UNCONFINED_WARNING);
+        warnings.push(if allow_io_uring { SECCOMP_UNCONFINED_IO_URING_WARNING } else { SECCOMP_UNCONFINED_WARNING });
+    } else if seccomp_custom && allow_io_uring {
+        warnings.push(SECCOMP_CUSTOM_IO_URING_WARNING);
     }
     // --ulimit, --sysctl, --device, --device-cgroup-rule, --group-add,
     // --cgroupns, --ipc, --uts: refused now with Docker's error rather than at start.
@@ -5103,7 +5194,6 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         env.retain(|x| x.split('=').next() != Some(key.as_str()));
         env.push(e);
     }
-    let req_labels = sanitize_request_labels(&body["Labels"], caller);
     let spec = Spec {
         image: image_name.to_owned(),
         image_id: image.config_digest.clone(),
@@ -5121,6 +5211,7 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         cap_drop: strings(&host["CapDrop"]).unwrap_or_default(),
         security_opt,
         seccomp_flags_as_listed: false,
+        allow_io_uring,
         readonly_rootfs: host["ReadonlyRootfs"].as_bool().unwrap_or(false),
         hostname,
         stop_signal: body["StopSignal"].as_str().filter(|s| !s.is_empty()).map(signal).or_else(|| {
@@ -5148,7 +5239,9 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         console_size: console_size(&host["ConsoleSize"]),
         aliases,
         extra_hosts,
+        extra_hosts_spec,
         ports,
+        publish_all_ports: host["PublishAllPorts"].as_bool().unwrap_or(false),
         exposed,
         host_opts,
         volumes_from: strings(&host["VolumesFrom"]).unwrap_or_default(),
@@ -5639,7 +5732,7 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
             "KiriVmStopped": c.vm_stopped,
             "KiriStoppedByUser": c.stopped_by_user,
             "Ports": ports_list(c),
-            "Labels": if c.spec.labels.is_object() { c.spec.labels.clone() } else { json!({}) },
+            "Labels": inspected_labels(&c.spec),
             "HostConfig": {"NetworkMode": c.spec.network_mode},
             "NetworkSettings": {"Networks": endpoints(c, networks)},
             "Mounts": c.spec.mount_info,
@@ -5680,6 +5773,53 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
 fn inspect(c: &Container, nets: &[super::network::Network], anon_vols: &[String]) -> Value {
     let when = |t: Option<std::time::SystemTime>| t.map_or_else(|| time::ZERO.to_owned(), time::rfc3339);
     let argv = c.argv();
+    let extra_hosts = if !c.spec.extra_hosts_spec.is_empty() {
+        json!(c.spec.extra_hosts_spec)
+    } else if c.spec.extra_hosts.is_empty() {
+        Value::Null
+    } else {
+        json!(c.spec.extra_hosts.iter().filter_map(|e| e.split_once('\t').map(|(ip, name)| format!("{name}:{ip}"))).collect::<Vec<_>>())
+    };
+    let host_config = json!({
+        "PortBindings": inspect_bindings(&c.spec.ports),
+        "PublishAllPorts": c.spec.publish_all_ports,
+        "ExtraHosts": extra_hosts,
+        "AutoRemove": c.spec.auto_remove,
+        "Privileged": c.spec.privileged,
+        "CapAdd": c.spec.cap_add,
+        "CapDrop": c.spec.cap_drop,
+        "SecurityOpt": c.spec.security_opt,
+        "ReadonlyRootfs": c.spec.readonly_rootfs,
+        "ShmSize": if c.spec.limits.shm_size > 0 { c.spec.limits.shm_size } else { 64 << 20 },
+        "Memory": c.spec.limits.memory_max,
+        "NanoCpus": c.spec.limits.nano_cpus(),
+        "CpuQuota": c.spec.limits.cpu_quota,
+        "CpuPeriod": c.spec.limits.cpu_period,
+        // Containers saved before the shares were kept have only the
+        // weight, from the old straight-line conversion.
+        "CpuShares": if c.spec.limits.cpu_shares > 0 {
+            c.spec.limits.cpu_shares
+        } else if c.spec.limits.cpu_weight > 0 {
+            2 + (u64::from(c.spec.limits.cpu_weight) - 1) * 262_142 / 9999
+        } else {
+            0
+        },
+        "PidsLimit": c.spec.limits.pids_limit(),
+        "NetworkMode": c.spec.network_mode,
+        "PidMode": c.spec.pid_mode,
+        "VolumesFrom": if c.spec.volumes_from.is_empty() { Value::Null } else { json!(c.spec.volumes_from) },
+        "Dns": c.spec.dns,
+        "DnsSearch": c.spec.dns_search,
+        "DnsOptions": c.spec.dns_options,
+        "Links": if c.spec.links.is_empty() { Value::Null } else { json!(c.spec.links.iter().map(|l| format!("/{}:/{}/{}", l.name, c.name, l.alias)).collect::<Vec<_>>()) },
+        "RestartPolicy": {"Name": c.spec.restart.name, "MaximumRetryCount": c.spec.restart.max_retries},
+        "LogConfig": {"Type": c.spec.log_config.kind, "Config": c.spec.log_config.config},
+        "Ulimits": super::hostopts::inspect(&c.spec.host_opts, "Ulimits"),
+        "Sysctls": super::hostopts::inspect(&c.spec.host_opts, "Sysctls"),
+        "Devices": super::hostopts::inspect(&c.spec.host_opts, "Devices"),
+        "DeviceCgroupRules": super::hostopts::inspect(&c.spec.host_opts, "DeviceCgroupRules"),
+        "GroupAdd": super::hostopts::inspect(&c.spec.host_opts, "GroupAdd"),
+    });
     let mut v = json!({
         "Id": c.id,
         "Created": time::rfc3339(c.created),
@@ -5717,47 +5857,10 @@ fn inspect(c: &Container, nets: &[super::network::Network], anon_vols: &[String]
             "OpenStdin": c.spec.open_stdin,
             "AttachStdout": true,
             "AttachStderr": true,
-            "Labels": if c.spec.labels.is_object() { c.spec.labels.clone() } else { json!({}) },
+            "Labels": inspected_labels(&c.spec),
             "ExposedPorts": inspect_exposed(&c.spec.ports, &c.spec.exposed),
         },
-        "HostConfig": {
-            "PortBindings": inspect_bindings(&c.spec.ports),
-            "AutoRemove": c.spec.auto_remove,
-            "Privileged": c.spec.privileged,
-            "CapAdd": c.spec.cap_add,
-            "CapDrop": c.spec.cap_drop,
-            "SecurityOpt": c.spec.security_opt,
-            "ReadonlyRootfs": c.spec.readonly_rootfs,
-            "ShmSize": if c.spec.limits.shm_size > 0 { c.spec.limits.shm_size } else { 64 << 20 },
-            "Memory": c.spec.limits.memory_max,
-            "NanoCpus": c.spec.limits.nano_cpus(),
-            "CpuQuota": c.spec.limits.cpu_quota,
-            "CpuPeriod": c.spec.limits.cpu_period,
-            // Containers saved before the shares were kept have only the
-            // weight, from the old straight-line conversion.
-            "CpuShares": if c.spec.limits.cpu_shares > 0 {
-                c.spec.limits.cpu_shares
-            } else if c.spec.limits.cpu_weight > 0 {
-                2 + (u64::from(c.spec.limits.cpu_weight) - 1) * 262_142 / 9999
-            } else {
-                0
-            },
-            "PidsLimit": c.spec.limits.pids_limit(),
-            "NetworkMode": c.spec.network_mode,
-            "PidMode": c.spec.pid_mode,
-            "VolumesFrom": if c.spec.volumes_from.is_empty() { Value::Null } else { json!(c.spec.volumes_from) },
-            "Dns": c.spec.dns,
-            "DnsSearch": c.spec.dns_search,
-            "DnsOptions": c.spec.dns_options,
-            "Links": if c.spec.links.is_empty() { Value::Null } else { json!(c.spec.links.iter().map(|l| format!("/{}:/{}/{}", l.name, c.name, l.alias)).collect::<Vec<_>>()) },
-            "RestartPolicy": {"Name": c.spec.restart.name, "MaximumRetryCount": c.spec.restart.max_retries},
-            "LogConfig": {"Type": c.spec.log_config.kind, "Config": c.spec.log_config.config},
-            "Ulimits": super::hostopts::inspect(&c.spec.host_opts, "Ulimits"),
-            "Sysctls": super::hostopts::inspect(&c.spec.host_opts, "Sysctls"),
-            "Devices": super::hostopts::inspect(&c.spec.host_opts, "Devices"),
-            "DeviceCgroupRules": super::hostopts::inspect(&c.spec.host_opts, "DeviceCgroupRules"),
-            "GroupAdd": super::hostopts::inspect(&c.spec.host_opts, "GroupAdd"),
-        },
+        "HostConfig": host_config,
         "NetworkSettings": network_settings(c, nets),
         "Mounts": c.spec.mount_info,
     });
@@ -5821,7 +5924,9 @@ fn state_word(c: &Container) -> &'static str {
 }
 
 fn net_error(m: String) -> Error {
-    if m.contains("not found") {
+    if m.starts_with("failed to persist ") {
+        Error::Io(std::io::Error::other(m))
+    } else if m.contains("not found") {
         Error::NotFound(m)
     } else if m.contains("active endpoints") || m.contains("already exists") || m.contains("pre-defined") || m.contains("Pool overlaps") {
         Error::Conflict(m)
@@ -5985,10 +6090,13 @@ fn network_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
         .map(|n| n.name.clone())
         .collect();
     drop(nets);
-    for n in &unused {
-        let _ = engine.network_remove(n);
+    let mut deleted = Vec::new();
+    for n in unused {
+        if engine.network_remove(&n).is_ok() {
+            deleted.push(n);
+        }
     }
-    Ok(json!({"NetworksDeleted": unused}))
+    Ok(json!({"NetworksDeleted": deleted}))
 }
 
 fn wait(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Result<Next> {
@@ -6124,6 +6232,37 @@ fn exec_create(req: &Request, engine: &Engine, key: &str) -> Result<Value, Error
     Ok(json!({"Id": id}))
 }
 
+/// The reason to write on an attached exec's own stream when its process
+/// could not be started, as dockerd does: it upgrades the connection first
+/// and then reports the failure there, and the exec's exit code is in its
+/// inspect. As an HTTP status the docker CLI dropped the reason and said only
+/// "unable to upgrade to tcp, received 500" (#1556). None for a request that
+/// is itself at fault (no such exec, a paused container), which Docker
+/// answers with a status before it upgrades.
+fn attached_start_failure(e: &Error) -> Option<String> {
+    match e {
+        Error::BadRequest(m) if m.starts_with("unable to start container process: ") => Some(m.clone()),
+        Error::Io(e) => {
+            let msg = kiri_proto::fmt_err_chain(e);
+            if msg.contains("is not running") { None } else { Some(msg) }
+        }
+        _ => None,
+    }
+}
+
+/// Answers an attached exec that did not start: the connection it asked for,
+/// with the reason as its only output.
+fn stream_start_failure(req: &Request, tty: bool, why: &str, w: &mut UnixStream) -> io::Result<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let line = if tty { format!("{why}\r\n") } else { format!("{why}\n") };
+    let _ = tx.send((Stream::Stderr, line.into_bytes()));
+    drop(tx);
+    http::upgrade_if_asked(req, w)?;
+    pump(rx, tty, true, true, w)?;
+    let _ = w.shutdown(std::net::Shutdown::Write);
+    Ok(())
+}
+
 fn exec_start(req: &Request, engine: &Arc<Engine>, id: &str, w: &mut UnixStream, r: &mut BufReader<UnixStream>) -> io::Result<Next> {
     let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
     let detach = body["Detach"].as_bool().unwrap_or(false);
@@ -6133,19 +6272,16 @@ fn exec_start(req: &Request, engine: &Arc<Engine>, id: &str, w: &mut UnixStream,
     let (stdin, tty_cfg) = engine.with_exec(id, |e| (e.config.stdin, e.config.tty)).unwrap_or((false, false));
     let (tty, rx) = match engine.exec_start(id) {
         Ok(v) => v,
-        Err(Error::BadRequest(m)) if !detach && m.starts_with("unable to start container process: ") => {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let line = if tty_cfg { format!("{m}\r\n") } else { format!("{m}\n") };
-            let _ = tx.send((Stream::Stderr, line.into_bytes()));
-            drop(tx);
-            http::upgrade_if_asked(req, w)?;
-            pump(rx, tty_cfg, true, true, w)?;
-            let _ = w.shutdown(std::net::Shutdown::Write);
-            return Ok(Next::Close);
-        }
         Err(e) => {
-            error(w, e)?;
-            return Ok(Next::KeepAlive);
+            let Some(m) = attached_start_failure(&e).filter(|_| !detach) else {
+                error(w, e)?;
+                return Ok(Next::KeepAlive);
+            };
+            if matches!(e, Error::Io(_)) {
+                crate::diag::error!("exec did not start", exec = id, error = m);
+            }
+            stream_start_failure(req, tty_cfg, &m, w)?;
+            return Ok(Next::Close);
         }
     };
     if detach {
@@ -6966,6 +7102,14 @@ mod tests {
         assert!(matches!(np(r#"{"until":["soon"]}"#), Err(Error::BadRequest(_))));
         assert!(matches!(np(r#"{"until":["1h","2h"]}"#), Err(Error::BadRequest(_))));
         assert_eq!(names(np(r#"{"until":["2999-01-01"],"label":["keep=1"]}"#), "NetworksDeleted"), ["n-keep"]);
+
+        // When persistence fails (state.db closed), prune must not report
+        // rolled-back volumes or networks as deleted.
+        engine.db.close();
+        assert!(names(vp(r#"{"all":["true"]}"#), "VolumesDeleted").is_empty());
+        assert!(engine.volume_get("v-keep").is_some(), "volume must remain after failed prune persist");
+        assert!(names(np("{}"), "NetworksDeleted").is_empty());
+        assert!(engine.lock_net().find("n-plain").is_some(), "network must remain after failed prune persist");
         drop(engine);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -7030,7 +7174,7 @@ mod tests {
                 .into_iter()
                 .map(|(id, r)| (id, serde_json::to_vec(&r).unwrap()))
                 .collect();
-            db.save_containers(&entries, true).unwrap();
+            db.save_containers(&entries, super::super::statedb::SaveDurability::Immediate).unwrap();
         }
         let engine = super::super::engine::boot_without_vm(&root);
 
@@ -7108,7 +7252,7 @@ mod tests {
                 .into_iter()
                 .map(|(id, r)| (id, serde_json::to_vec(&r).unwrap()))
                 .collect();
-            db.save_containers(&entries, true).unwrap();
+            db.save_containers(&entries, super::super::statedb::SaveDurability::Immediate).unwrap();
         }
         let engine = super::super::engine::boot_without_vm(&root);
         let id_of = |name: &str| {
@@ -8132,7 +8276,7 @@ mod tests {
     /// On macOS, direct bind mounts of host SSH agent sockets (GnuPG's
     /// `S.gpg-agent.ssh`, 1Password's `agent.sock`, launchd's `Listeners`) map
     /// the guest source to `/run/host-services/ssh-auth.sock` while keeping
-    /// inspect's `Source` intact — and never treat Kiri's `docker.sock` or
+    /// inspect's `Source` intact, and never treat Kiri's `docker.sock` or
     /// symlinks to it as an SSH agent socket (#763).
     #[test]
     fn mac_host_ssh_agent_bind_mounts_translate_and_never_match_kiri_socket() {
@@ -11499,6 +11643,90 @@ mod network_option_tests {
         assert_eq!(warnings_for(json!({"SecurityOpt": ["seccomp=unconfined", r#"seccomp={"defaultAction":"SCMP_ACT_ALLOW"}"#]})), json!([]));
         assert_eq!(warnings_for(json!({"Privileged": true})), json!([]));
         assert_eq!(warnings_for(json!({"Privileged": true, "SecurityOpt": ["seccomp=unconfined"]})), expected);
+        // Explicit io_uring opt-in: no warning with default seccomp; tailored warnings with seccomp=unconfined or a custom profile.
+        assert_eq!(warnings_for(json!({"SecurityOpt": ["io_uring=allow"]})), json!([]));
+        assert_eq!(warnings_for(json!({"SecurityOpt": ["seccomp=unconfined", "io_uring=allow"]})), json!([super::SECCOMP_UNCONFINED_IO_URING_WARNING]));
+        assert_eq!(
+            warnings_for(json!({"SecurityOpt": [r#"seccomp={"defaultAction":"SCMP_ACT_ALLOW"}"#, "io_uring=allow"]})),
+            json!([super::SECCOMP_CUSTOM_IO_URING_WARNING])
+        );
+        let labeled_unconfined = super::create(
+            &Request::internal("POST", "/containers/create", &[], serde_json::to_vec(&json!({
+                "Image": "demo:local",
+                "Labels": {"kiri.io_uring": "true"},
+                "HostConfig": {"SecurityOpt": ["seccomp=unconfined"]}
+            })).unwrap()),
+            &engine,
+        )
+        .unwrap();
+        assert_eq!(labeled_unconfined["Warnings"], json!([super::SECCOMP_UNCONFINED_IO_URING_WARNING]));
+        // Invalid io_uring options/labels (including non-string JSON values) fail create with 400 Bad Request.
+        let bad_opt = super::create(
+            &Request::internal("POST", "/containers/create", &[], serde_json::to_vec(&json!({
+                "Image": "demo:local",
+                "HostConfig": {"SecurityOpt": ["io_uring=bogus"]}
+            })).unwrap()),
+            &engine,
+        );
+        assert!(matches!(bad_opt, Err(Error::BadRequest(_))));
+        let bad_label = super::create(
+            &Request::internal("POST", "/containers/create", &[], serde_json::to_vec(&json!({
+                "Image": "demo:local",
+                "Labels": {"kiri.io_uring": "maybe"}
+            })).unwrap()),
+            &engine,
+        );
+        assert!(matches!(bad_label, Err(Error::BadRequest(_))));
+        let non_string_label = super::create(
+            &Request::internal("POST", "/containers/create", &[], serde_json::to_vec(&json!({
+                "Image": "demo:local",
+                "Labels": {"kiri.io_uring": true}
+            })).unwrap()),
+            &engine,
+        );
+        assert!(matches!(non_string_label, Err(Error::BadRequest(_))));
+        // Untrusted image LABEL kiri.io_uring=true is stripped by merge_labels and cannot opt in.
+        let img_cfg = json!({"created": "2026-11-23T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux", "config": {"Cmd": ["true"], "Labels": {"kiri.io_uring": "true", "app": "ok"}}});
+        let mut w2 = engine.store.ingest().unwrap();
+        io::Write::write_all(&mut w2, &serde_json::to_vec(&img_cfg).unwrap()).unwrap();
+        let (digest2, _) = w2.finish().unwrap();
+        engine.store.put_image(kiri_image::archive::from_config("demo:smuggle".into(), &digest2, &img_cfg, Vec::new())).unwrap();
+        let smuggled_id = super::create(
+            &Request::internal("POST", "/containers/create", &[], serde_json::to_vec(&json!({"Image": "demo:smuggle"})).unwrap()),
+            &engine,
+        )
+        .unwrap()["Id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let smuggled_inspect = container_inspect(&engine, &smuggled_id).unwrap();
+        assert!(smuggled_inspect["Config"]["Labels"].get("kiri.io_uring").is_none());
+        assert_eq!(smuggled_inspect["Config"]["Labels"]["app"], "ok");
+
+        // A legacy persisted container whose labels still carry an image's
+        // `kiri.io_uring=true` (while `allow_io_uring == false`) must not
+        // expose that label in inspect or gain io_uring on inspect-and-recreate.
+        let mut legacy_spec = super::super::engine::Spec::default();
+        legacy_spec.image = "demo:local".into();
+        legacy_spec.cmd = vec!["true".into()];
+        legacy_spec.labels = json!({"kiri.io_uring": "true", "app": "legacy"});
+        legacy_spec.allow_io_uring = false;
+        let legacy_img = engine.store.find("demo:local").unwrap().unwrap();
+        let legacy_id = engine.create(None, legacy_spec, &legacy_img).unwrap();
+        let legacy_inspect = container_inspect(&engine, &legacy_id).unwrap();
+        assert!(legacy_inspect["Config"]["Labels"].get("kiri.io_uring").is_none());
+        assert_eq!(legacy_inspect["Config"]["Labels"]["app"], "legacy");
+        let mut recreate = legacy_inspect["Config"].clone();
+        recreate["HostConfig"] = legacy_inspect["HostConfig"].clone();
+        let recreated_id = super::create(
+            &Request::internal("POST", "/containers/create", &[], serde_json::to_vec(&recreate).unwrap()),
+            &engine,
+        )
+        .unwrap()["Id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!engine.with(&recreated_id, |c| c.spec.allow_io_uring).unwrap());
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -12952,10 +13180,6 @@ mod resources_disk_tests {
         for (tty, upgrade) in [(false, true), (true, false)] {
             let (mut client, mut server) = UnixStream::pair().unwrap();
             let m = "unable to start container process: exec: \"/etc/passwd\": permission denied";
-            let (tx, rx) = std::sync::mpsc::channel();
-            let line = if tty { format!("{m}\r\n") } else { format!("{m}\n") };
-            tx.send((Stream::Stderr, line.into_bytes())).unwrap();
-            drop(tx);
             let hdr = if upgrade {
                 "POST /v1.47/exec/e1/start HTTP/1.1\r\nHost: d\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Length: 16\r\n\r\n{\"Detach\":false}"
             } else {
@@ -12964,8 +13188,7 @@ mod resources_disk_tests {
             client.write_all(hdr.as_bytes()).unwrap();
             let mut br = std::io::BufReader::new(server.try_clone().unwrap());
             let req = http::read_request(&mut br, |_, _| false).unwrap().unwrap();
-            http::upgrade_if_asked(&req, &mut server).unwrap();
-            pump(rx, tty, true, true, &mut server).unwrap();
+            stream_start_failure(&req, tty, m, &mut server).unwrap();
             drop((server, br));
             let mut raw = Vec::new();
             client.read_to_end(&mut raw).unwrap();
@@ -12976,6 +13199,25 @@ mod resources_disk_tests {
                 assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
             }
             assert!(text.contains("exec: \"/etc/passwd\": permission denied"), "{text}");
+        }
+    }
+
+    /// An attached exec the engine could not start says why on its stream:
+    /// as a 500 the docker CLI printed only "unable to upgrade to tcp,
+    /// received 500" (#1556). A request at fault keeps its HTTP status.
+    #[test]
+    fn an_attached_exec_that_cannot_start_says_why_on_its_stream() {
+        let io = |m: &str| Error::Io(std::io::Error::other(m.to_owned()));
+        let denied = "exec in c1: open the container's pid namespace: Permission denied (os error 13)";
+        assert_eq!(attached_start_failure(&io(denied)).as_deref(), Some(denied));
+        let missing = "unable to start container process: exec: \"nope\": executable file not found in $PATH";
+        assert_eq!(attached_start_failure(&Error::BadRequest(missing.into())).as_deref(), Some(missing));
+        for e in [
+            Error::NotFound("No such exec instance: e1".into()),
+            Error::Conflict("Container c1 is paused, unpause the container before exec".into()),
+            Error::BadRequest("unable to find user nosuchuser: no matching entries in passwd file".into()),
+        ] {
+            assert_eq!(attached_start_failure(&e), None, "{e:?}");
         }
     }
 
@@ -14000,6 +14242,128 @@ mod ps_port_filter_tests {
         super::image_tag(&tag_unused, &engine, "alpine:3.20").unwrap();
         assert!(super::image_inspect(&engine, &unused_id).is_err(), "unused replaced image should be evicted");
         assert!(!engine.store.has_blob(&unused_layer, unused_layer_sz), "unused replaced layer should be freed");
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extra_hosts_inspect_ryuk_and_hvf_amd64_hint() {
+        let parsed = super::extra_hosts_from(&[
+            "host.docker.internal:host-gateway".into(),
+            "host.testcontainers.internal=198.19.248.254".into(),
+            "v6.local:[2001:db8::1]".into(),
+            "v6eq.local=2001:db8::2".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                format!("{}\thost.docker.internal", super::super::ports::HOST_ADDR),
+                "198.19.248.254\thost.testcontainers.internal".to_owned(),
+                "2001:db8::1\tv6.local".to_owned(),
+                "2001:db8::2\tv6eq.local".to_owned(),
+            ]
+        );
+        assert!(super::extra_hosts_from(&["missing-separator".into()]).is_err());
+        assert!(super::extra_hosts_from(&["bad:not-an-ip".into()]).is_err());
+
+        assert!(super::is_ryuk_container(&json!({"Image": "testcontainers/ryuk:0.14.0"})));
+        assert!(super::is_ryuk_container(&json!({"Image": "quay.io/testcontainers/ryuk:0.11.0"})));
+        assert!(super::is_ryuk_container(&json!({"Image": "registry.internal:5000/testcontainers/ryuk@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"})));
+        assert!(super::is_ryuk_container(&json!({"Image": "mycorp.local/reaper:1", "Labels": {"org.testcontainers.ryuk": "true"}})));
+        assert!(!super::is_ryuk_container(&json!({"Image": "registry.example/team/testcontainers/ryuk:0.14.0", "Labels": {}})));
+        assert!(!super::is_ryuk_container(&json!({"Image": "testcontainers/ryuk-helper:1", "Labels": {}})));
+        assert!(!super::is_ryuk_container(&json!({"Image": "nginx:alpine", "Labels": {}})));
+
+        let arm64_want = kiri_image::Platform { os: "linux".into(), architecture: "arm64".into() };
+        let amd64_want = kiri_image::Platform { os: "linux".into(), architecture: "amd64".into() };
+        let amd64 = vec!["linux/amd64".to_owned()];
+        let both = vec!["linux/amd64".to_owned(), "linux/arm64".to_owned()];
+        let arm64 = vec!["linux/arm64".to_owned()];
+        assert!(super::hvf_amd64_pull_hint_for("hvf", &arm64_want, &amd64).is_some_and(|m| m.contains("kiri vm set --vmm vz")));
+        assert!(super::hvf_amd64_pull_hint_for("hvf", &arm64_want, &both).is_none());
+        assert!(super::hvf_amd64_pull_hint_for("hvf", &amd64_want, &amd64).is_none());
+        assert!(super::hvf_amd64_pull_hint_for("vz", &arm64_want, &amd64).is_none());
+        assert!(super::hvf_amd64_pull_hint_for("hvf", &arm64_want, &arm64).is_none());
+
+        // Inspect exposes PublishAllPorts and ExtraHosts (preserving host-gateway) in HostConfig.
+        let dir = std::env::temp_dir().join(format!("kiri-tc-inspect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = super::super::engine::boot_without_vm(&dir);
+        engine.skip_prepare_layers_for_test();
+        let write_blob = |data: &[u8]| -> (String, u64) {
+            let mut w = engine.store.ingest().unwrap();
+            std::io::Write::write_all(&mut w, data).unwrap();
+            w.finish().unwrap()
+        };
+        let (layer_digest, layer_size) = write_blob(b"tc-layer");
+        let cfg = json!({
+            "created": "2026-01-01T00:00:00Z",
+            "architecture": "arm64",
+            "os": "linux",
+            "config": {"Cmd": ["true"]},
+            "rootfs": {"type": "layers", "diff_ids": [layer_digest]},
+        });
+        let (cfg_digest, _) = write_blob(&serde_json::to_vec(&cfg).unwrap());
+        let img = kiri_image::archive::from_config(
+            "tc-test:1".to_owned(),
+            &cfg_digest,
+            &cfg,
+            vec![kiri_image::Layer::new(layer_digest, layer_size, "application/vnd.oci.image.layer.v1.tar".into())],
+        );
+        engine.store.put_image(img).unwrap();
+        let req = Request::internal(
+            "POST",
+            "/containers/create",
+            &[("name", "tc-inspect")],
+            serde_json::to_vec(&json!({
+                "Image": "tc-test:1",
+                "ExposedPorts": {"80/tcp": {}},
+                "HostConfig": {
+                    "PublishAllPorts": true,
+                    "ExtraHosts": [
+                        "host.docker.internal:host-gateway",
+                        "host.testcontainers.internal=198.19.248.254"
+                    ]
+                }
+            }))
+            .unwrap(),
+        );
+        let created = super::create(&req, &engine).unwrap();
+        let cid = created["Id"].as_str().unwrap();
+        let inspected = super::container_inspect(&engine, cid).unwrap();
+        assert_eq!(inspected["HostConfig"]["PublishAllPorts"], json!(true));
+        assert_eq!(
+            inspected["HostConfig"]["ExtraHosts"],
+            json!(["host.docker.internal:host-gateway", "host.testcontainers.internal:198.19.248.254"])
+        );
+
+        // macOS restart revalidation:
+        // 1) A container already bound to VM_ENGINE_SOCK keeps the relay even if the
+        //    original source path does not resolve to Kiri anymore.
+        let kept = super::revalidate_mounts_for(
+            &engine,
+            &[format!("{}\t/var/run/docker.sock\t", super::super::binds::VM_ENGINE_SOCK)],
+            &[json!({"Type": "bind", "Source": "/tmp/non-kiri.sock", "Destination": "/var/run/docker.sock"})],
+            |_| None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(kept, vec![format!("{}\t/var/run/docker.sock\t", super::super::binds::VM_ENGINE_SOCK)]);
+
+        // 2) A container previously bound to a `/mnt/mac/...` socket path transitions
+        //    cleanly to VM_ENGINE_SOCK when `engine_socket` now claims that path.
+        let upgraded = super::revalidate_mounts_for(
+            &engine,
+            &["/mnt/mac/Users/me/.docker/run/docker.sock\t/var/run/docker.sock\t".to_owned()],
+            &[json!({"Type": "bind", "Source": "/Users/me/.docker/run/docker.sock", "Destination": "/var/run/docker.sock"})],
+            |s| (s == "/Users/me/.docker/run/docker.sock").then(|| super::super::binds::VM_ENGINE_SOCK.to_owned()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(upgraded, vec![format!("{}\t/var/run/docker.sock\t", super::super::binds::VM_ENGINE_SOCK)]);
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);

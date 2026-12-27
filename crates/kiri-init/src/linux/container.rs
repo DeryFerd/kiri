@@ -81,6 +81,9 @@ pub struct Paths {
     /// `agent.cgroups` cleanup file (`true` for the node agent, `false` for pod
     /// keepers which maintain their own `procs/` index on tmpfs).
     pub record_extra_cgroups: bool,
+    /// Whether default cgroup parent recreation (`paths.cgroup`) must fail
+    /// closed on missing core controllers or controller probe errors (#1615).
+    pub cgroup_strict: bool,
 }
 
 /// A process the agent started: a container's PID 1, or an exec.
@@ -526,6 +529,10 @@ struct Prepared {
     /// Capabilities kept, one bit each.
     caps: u64,
     seccomp: bool,
+    /// Explicit per-container opt-in (`run_flags::ALLOW_IO_URING`): lifts only
+    /// `io_uring_{setup,enter,register}` while keeping `AF_VSOCK` and the rest
+    /// of the host boundary blocked (#1238).
+    allow_io_uring: bool,
     /// The program the daemon compiled from the container's own profile;
     /// empty for the built-in default.
     profile: Vec<u8>,
@@ -594,6 +601,7 @@ struct HostApplied {
     masked: Option<Vec<CString>>,
     readonly: Option<Vec<CString>>,
     apparmor: Option<String>,
+    apparmor_vsock_deny: bool,
     selinux: Option<String>,
     selinux_mount: Option<String>,
     selinux_shared: Option<String>,
@@ -960,17 +968,20 @@ pub fn spawn_with_rootfs(
             if pass > 0 {
                 std::thread::sleep(std::time::Duration::from_millis((pass as u64) * 5));
             }
-            let fd = prepare_container_cgroup(&cgroup, is_systemd_scope, || match host.cgroup_parent.as_deref() {
-                None => {
-                    super::containers_cgroup(&paths.cgroup);
-                    Ok(())
-                }
-                Some(parent) => super::ensure_cgroup_parent(&paths.cgroup_root, parent)
-                    .map(|_| ())
-                    .map_err(|e| io::Error::new(e.kind(), format!("prepare cgroup parent {parent}: {e}"))),
-            })?;
+            let fd = prepare_container_cgroup(
+                &cgroup,
+                &paths.cgroup_root,
+                host.cgroup_parent.is_none() && paths.cgroup_strict,
+                is_systemd_scope,
+                || match host.cgroup_parent.as_deref() {
+                    None => super::containers_cgroup_checked(&paths.cgroup_root, &paths.cgroup, paths.cgroup_strict),
+                    Some(parent) => super::ensure_cgroup_parent(&paths.cgroup_root, parent)
+                        .map(|_| ())
+                        .map_err(|e| io::Error::new(e.kind(), format!("prepare cgroup parent {parent}: {e}"))),
+                },
+            )?;
             if spec.limits != kiri_proto::Limits::default() {
-                if let Err(e) = super::cgroup::apply_limits(&cgroup, &limits) {
+                if let Err(e) = super::cgroup::apply_limits_in(&cgroup, Some(&paths.cgroup_root), &limits) {
                     if !is_systemd_scope && is_cgroup_vanished_err(&e) {
                         last_err = Some(e);
                         continue;
@@ -1076,6 +1087,7 @@ pub fn spawn_with_rootfs(
         masked,
         readonly,
         apparmor: host.apparmor.clone(),
+        apparmor_vsock_deny: host.apparmor_vsock_deny,
         selinux: host.selinux.clone(),
         selinux_mount: host.selinux_mount.clone(),
         selinux_shared: host.selinux_shared.clone(),
@@ -2014,13 +2026,21 @@ pub(super) fn mount_rootfs_opts_userns(
     Ok(rootfs)
 }
 
+/// One of a running container's namespaces, for an exec to join. The error
+/// says what was being opened: a security module that keeps the engine from
+/// reading its container's processes shows up here first (#1556), and a bare
+/// "Permission denied" said nothing.
+fn open_ns(pid: libc::pid_t, name: &str) -> io::Result<fs::File> {
+    fs::File::open(format!("/proc/{pid}/ns/{name}")).map_err(|e| io::Error::new(e.kind(), format!("open the container's {name} namespace: {e}")))
+}
+
 /// Starts a process inside a running container: same namespaces, same cgroup.
 pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, cgroup: &Path, profile: &[u8]) -> io::Result<Process> {
     if spec.argv.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no command to run"));
     }
     valid_id(spec.exec_id)?;
-    let ns = |name: &str| fs::File::open(format!("/proc/{target_pid}/ns/{name}"));
+    let ns = |name: &str| open_ns(target_pid, name);
     let target_pid_ns = ns("pid")?;
     let target_user_ns = {
         use std::os::unix::fs::MetadataExt;
@@ -2049,10 +2069,15 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, cgroup:
     let cgroup_fd = fs::File::open(cgroup)?;
     // A container that manages its own cgroups (Docker in Docker, BuildKit)
     // moves its processes into sub-cgroups, after which its own cgroup takes
-    // no processes. Join the one its init lives in, as runc does. Looked up
-    // now: the setup child no longer sees the agent's /proc.
-    let (init_rel, init_dir) = proc_cgroup(&paths.cgroup_root, target_pid);
-    let init_cgroup = fs::File::open(&init_dir).ok();
+    // no processes. Join the one its init lives in, as runc does, only if it
+    // is still inside `cgroup` (never fall back to the hierarchy root when
+    // `target_pid` has already exited). Looked up now: the setup child no
+    // longer sees the agent's /proc.
+    let (init_rel, init_cgroup) = match proc_cgroup(&paths.cgroup_root, target_pid) {
+        Ok((rel, dir)) if is_within_container_cgroup(cgroup, &dir) => (rel, fs::File::open(&dir).ok()),
+        Ok((rel, _)) => (format!("{rel} (outside container cgroup)"), None),
+        Err(_) => ("<init exited>".to_owned(), None),
+    };
 
     let mut prepared = prepare(spec.argv, spec.env, spec.cwd, spec.user, None, spec.flags, spec.caps)?;
     // The container's ulimits, groups, AppArmor profile, and SELinux process
@@ -2063,6 +2088,7 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, cgroup:
         groups: host.groups,
         groups_policy: host.groups_policy,
         apparmor: host.apparmor,
+        apparmor_vsock_deny: host.apparmor_vsock_deny,
         selinux: host.selinux,
         ..Default::default()
     };
@@ -2246,16 +2272,27 @@ fn exec_refused(fd: RawFd, wait: std::time::Duration, frozen: impl Fn() -> bool)
 }
 
 /// The cgroup v2 directory (under `cgroup_root`) where `pid` lives, and
-/// its hierarchy-relative path for error messages.
-fn proc_cgroup(cgroup_root: &Path, pid: libc::pid_t) -> (String, PathBuf) {
-    let text = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
-    cgroup_of_proc(cgroup_root, &text)
+/// its hierarchy-relative path for error messages. Fails closed if `/proc`
+/// cannot be read or contains no cgroup v2 (`0::`) entry, so a dead init PID
+/// can never resolve to the cgroup hierarchy root (#1615).
+fn proc_cgroup(cgroup_root: &Path, pid: libc::pid_t) -> io::Result<(String, PathBuf)> {
+    let text = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
+    cgroup_of_proc(cgroup_root, &text).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, format!("/proc/{pid}/cgroup has no cgroup v2 entry"))
+    })
 }
 
-fn cgroup_of_proc(cgroup_root: &Path, proc_cgroup: &str) -> (String, PathBuf) {
-    let rel = proc_cgroup.lines().find_map(|l| l.strip_prefix("0::")).unwrap_or("").trim().trim_start_matches('/').to_owned();
+fn cgroup_of_proc(cgroup_root: &Path, proc_cgroup: &str) -> Option<(String, PathBuf)> {
+    let rel = proc_cgroup.lines().find_map(|l| l.strip_prefix("0::"))?.trim().trim_start_matches('/').to_owned();
     let dir = if rel.is_empty() { cgroup_root.to_path_buf() } else { cgroup_root.join(&rel) };
-    (rel, dir)
+    Some((rel, dir))
+}
+
+/// Whether `init_dir` is the container's own cgroup or a sub-cgroup beneath it.
+/// Prevents `exec` / `move_child` from ever placing a process outside the
+/// container's cgroup (for example at the hierarchy root if init exited).
+fn is_within_container_cgroup(container_cgroup: &Path, init_dir: &Path) -> bool {
+    init_dir.starts_with(container_cgroup)
 }
 
 /// Moves a child started with clone(2) into `cgroup`, then lets it go on.
@@ -2267,7 +2304,13 @@ fn move_child(cgroup: &Path, cgroup_root: &Path, pid: libc::pid_t, init_pid: lib
         if e.kind() != io::ErrorKind::ResourceBusy {
             return Err(e);
         }
-        let (rel, dir) = proc_cgroup(cgroup_root, init_pid);
+        let (rel, dir) = proc_cgroup(cgroup_root, init_pid)?;
+        if !is_within_container_cgroup(cgroup, &dir) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("container init cgroup {rel} is outside {}", cgroup.display()),
+            ));
+        }
         fs::write(dir.join("cgroup.procs"), pid.to_string()).map_err(|e| io::Error::new(e.kind(), format!("joining cgroup {rel}: {e}")))?;
     }
     // SAFETY: one byte to a pipe we own: "you are in your cgroup".
@@ -2374,6 +2417,8 @@ fn ensure_cgroup_parent_retry(cgroup_root: &Path, parent: &str) -> io::Result<Pa
 /// failures preserves the real path and errno if creation genuinely fails.
 fn prepare_container_cgroup(
     cgroup: &Path,
+    cgroup_root: &Path,
+    strict_parent: bool,
     is_systemd_scope: bool,
     recreate_parent: impl Fn() -> io::Result<()>,
 ) -> io::Result<fs::File> {
@@ -2386,7 +2431,10 @@ fn prepare_container_cgroup(
             .open(p)
     };
     let retryable_parent_err = |e: &io::Error| {
-        e.kind() == io::ErrorKind::NotFound || matches!(e.raw_os_error(), Some(libc::EBUSY | libc::EAGAIN))
+        is_cgroup_vanished_err(e)
+            || matches!(e.kind(), io::ErrorKind::ResourceBusy | io::ErrorKind::WouldBlock)
+            || matches!(e.raw_os_error(), Some(libc::EBUSY | libc::EAGAIN))
+            || (e.kind() != io::ErrorKind::PermissionDenied && e.to_string().contains("were not enabled on "))
     };
     if is_systemd_scope {
         return open_dir(cgroup)
@@ -2401,7 +2449,7 @@ fn prepare_container_cgroup(
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis((attempt as u64) * 5));
         }
-        if cgroup.parent().is_some_and(|p| !p.is_dir()) {
+        if cgroup.parent().is_some_and(|p| !p.is_dir() || super::cgroup_missing_core_subtree_controllers(p, cgroup_root, strict_parent)) {
             if let Err(e) = recreate_parent() {
                 let wrapped = io::Error::new(e.kind(), format!("create cgroup {}: {e}", cgroup.display()));
                 if retryable_parent_err(&e) {
@@ -2741,6 +2789,7 @@ fn prepare(argv: StrList<'_>, env: StrList<'_>, cwd: &str, user: &str, hostname:
         privileged: flags & run_flags::PRIVILEGED != 0,
         caps: if caps == 0 { default_caps() } else { caps },
         seccomp: flags & (run_flags::PRIVILEGED | run_flags::NO_SECCOMP) == 0,
+        allow_io_uring: flags & run_flags::ALLOW_IO_URING != 0,
         profile: Vec::new(),
         profile_spec_allow: flags & run_flags::PROFILE_NO_SPEC_ALLOW == 0,
         no_new_privs: flags & run_flags::NO_NEW_PRIVS != 0,
@@ -5205,6 +5254,7 @@ fn child_fds(p: &Prepared, io: &ChildStdio) -> Vec<RawFd> {
         privileged: _,
         caps: _,
         seccomp: _,
+        allow_io_uring: _,
         profile: _,
         profile_spec_allow: _,
         no_new_privs: _,
@@ -5230,6 +5280,7 @@ fn child_fds(p: &Prepared, io: &ChildStdio) -> Vec<RawFd> {
             masked: _,
             readonly: _,
             apparmor: _,
+            apparmor_vsock_deny: _,
             selinux: _,
             selinux_mount: _,
             selinux_shared: _,
@@ -6164,13 +6215,18 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool, rlimits_applied: b
     // before execve, after the user switch and the capability drop. The host
     // boundary always goes first: vsock is not namespaced, and privileges
     // inside the VM are no reason to reach the host.
+    if p.allow_io_uring {
+        let apparmor_blocks_vsock = p.host.apparmor.is_some() && p.host.apparmor_vsock_deny;
+        super::seccomp::check_io_uring_vsock_boundary(super::transport::is_host_process(), apparmor_blocks_vsock)
+            .unwrap_or_else(|e| fail("seccomp", e));
+    }
     let late_profile = p.no_new_privs && !p.profile.is_empty();
     if p.profile.is_empty() {
-        super::seccomp::install(p.seccomp.then_some(p.caps))
+        super::seccomp::install(p.seccomp.then_some(p.caps), p.allow_io_uring)
     } else if late_profile {
-        super::seccomp::install_boundary()
+        super::seccomp::install_boundary(p.allow_io_uring)
     } else {
-        super::seccomp::install_profile(&p.profile, p.profile_spec_allow)
+        super::seccomp::install_profile(&p.profile, p.profile_spec_allow, p.allow_io_uring)
     }
     .unwrap_or_else(|e| fail("seccomp", e));
     // Enter the working directory while still root (as runc does) so images
@@ -8766,7 +8822,7 @@ mod tests {
 
     /// A mount line is three fields, or seven with a volume's driver options.
     /// An image's VOLUME key that carries tabs would otherwise supply the
-    /// driver fields — a device to mount — so a line of any other shape is
+    /// driver fields (a device to mount), so a line of any other shape is
     /// refused here as well as where the host writes it.
     #[test]
     fn a_mount_line_with_forged_fields_is_refused() {
@@ -8951,17 +9007,23 @@ mod tests {
         let unified = Path::new("/sys/fs/cgroup");
         assert_eq!(
             super::cgroup_of_proc(unified, "0::/kiri/c1/init\n"),
-            ("kiri/c1/init".to_owned(), unified.join("kiri/c1/init"))
+            Some(("kiri/c1/init".to_owned(), unified.join("kiri/c1/init")))
         );
         let hybrid = Path::new("/sys/fs/cgroup/unified");
         assert_eq!(
             super::cgroup_of_proc(hybrid, "2:devices:/\n1:name=systemd:/\n0::/kiri/c1/sub\n"),
-            ("kiri/c1/sub".to_owned(), hybrid.join("kiri/c1/sub"))
+            Some(("kiri/c1/sub".to_owned(), hybrid.join("kiri/c1/sub")))
         );
         assert_eq!(
             super::cgroup_of_proc(hybrid, "1:name=systemd:/\n0::/\n"),
-            (String::new(), hybrid.to_path_buf())
+            Some((String::new(), hybrid.to_path_buf()))
         );
+        assert_eq!(super::cgroup_of_proc(hybrid, ""), None);
+        let c1 = unified.join("kiri/c1");
+        assert!(super::is_within_container_cgroup(&c1, &c1));
+        assert!(super::is_within_container_cgroup(&c1, &c1.join("init")));
+        assert!(!super::is_within_container_cgroup(&c1, unified));
+        assert!(!super::is_within_container_cgroup(&c1, &unified.join("kiri/c10")));
     }
 
     /// In a user namespace or nested container whose hard `nofile` limit is
@@ -10052,6 +10114,25 @@ mod tests {
     }
 
     #[test]
+    fn allow_io_uring_follows_the_run_flag() {
+        let net = Net { bridge: "kiri1", ip: [10, 5, 0, 2], prefix: 24, gateway: [10, 5, 0, 1], extra_hosts: &[], dns_names: &[], opts: &[] };
+        for (flags, allow) in [
+            (0, false),
+            (run_flags::NO_SECCOMP, false),
+            (run_flags::PRIVILEGED, false),
+            (run_flags::ALLOW_IO_URING, true),
+            (run_flags::NO_SECCOMP | run_flags::ALLOW_IO_URING, true),
+        ] {
+            let mut buf = Vec::new();
+            encode_run(&mut buf, "c1", &[], &["sh"], &[], "/", "", "c1", flags, net, &[], &Limits::default(), 0, &[] as &[&str], &[]);
+            let Ok(Msg::Run(spec)) = decode(&buf) else { panic!() };
+            let p = super::prepare(spec.argv, spec.env, spec.cwd, spec.user, Some(spec.hostname), spec.flags, spec.caps).unwrap();
+            assert_eq!(p.allow_io_uring, allow);
+            assert_eq!(super::prepare(spec.argv, spec.env, spec.cwd, spec.user, None, flags, 0).unwrap().allow_io_uring, allow, "an exec");
+        }
+    }
+
+    #[test]
     fn remove_cgroup_preserves_systemd_scope_dir_and_cleans_children() {
         let base = std::env::temp_dir().join(format!("kiri-scope-rm-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -10085,7 +10166,7 @@ mod tests {
         // 1. Missing parent (pruned before mkdir): recreate_parent restores it and open succeeds.
         std::fs::create_dir_all(&base).unwrap();
         let calls = std::cell::Cell::new(0usize);
-        let fd = super::prepare_container_cgroup(&cgroup, false, || {
+        let fd = super::prepare_container_cgroup(&cgroup, &base, false, false, || {
             calls.set(calls.get() + 1);
             std::fs::create_dir_all(&parent)
         })
@@ -10095,21 +10176,30 @@ mod tests {
         assert!(cgroup.is_dir());
 
         // 2. Parent pruned again on the first attempt (including recreate_parent
-        //    itself transiently returning ENOENT, as ensure_cgroup_parent can
-        //    when an ancestor is pruned mid-walk): retry loop recovers cleanly.
+        //    itself transiently returning ENOENT, wrapped ResourceBusy, or wrapped ENODEV):
+        //    retry loop recovers cleanly.
         std::fs::remove_dir_all(&parent).unwrap();
         let calls2 = std::cell::Cell::new(0usize);
-        let fd = super::prepare_container_cgroup(&cgroup, false, || {
+        let fd = super::prepare_container_cgroup(&cgroup, &base, false, false, || {
             let n = calls2.get() + 1;
             calls2.set(n);
             if n == 1 {
                 return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
             }
+            if n == 2 {
+                return Err(std::io::Error::new(std::io::ErrorKind::ResourceBusy, "transient busy"));
+            }
+            if n == 3 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!("read cgroup.subtree_control: No such device (os error {})", libc::ENODEV),
+                ));
+            }
             std::fs::create_dir_all(&parent)
         })
-        .expect("transient parent disappearance should recover on retry");
+        .expect("transient parent disappearance, wrapped ResourceBusy, and wrapped ENODEV should recover on retry");
         drop(fd);
-        assert!(calls2.get() >= 2, "expected retry after transient ENOENT, got {}", calls2.get());
+        assert!(calls2.get() >= 4, "expected retries after ENOENT, ResourceBusy, and wrapped ENODEV, got {}", calls2.get());
         assert!(cgroup.is_dir());
 
         // 2b. `is_cgroup_vanished_err` detects wrapped clone3 ENODEV as well as ENOENT.
@@ -10123,16 +10213,28 @@ mod tests {
         // 3. Unrecoverable failure (parent is a regular file -> ENOTDIR) is never swallowed.
         std::fs::remove_dir_all(&parent).unwrap();
         std::fs::write(&parent, b"not-a-dir").unwrap();
-        let err = super::prepare_container_cgroup(&cgroup, false, || Ok(()))
+        let err = super::prepare_container_cgroup(&cgroup, &base, false, false, || Ok(()))
             .expect_err("non-directory parent must return a descriptive error");
         let msg = err.to_string();
         assert!(msg.contains("create cgroup") && msg.contains("abc123"), "unexpected error: {msg}");
 
         // 4. Systemd .scope mode opens the existing scope dir and reports path context if missing.
         let missing_scope = base.join("kiri-missing.scope");
-        let err = super::prepare_container_cgroup(&missing_scope, true, || Ok(()))
+        let err = super::prepare_container_cgroup(&missing_scope, &base, false, true, || Ok(()))
             .expect_err("missing systemd scope must fail");
         assert!(err.to_string().contains("open cgroup"), "unexpected scope error: {err}");
+
+        // 5. Strict parent recreation detects partial controller loss and fails closed (#1615).
+        std::fs::remove_file(&parent).unwrap();
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::write(base.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        std::fs::write(parent.join("cgroup.controllers"), "cpu\n").unwrap();
+        std::fs::write(parent.join("cgroup.subtree_control"), "cpu\n").unwrap();
+        let strict_err = super::prepare_container_cgroup(&cgroup, &base, true, false, || {
+            super::super::containers_cgroup_checked(&base, &parent, true)
+        })
+        .expect_err("strict parent recreation must fail closed on partial controller loss");
+        assert!(strict_err.to_string().contains("controllers ["), "unexpected strict error: {strict_err}");
 
         let _ = std::fs::remove_dir_all(&base);
     }

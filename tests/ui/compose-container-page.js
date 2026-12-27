@@ -79,6 +79,7 @@ t("from elsewhere (an image's used by, a toast, Share): Compose, not Containers"
 });
 t("a loose container's page is as before: Containers › name, Remove", () => {
   click($c('tr[data-key="solo"] [data-detail]'));
+  click(document.querySelector('#dr-pane [data-drexpand]'));
   eq(page(), ["containers", "containers", "solo", true], "the page");
   eq(crumb(), ["link Containers", "solo"], "the breadcrumb");
   eq(acts().includes("Remove"), true, "Remove");

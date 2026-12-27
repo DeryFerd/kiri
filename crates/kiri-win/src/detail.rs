@@ -23,6 +23,7 @@ static ACTIVE_LOGS: Mutex<Option<String>> = Mutex::new(None);
 static PAUSED_LOGS: Mutex<Option<(String, u64)>> = Mutex::new(None);
 static STATS: Mutex<Option<Closer>> = Mutex::new(None);
 static STATS_GEN: AtomicU64 = AtomicU64::new(0);
+static INSPECT_GEN: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_STATS: Mutex<Option<String>> = Mutex::new(None);
 static PAUSED_STATS: Mutex<Option<String>> = Mutex::new(None);
 
@@ -37,10 +38,19 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
     let _ = std::thread::Builder::new().name(name.into()).spawn(f);
 }
 
-pub fn inspect(id: String) {
+pub fn inspect(id: String, req: Option<u64>) {
+    let generation = INSPECT_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     spawn("kiri-inspect", move || match client::get(&format!("/containers/{id}/json")) {
-        Ok(info) => emit(json!({"type": "inspect", "id": id, "info": info}).to_string()),
-        Err(e) => emit(notice("error", &e.to_string())),
+        Ok(info) if INSPECT_GEN.load(Ordering::SeqCst) == generation => {
+            let mut ev = json!({"type": "inspect", "id": id, "info": info});
+            if let Some(r) = req {
+                ev["req"] = r.into();
+            }
+            emit(ev.to_string());
+        }
+        Ok(_) => {}
+        Err(e) if INSPECT_GEN.load(Ordering::SeqCst) == generation => emit(notice("error", &e.to_string())),
+        Err(_) => {}
     });
 }
 

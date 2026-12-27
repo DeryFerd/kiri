@@ -599,7 +599,9 @@ fn handle_plugin_cmd(action: String, id: String, value: serde_json::Value) {
             if path.is_empty() {
                 body["id"] = serde_json::json!(dir_id);
             }
-            let ev = match client::request("POST", "/kiri/plugins/prompt", Some(&body)) {
+            // The engine answers once the bundle is downloaded: it, not the window, decides when one has stalled.
+            let wait = crate::plugins::bundle::DOWNLOAD_LIMIT + std::time::Duration::from_secs(60);
+            let ev = match client::request_within("POST", "/kiri/plugins/prompt", Some(&body), wait) {
                 Ok(r) if r.ok() => serde_json::json!({ "type": "plugin-prompt", "req": req, "plugin": r.json()["plugin"], "path": path, "id": dir_id }),
                 Ok(r) => serde_json::json!({ "type": "plugin-prompt", "req": req, "error": r.error() }),
                 Err(e) => serde_json::json!({ "type": "plugin-prompt", "req": req, "error": e.to_string() }),
@@ -612,15 +614,18 @@ fn handle_plugin_cmd(action: String, id: String, value: serde_json::Value) {
             if path.is_empty() {
                 let dir_id = body["id"].as_str().filter(|s| !s.is_empty()).unwrap_or(&id).to_owned();
                 if !crate::plugins::manifest::valid_id(&dir_id) {
-                    emit(toast("error", "invalid plugin id"));
+                    emit(serde_json::json!({ "type": "plugin-install", "error": "invalid plugin id" }).to_string());
                     return;
                 }
                 body["id"] = serde_json::json!(dir_id);
             }
+            // A refusal goes to the window as its own event: the add box shows it in place,
+            // and the window makes it a toast when no box is open.
+            let failed = |error: String| serde_json::json!({ "type": "plugin-install", "error": error }).to_string();
             match client::request("POST", "/kiri/plugins/install", Some(&body)) {
                 Ok(r) if r.ok() => {}
-                Ok(r) => emit(toast("error", &r.error())),
-                Err(e) => emit(toast("error", &e.to_string())),
+                Ok(r) => emit(failed(r.error())),
+                Err(e) => emit(failed(e.to_string())),
             }
         }
         "open" => {
@@ -1320,8 +1325,22 @@ fn star_unsaved(e: &std::io::Error) {
     diag::warn!("star prompt: the answer was not saved", error = e);
 }
 
+fn valid_layout_pref(name: &str, value: &serde_json::Value) -> bool {
+    match name {
+        "listLayout" => matches!(value.as_str(), Some("table" | "split")),
+        "listLayoutSeen" => value.is_boolean(),
+        "drawerWidth" | "splitLeftWidth" => {
+            value.is_null() || value.as_f64().is_some_and(|n| n.is_finite() && n > 0.0)
+        }
+        _ => true,
+    }
+}
+
 fn set_pref(name: &str, value: serde_json::Value) {
-    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "fontSize" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "forgeOutClosed" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars" | "composeCollapsed" | "pluginsEnabled" | "vmCardCollapsed") {
+    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "fontSize" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars" | "composeCollapsed" | "pluginsEnabled" | "vmCardCollapsed" | "listLayout" | "listLayoutSeen" | "drawerWidth" | "splitLeftWidth") {
+        return;
+    }
+    if !valid_layout_pref(name, &value) {
         return;
     }
     let Some(path) = prefs_path() else { return };
@@ -3266,6 +3285,27 @@ mod tests {
         assert_eq!(super::prefs()["updateAway"], false);
         super::set_pref("lastSeen", 5.into());
         assert_eq!(super::prefs().get("lastSeen"), None);
+        super::set_pref("listLayout", "split".into());
+        super::set_pref("listLayoutSeen", true.into());
+        super::set_pref("drawerWidth", 480.into());
+        super::set_pref("splitLeftWidth", 300.into());
+        let p = super::prefs();
+        assert_eq!(
+            (p["listLayout"].as_str(), p["listLayoutSeen"].as_bool(), p["drawerWidth"].as_u64(), p["splitLeftWidth"].as_u64()),
+            (Some("split"), Some(true), Some(480), Some(300))
+        );
+        // Invalid values for layout/width prefs are ignored; null resets widths.
+        super::set_pref("listLayout", "bogus".into());
+        super::set_pref("listLayoutSeen", "yes".into());
+        super::set_pref("drawerWidth", (-10).into());
+        super::set_pref("splitLeftWidth", "wide".into());
+        let p = super::prefs();
+        assert_eq!(
+            (p["listLayout"].as_str(), p["listLayoutSeen"].as_bool(), p["drawerWidth"].as_u64(), p["splitLeftWidth"].as_u64()),
+            (Some("split"), Some(true), Some(480), Some(300))
+        );
+        super::set_pref("drawerWidth", serde_json::Value::Null);
+        assert!(super::prefs()["drawerWidth"].is_null());
         #[cfg(target_os = "macos")]
         {
             super::save_last_seen(1_800_000_000_000);
@@ -3292,9 +3332,6 @@ mod tests {
         super::set_pref("forgeSnoozeUntil", 1700000000000u64.into());
         assert_eq!(super::prefs()["forgeSkip"], "0.1.1");
         assert_eq!(super::prefs()["forgeSnoozeUntil"], 1700000000000u64);
-        // The sidebar's "Kiri Forge is out" card stays closed once its × is pressed.
-        super::set_pref("forgeOutClosed", true.into());
-        assert_eq!(super::prefs()["forgeOutClosed"], true);
         // Start at sign-in and Stop engine on quit persist in ui.json.
         assert_eq!(super::prefs()["stopOnQuit"], false);
         super::set_pref("stopOnQuit", true.into());
@@ -4431,7 +4468,7 @@ fn handle_with(
         }
         // A container's page.
         "inspect" => {
-            detail::inspect(msg.id);
+            detail::inspect(msg.id, msg.value.as_u64());
             Ok(())
         }
         "logs" => {

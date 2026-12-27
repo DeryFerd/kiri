@@ -1784,8 +1784,23 @@ impl ImageDb {
 
         // Salvage any checksum-valid `data_root` records BEFORE attempting to
         // copy aside or rebuild so even a full-disk backup failure still serves
-        // readable images on read paths.
-        let salvaged = self.try_salvage_readable_state(g);
+        // readable images on read paths. If the database exceeds the in-memory
+        // salvage cap, fail closed rather than replacing a huge readable index
+        // with an empty database.
+        let salvaged = match self.try_salvage_readable_state(g) {
+            SalvageOutcome::Salvaged(state, gid) => Some((state, gid)),
+            SalvageOutcome::SizeLimitExceeded => {
+                let msg = format!(
+                    "{} needs recovery but exceeds the {} MiB in-memory salvage limit; leaving database untouched",
+                    self.db_path.display(),
+                    MAX_IN_MEMORY_REPAIR_BYTES >> 20
+                );
+                g.set_damage(Some(msg.clone()));
+                log_error(&msg);
+                return Err(io::Error::other(msg));
+            }
+            SalvageOutcome::Unrecoverable => None,
+        };
 
         // Key saved backup copy by content SHA-256 of the corrupt database so
         // retries reuse the same backup while a distinct second corruption
@@ -1950,26 +1965,36 @@ impl ImageDb {
     /// loads a bounded private copy into memory, clears `RECOVERY_REQUIRED` in
     /// that private copy only, and opens it read-only in `MultiWriter` mode
     /// with full `data_root` checksum verification.
-    fn try_salvage_readable_state(&self, g: &mut Inner) -> Option<(DbState, Option<String>)> {
+    fn try_salvage_readable_state(&self, g: &mut Inner) -> SalvageOutcome {
         if let Ok(ro) = self.open_ro_once(g)
-            && let Some(res) = read_salvaged_from_ro(&ro)
+            && let Some((state, gid)) = read_salvaged_from_ro(&ro)
         {
-            return Some(res);
+            return SalvageOutcome::Salvaged(state, gid);
         }
-        let mut bytes = read_bounded_db_bytes(&self.db_path).ok()?;
+        let mut bytes = match read_bounded_db_bytes(&self.db_path) {
+            Ok(b) => b,
+            Err(DatabaseError::RepairAborted) => return SalvageOutcome::SizeLimitExceeded,
+            Err(_) => return SalvageOutcome::Unrecoverable,
+        };
         if bytes.len() <= REDB_GOD_BYTE_OFFSET || !bytes.starts_with(&REDB_MAGIC) {
-            return None;
+            return SalvageOutcome::Unrecoverable;
         }
         bytes[REDB_GOD_BYTE_OFFSET] &= !REDB_RECOVERY_REQUIRED_BIT;
         let mem = InMemoryBackend::new();
-        mem.set_len(bytes.len() as u64).ok()?;
-        mem.write(0, &bytes).ok()?;
-        let ro = Database::builder()
+        if mem.set_len(bytes.len() as u64).is_err() || mem.write(0, &bytes).is_err() {
+            return SalvageOutcome::Unrecoverable;
+        }
+        let Ok(ro) = Database::builder()
             .set_concurrency_mode(ConcurrencyMode::MultiWriter)
             .set_check_integrity_on_open(true)
             .open_read_only_with_backend(SalvageInMemoryBackend(mem))
-            .ok()?;
-        read_salvaged_from_ro(&ro)
+        else {
+            return SalvageOutcome::Unrecoverable;
+        };
+        match read_salvaged_from_ro(&ro) {
+            Some((state, gid)) => SalvageOutcome::Salvaged(state, gid),
+            None => SalvageOutcome::Unrecoverable,
+        }
     }
 
     fn revalidate_corrupt_under_lock(&self, g: &mut Inner) -> io::Result<RevalidateResult> {
@@ -2731,6 +2756,12 @@ fn read_salvaged_from_ro(ro: &ReadOnlyDatabase) -> Option<(DbState, Option<Strin
     Some((state, guest_id))
 }
 
+enum SalvageOutcome {
+    Salvaged(DbState, Option<String>),
+    SizeLimitExceeded,
+    Unrecoverable,
+}
+
 enum ReadOnlyDb {
     File(ReadOnlyDatabase),
     InMemory(Database),
@@ -2991,7 +3022,12 @@ fn format_quarantined_rows(bad_rows: &[(String, Vec<u8>)]) -> Vec<u8> {
         probe.push(b'[');
         probe.extend_from_slice(raw);
         probe.push(b']');
-        if record_names(&probe).iter().any(|n| n == key) {
+        // Embed raw bytes directly ONLY if they are complete valid JSON carrying
+        // `key` as `name`; truncated or malformed rows are wrapped in a valid JSON
+        // envelope so the exported quarantine array is always well-formed JSON.
+        if serde_json::from_slice::<serde_json::Value>(raw).is_ok()
+            && record_names(&probe).iter().any(|n| n == key)
+        {
             buf.extend_from_slice(raw);
         } else {
             let escaped_key = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_owned());
@@ -3147,6 +3183,26 @@ fn merge_legacy_images(
         }
         let fp = image_fingerprint(img);
         if prev_fingerprints.get(&img.name).map(String::as_str) == Some(fp.as_str()) {
+            // Identity is unchanged since last import, so do not resurrect if
+            // deleted in `images.db`. However, if the image still exists in
+            // `existing` with the same identity and v0.3.4 unpacked layers
+            // during a rollback (recording `diff_id`/`unpacked_bytes` and
+            // evicting host blobs), reconcile those missing unpack fields so
+            // startup does not drop the image before guest reconciliation.
+            if let Some(&pos) = index_by_name.get(&img.name)
+                && image_fingerprint(&existing[pos]) == fp
+            {
+                for dst in &mut existing[pos].layers {
+                    if let Some(src) = img.layers.iter().find(|l| l.digest == dst.digest) {
+                        if dst.diff_id.is_none() && src.diff_id.is_some() {
+                            dst.diff_id = src.diff_id.clone();
+                        }
+                        if dst.unpacked_bytes.unwrap_or(0) == 0 && src.unpacked_bytes.unwrap_or(0) > 0 {
+                            dst.unpacked_bytes = src.unpacked_bytes;
+                        }
+                    }
+                }
+            }
             continue;
         }
         if let Some(&pos) = index_by_name.get(&img.name) {
@@ -4836,9 +4892,10 @@ mod tests {
             };
             let salvageable_41 = {
                 let mut g = ps.db.inner.lock().unwrap();
-                ps.db
-                    .try_salvage_readable_state(&mut g)
-                    .is_some_and(|(s, _)| s.images.len() == 41)
+                matches!(
+                    ps.db.try_salvage_readable_state(&mut g),
+                    SalvageOutcome::Salvaged(s, _) if s.images.len() == 41
+                )
             };
             let _ = fs::remove_dir_all(&probe);
             if !rw_corrupt || !salvageable_41 {
@@ -5148,6 +5205,134 @@ mod tests {
         assert_eq!(sorted_names(&store2), ["keep:1"]);
         let fresh = Store::open(&root).unwrap();
         assert_eq!(sorted_names(&fresh), ["keep:1"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn evict_blob_skips_when_index_has_corrupt_backup_or_unsaved_damage() {
+        let root = temp_root("evict-damage-guard");
+        let store = Store::open(&root).unwrap();
+        let digest = store.put_blob(b"shared-layer-bytes").unwrap();
+        let mut reg_img = make_image("reg:1", 1);
+        let mut layer = crate::store::Layer::new(
+            digest.clone(),
+            18,
+            "application/vnd.oci.image.layer.v1.tar+gzip".into(),
+        );
+        layer.source = Some("docker.io/library/reg".into());
+        reg_img.layers.push(layer);
+        store.put_image(reg_img).unwrap();
+
+        // Without damage, refetchable eviction works on an existing registry image.
+        let blob_path = store.blob_path(&digest).unwrap();
+        assert!(blob_path.exists());
+        assert!(store.is_blob_refetchable(&digest));
+
+        // Add a corrupt backup beside images.db (simulating quarantined/damaged DB):
+        // all three helpers must refuse to treat the blob as evictable.
+        let corrupt = root.join("images.db.corrupt-1234567890");
+        fs::write(&corrupt, b"corrupt backup").unwrap();
+        assert!(!store.is_blob_refetchable(&digest));
+        assert_eq!(store.evict_refetchable_blob(&digest), 0);
+        assert_eq!(store.evict_pulled_blob(&digest), 0);
+        assert!(blob_path.exists(), "blob must survive eviction while corrupt backup exists");
+
+        // Removing the corrupt backup restores normal eviction, unless a real
+        // read-only unreadable row keeps `unsaved_damage` active without any
+        // `.corrupt-*` backup file on disk.
+        fs::remove_file(&corrupt).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let db_path = store.db.db_path.clone();
+            {
+                let raw = Database::builder()
+                    .set_concurrency_mode(ConcurrencyMode::MultiWriter)
+                    .open(&db_path)
+                    .unwrap();
+                let tx = raw.begin_write().unwrap();
+                {
+                    let mut tbl = tx.open_table(IMAGES).unwrap();
+                    tbl.insert("broken:1", b"{truncated".as_slice()).unwrap();
+                }
+                tx.commit().unwrap();
+            }
+            fs::set_permissions(&db_path, fs::Permissions::from_mode(0o400)).unwrap();
+            let ro_store = Store::open(&root).unwrap();
+            if fs::OpenOptions::new().write(true).open(&db_path).is_err() {
+                assert!(ro_store.db.corrupt_copies().unwrap().is_empty());
+                assert!(!ro_store.is_blob_refetchable(&digest));
+                assert!(ro_store.db.unsaved_damage().is_some(), "read-only unreadable row must set unsaved_damage");
+                assert_eq!(ro_store.evict_refetchable_blob(&digest), 0);
+                assert_eq!(ro_store.evict_pulled_blob(&digest), 0);
+                assert!(blob_path.exists(), "blob must survive eviction while unsaved_damage is set");
+            }
+            drop(ro_store);
+            fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).unwrap();
+            // Trigger quarantine export and remove the exported backup so the final
+            // eviction check starts from a clean index.
+            let _ = store.images().unwrap();
+            for c in store.db.corrupt_copies().unwrap() {
+                let _ = fs::remove_file(c);
+            }
+        }
+        assert!(store.is_blob_refetchable(&digest));
+        assert!(store.evict_refetchable_blob(&digest) > 0);
+        assert!(!blob_path.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_merge_reconciles_unpack_metadata_and_quarantine_json_stays_valid() {
+        let root = temp_root("rollback-unpack-and-quarantine");
+        let mut initial = make_image("app:1", 1);
+        initial.layers.push(crate::store::Layer::new(
+            format!("sha256:{:064x}", 101),
+            128,
+            "application/vnd.oci.image.layer.v1.tar+gzip".into(),
+        ));
+        fs::write(
+            root.join("images.json"),
+            serde_json::to_vec_pretty(&vec![initial.clone()]).unwrap(),
+        )
+        .unwrap();
+
+        let store = Store::open(&root).unwrap();
+        let loaded = store.images().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0].layers[0].diff_id.is_none());
+
+        // Simulate rollback to v0.3.4 unpacking the unchanged tag and recording
+        // diff_id + unpacked_bytes in images.json.
+        let mut unpacked = initial.clone();
+        unpacked.layers[0].diff_id = Some(format!("sha256:{:064x}", 999));
+        unpacked.layers[0].unpacked_bytes = Some(8192);
+        fs::write(
+            root.join("images.json"),
+            serde_json::to_vec_pretty(&vec![unpacked]).unwrap(),
+        )
+        .unwrap();
+
+        let reupgraded = Store::open(&root).unwrap();
+        let after = reupgraded.images().unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(
+            after[0].layers[0].diff_id.as_deref(),
+            Some(format!("sha256:{:064x}", 999).as_str())
+        );
+        assert_eq!(after[0].layers[0].unpacked_bytes, Some(8192));
+
+        // Truncated raw row that still starts with {"name":"broken:1"... must be
+        // wrapped in a valid JSON envelope so the quarantine array parses cleanly.
+        let bad_rows = vec![(
+            "broken:1".to_owned(),
+            b"{\"name\":\"broken:1\",\"digest\":\"sha256:trunc".to_vec(),
+        )];
+        let formatted = format_quarantined_rows(&bad_rows);
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&formatted).expect("quarantined output must be valid JSON");
+        assert_eq!(parsed[0]["name"], "broken:1");
+        assert!(parsed[0]["corrupt_raw_hex"].is_string());
         let _ = fs::remove_dir_all(&root);
     }
 }

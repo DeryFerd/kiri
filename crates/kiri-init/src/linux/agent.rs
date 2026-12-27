@@ -120,6 +120,10 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
         {
             eprintln!("kiri-init: localtime: {e}");
         }
+    } else {
+        // Warm up the guest kernel IORING_OP_SOCKET(AF_VSOCK) boundary probe
+        // once before any container forks (#1238).
+        let _ = super::seccomp::warm_guest_io_uring_vsock_probe();
     }
     let mut dhcp: Option<Dhcp> = if host_process {
         if let Err(e) = net::host_uplink() {
@@ -911,7 +915,7 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
                 Ok(Msg::Update { id, limits }) => match live_pid(procs, id) {
                     Some(pid) => {
                         let cg = procs.get(&pid).and_then(|p| p.run.cgroup()).map(std::path::Path::to_path_buf).unwrap_or_else(|| paths.cgroup.join(id));
-                        match super::cgroup::apply_limits(&cg, &limits) {
+                        match super::cgroup::apply_limits_in(&cg, Some(&paths.cgroup_root), &limits) {
                             Ok(()) => Msg::Ack.encode(&mut out),
                             Err(e) => Msg::Error(&format!("update: {e}")).encode(&mut out),
                         }
@@ -2162,6 +2166,7 @@ mod running_tests {
             cgroup_root: "/sys/fs/cgroup".into(),
             run_dir: "/run/kiri".into(),
             record_extra_cgroups: false,
+            cgroup_strict: false,
         };
         procs.insert(300, new_proc(Process::starting_for_test("c1", 300, r.into(), None), 0, 0));
         assert_eq!(super::running_rootfs(&procs, &paths, "c1"), Some("/c/c1/rootfs".into()), "not /proc/300/root, which is the agent's own root");

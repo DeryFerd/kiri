@@ -402,8 +402,22 @@ class NotRust(unittest.TestCase):
         self.assertEqual({s for s in ts.SYSTEMS if res[s]}, set())
         self.assertTrue(res["scripts"])
         self.assertTrue(res["suites_changed"])
-        out, res = run({"tests/regressions.tsv": "x\n"})
-        self.assertTrue(res["scripts"] and res["suites_changed"])
+        for reg_path in ("tests/regressions.tsv", "tests/regressions/daemon.tsv", "tests/regressions/stray.txt"):
+            out, res = run({reg_path: "x\n"})
+            self.assertTrue(res["scripts"], reg_path)
+            self.assertFalse(res["suites_changed"], reg_path)
+            self.assertFalse(res["linux_host_changed"], reg_path)
+            self.assertEqual({s for s in ts.SYSTEMS if res[s]}, set(), reg_path)
+        out, res = run(
+            {
+                "crates/kiri-win/src/app.rs": "pub fn app() { let _ = 1; }\n",
+                "tests/regressions/windows.tsv": "crates/kiri-win/src/app.rs::t\t#1\tbroke\n",
+            }
+        )
+        self.assertEqual({s for s in ts.SYSTEMS if res[s]}, {W})
+        self.assertTrue(res["scripts"])
+        self.assertFalse(res["suites_changed"])
+        self.assertFalse(res["linux_host_changed"])
         out, res = run({"tests/ui/test.py": "print(2)\n"})
         self.assertTrue(res["scripts"])
         self.assertFalse(res["suites_changed"])

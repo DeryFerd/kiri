@@ -41,6 +41,7 @@ const P = {
   actSize: 15,          // lines a page
   actSeq: 0,            // number of the last page asked of the engine; only its reply is shown
   promptReq: 0,         // monotonic id for in-flight directory install prompts
+  add: null,            // the plugin being added: { id, req, step, base, plugin, path, dirId, err, update }
   actWant: null,        // { pid, f, scope, page, size } of that request
   actShown: null,       // { scope, offset, size, total } of the engine page in P.activity
   actLocal: false,      // the last reply was every line, with no total: page and filter here
@@ -146,17 +147,49 @@ th.plcol .plth{display:inline-flex;align-items:center;gap:5px}
 .toast.pltoast{grid-template-columns:auto minmax(0,1fr)}
 .toast.pltoast .plth{display:flex;align-items:center;gap:7px;font-weight:600;margin-bottom:2px}
 .toast.pltoast .plth small{color:var(--faint);font-weight:500}
-.plprompt{width:520px;max-width:calc(100vw - 40px);background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:0 24px 60px rgba(0,0,0,.45);padding:18px 20px 16px;display:grid;gap:12px}
-.plprompt .h{display:flex;gap:12px;align-items:center}
-.plprompt .h h3{font:600 var(--fs-title)/1.2 var(--ui-font)}
-.plprompt .h p{color:var(--muted);font-size:var(--fs-small);margin-top:3px}
-.plprompt .lbl{font:600 var(--fs-small) var(--ui-font);color:var(--faint);text-transform:uppercase;letter-spacing:.05em}
-.plprompt ul{list-style:none;padding:0;margin:0;display:grid;gap:7px}
-.plprompt li{display:flex;gap:9px;align-items:flex-start;line-height:1.4}
-.plprompt li svg{width:15px;height:15px;fill:var(--muted);flex:none;margin-top:1px}
-.plprompt .sep{border-top:1px solid var(--line)}
-.plprompt .f{display:flex;gap:8px;justify-content:flex-end;align-items:center}
-.plprompt .f .grow{flex:1;color:var(--faint);font-size:var(--fs-small)}
+/* Adding a plugin: one box from the click to "ready". What it may do shows at once,
+   while the download and its signature check run; nothing runs until it is approved. */
+.pladd{width:520px;max-width:calc(100vw - 40px);max-height:calc(100vh - 40px);overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:0 24px 60px rgba(0,0,0,.45)}
+.pladd .hd{display:flex;gap:14px;align-items:center;padding:20px 20px 16px}
+.pladd .hd>div:last-child{min-width:0}
+.pladd .mkw{position:relative;flex:none;display:block}
+.pladd .hd h3{font:600 var(--fs-title)/1.25 var(--ui-font)}
+.pladd .hd p{color:var(--muted);font-size:var(--fs-mono);margin-top:3px}
+.pladd .badge{position:absolute;right:-5px;bottom:-5px;width:20px;height:20px;border-radius:50%;display:grid;place-items:center;border:2px solid var(--panel);background:var(--moss);color:#fff}
+.pladd .badge.no{background:var(--red)}
+.pladd .badge svg{width:11px;height:11px;fill:currentColor}
+.pladd .trk{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1.4fr) minmax(0,1.1fr) minmax(0,1.1fr);gap:6px;padding:0 20px 18px;margin:0;list-style:none}
+.pladd .trk li{min-width:0}
+.pladd .trk .b{height:6px;border-radius:3px;background:var(--line);overflow:hidden;margin-bottom:8px}
+.pladd .trk .b i{display:block;height:100%;border-radius:3px;background:var(--blue)}
+.pladd .trk b{display:flex;align-items:center;gap:4px;font-weight:600;color:var(--faint);min-width:0}
+.pladd .trk b em{font-style:normal;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pladd .trk b svg{width:12px;height:12px;flex:none;fill:currentColor}
+.pladd .trk .wait{width:12px;height:12px;flex:none;border-radius:50%;border:2px solid color-mix(in srgb,var(--blue-light) 30%,transparent);border-top-color:var(--blue-light);animation:spin .9s linear infinite}
+@media (prefers-reduced-motion:reduce){.pladd .trk .wait{animation-duration:2s}}
+.pladd .trk span{display:block;color:var(--muted);font-size:var(--fs-small);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pladd .trk .now b,.pladd .trk .ok b{color:var(--text)}
+.pladd .trk .ok b svg{color:var(--moss)}
+.pladd .trk .ok .b i{background:var(--moss)}
+.pladd .trk .warn b{color:var(--sun-text)}
+.pladd .trk .warn .b i{background:var(--sun)}
+.pladd .trk .bad b{color:var(--red-text)}
+.pladd .trk .bad .b i{background:var(--red)}
+.pladd .rows{list-style:none;margin:0;padding:0 20px}
+.pladd .rows li{display:grid;grid-template-columns:18px minmax(0,1fr);gap:12px;padding:10px 0;border-top:1px solid var(--line)}
+.pladd .rows svg{width:16px;height:16px;fill:var(--muted);margin-top:1px}
+.pladd .rows b{display:block;font-weight:600}
+.pladd .rows span{color:var(--muted);overflow-wrap:anywhere}
+.pladd .rows code{font:var(--fs-mono) var(--mono-font);color:var(--text);overflow-wrap:anywhere}
+.pladd .rows li.warn svg{fill:var(--sun-text)}
+.pladd .rows li.warn b{color:var(--sun-text)}
+.pladd .never{margin:4px 20px 18px;padding:10px 12px;border-radius:8px;background:var(--raised);color:var(--muted)}
+.pladd .never b{color:var(--text);font-weight:600}
+.pladd .say{padding:0 20px 20px;color:var(--muted);line-height:1.55}
+.pladd .say b{color:var(--text);font-weight:600}
+.pladd .say .why{display:block;margin-top:8px;color:var(--faint);font:var(--fs-mono)/1.45 var(--mono-font);overflow-wrap:anywhere}
+.pladd .ft{display:flex;align-items:center;gap:8px;padding:14px 20px;border-top:1px solid var(--line);min-height:64px}
+.pladd .st{flex:1;min-width:0;color:var(--muted);padding-inline-end:12px}
 .plcheck{width:440px;background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:0 24px 60px rgba(0,0,0,.45);padding:18px 20px 16px;display:grid;gap:12px}
 .plcheck h3{font:600 var(--fs-head)/1.3 var(--ui-font)}
 .plcheck .why{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border-radius:9px;border:1px solid var(--line);background:var(--raised)}
@@ -1461,20 +1494,22 @@ function decorateView() {
   if (P.page || !enabled().length) return;
   const c = $("content");
   if (!c) return;
+  const dr = $("dr-pane");
+  const detailRoot = ui.drawer && !ui.drawer.full && dr && !dr.hidden ? dr : c;
 
-  if (ui.detail && c.querySelector("#dbody")) {
+  if (ui.detail && detailRoot.querySelector("#dbody")) {
     const ctr = ctrOf(ui.detail.id);
-    renderFacts(c.querySelector(".dfacts"), "container", ctr, false);
-    renderTabBar(c.querySelector(".dtabs"), "container", ctr, () => c.querySelector("#dbody"), "dtab");
-    return;
+    renderFacts(detailRoot.querySelector(".dfacts"), "container", ctr, false);
+    renderTabBar(detailRoot.querySelector(".dtabs"), "container", ctr, () => detailRoot.querySelector("#dbody"), "dtab");
+    if (detailRoot === c) return;
   }
-  if (ui.view === "images" && ui.imgd) {
+  if (ui.view === "images" && ui.imgd && detailRoot.querySelector(".bl-tabs")) {
     const ref = ui.imgd.name;
     const img = (ui.images || []).find((i) => i.RepoTags?.includes(ref) || i.Id === ref);
     const target = { ref, Id: img?.Id || "", Size: img?.Size || 0 };
-    renderFacts(c.querySelector(".dhead"), "image", target, true);
-    renderTabBar(c.querySelector(".bl-tabs"), "image", target, null, "imgtab");
-    return;
+    renderFacts(detailRoot.querySelector(".dhead"), "image", target, true);
+    renderTabBar(detailRoot.querySelector(".bl-tabs"), "image", target, null, "imgtab");
+    if (detailRoot === c) return;
   }
   if (ui.view === "compose" && typeof cmp !== "undefined" && cmp.open && c.querySelector("#cmp-tabs")) {
     const target = { name: cmp.open };
@@ -2040,6 +2075,10 @@ function openDialog(html) {
   s.innerHTML = html;
   s.addEventListener("click", (ev) => {
     if (ev.target === s || ev.target.closest("[data-plclose]")) {
+      if (s.querySelector("[data-pladd]")) {
+        if (P.add?.step === "add") return;
+        P.add = null;
+      }
       if (s.querySelector("[data-plloading]")) P.promptReq++;
       s.remove();
     }
@@ -2047,27 +2086,173 @@ function openDialog(html) {
   document.body.append(s);
 }
 
-function showInstallLoading(p, req) {
-  openDialog(`<div class="plprompt" role="dialog" aria-modal="true" data-plloading="${req}">
-    <div class="h">${plMark(p, 40)}<div><h3>Fetching ${plEsc(p.name || p.id || "plugin")}…</h3><p>Downloading and verifying bundle from the Kiri Plugin Directory…</p></div></div>
-    <div class="f"><span class="grow"></span><button class="btn" data-plclose>Cancel</button></div>
-  </div>`);
+/* What a plugin may do, in four rows (containers, internet, in Kiri, a secret) and its
+   warnings, from the lines the engine writes for its manifest. A line that fits none
+   is still shown, under "Also". */
+function permRows(p) {
+  const g = { ctr: [], net: [], win: [], key: [], warn: [], other: [] };
+  for (const t of Array.isArray(p.perms) ? p.perms : []) {
+    const s = String(t);
+    if (/^Warning:/i.test(s)) g.warn.push(s.replace(/^Warning:\s*/i, ""));
+    else if (/^(Reach |No internet)/.test(s)) g.net.push(s);
+    else if (/^Keep a secret/.test(s)) g.key.push(s);
+    else if (/^(See |Connect |Start, stop|Scan )/.test(s)) g.ctr.push(s);
+    else if (/^(Show |Add |Be a |Provide |Check before)/.test(s)) g.win.push(s);
+    else g.other.push(s);
+  }
+  const say = (a) => a.map((x) => plEsc(x.replace(/[.\s]+$/, "")) + ".").join(" ");
+  const rows = [];
+  if (g.ctr.length) rows.push(["cube", g.ctr.every((x) => /container/.test(x)) ? "Your containers" : "Your containers, images and more", say(g.ctr)]);
+  const all = (Array.isArray(p.sites) ? p.sites : []).filter((x) => typeof x === "string" && x);
+  // The engine's "Reach ..." line names these same sites; the row says them with the settings ones in words.
+  const sites = all.filter((x) => !x.startsWith("$")), fromSettings = all.length - sites.length;
+  if (all.length) rows.push(["globe", "The internet", `Only ${[...sites.map((x) => `<code>${plEsc(x)}</code>`), ...(fromSettings ? [fromSettings > 1 ? "the addresses you give it in its settings" : "the address you give it in its settings"] : [])].join(", ")}.`]);
+  else if (g.net.some((x) => /^No internet/.test(x))) rows.push(["globe", "The internet", "None. It can't reach the internet."]);
+  else if (g.net.length) rows.push(["globe", "The internet", say(g.net)]);
+  if (g.win.length) rows.push(["sidebar", "In Kiri", say(g.win)]);
+  if (g.key.length) {
+    const f = acctField(p);
+    const what = p.account?.service && f?.label ? `Your ${plEsc(p.account.service)} ${plEsc(f.label)}, if you add one.` : "A secret you type, if you add one.";
+    rows.push(["lock", "One secret", `${what} Kept in the system keychain.`]);
+  }
+  if (g.other.length) rows.push(["plug", "Also", say(g.other)]);
+  return `<ul class="rows">${rows.map(([i, b, t]) => `<li>${ic(i)}<div><b>${b}</b><span>${t}</span></div></li>`).join("")}${g.warn
+    .map((w) => `<li class="warn">${ic("warning")}<div><b>Take note</b><span>${plEsc(w.charAt(0).toUpperCase() + w.slice(1).replace(/[.\s]+$/, ""))}.</span></div></li>`)
+    .join("")}</ul><p class="never"><b>It can never</b> remove containers, read your files, or reach the Docker socket or other plugins.</p>`;
 }
 
-function showInstallPrompt(p, sourcePath, dirId = "") {
-  const runs = p.runs === "container" ? "runs in a locked-down container" : p.runs === "wasm" ? "runs as WebAssembly, in a sandbox" : "static plugin";
+/* The four steps: [state, how full, detail, waiting]; state is "", "now", "ok", "warn" or "bad".
+   A step Kiri is waiting on turns where its tick will be; "Your turn" stays still. */
+function addTrack(...parts) {
+  const names = ["Download", "Check", "Approve", "Start"];
+  return `<ol class="trk">${parts
+    .map(([st, w, d, wait], i) => `<li class="${st}"${st === "now" ? ' aria-current="step"' : ""}><div class="b"><i style="width:${w}%"></i></div><b>${wait ? `<i class="wait" aria-hidden="true"></i>` : st === "ok" ? ic("check") : st === "bad" || st === "warn" ? ic("warning") : ""}<em>${names[i]}</em></b><span>${plEsc(d)}</span></li>`)
+    .join("")}</ol>`;
+}
+
+// Start adding a plugin. A directory plugin's box opens at once with what the list says
+// it may do; the engine downloads and checks it meanwhile, and its own manifest then
+// replaces the list's lines before anything can be approved.
+function addStart(p) {
+  if (p.path) return addReady(p, p.path, "");
+  if (p.source !== "directory" || !p.id) return addReady(p, "", "");
+  const req = ++P.promptReq;
+  P.add = { id: p.id, req, step: "get", base: p, plugin: null, path: "", dirId: p.id, err: "", update: !!P.byId[p.id] };
+  drawAdd();
+  sendPlugin("prompt", p.id, { id: p.id, req: String(req) });
+}
+
+function addReady(plugin, path, dirId) {
+  // Only a directory download waiting for this reply carries on; anything else starts fresh,
+  // and any reply still in flight is stale from here on.
+  const prev = P.add && P.add.id === plugin.id && P.add.step === "get" && !path ? P.add : null;
+  P.promptReq++;
+  P.add = { id: plugin.id, req: prev?.req || 0, step: "ready", base: prev?.base || plugin, plugin, path: path || "", dirId: dirId || "", err: "", update: prev ? prev.update : !!P.byId[plugin.id] };
+  drawAdd();
+}
+
+function addFailed(error) {
+  const a = P.add;
+  if (!a) return;
+  a.err = String(error || "");
+  // A certificate the network didn't accept is a connection problem, not a bundle that failed its check.
+  const badBundle = !/certificate|tls|ssl/i.test(a.err) && /signature|digest|sha256|checksum|mismatch|does(n't| not) match|untrusted|tamper/i.test(a.err);
+  const network = /download|connect|network|timed? ?out|dns|resolve|refused|unreachable|reset|proxy|certificate|tls|ssl|http|status \d/i.test(a.err);
+  a.step = a.step === "add" ? "fail" : badBundle ? "bad" : !a.path && network ? "net" : "fail";
+  drawAdd();
+}
+
+// The engine's list of plugins changed: the one being added is there, with the new
+// bundle's digest, once installed, and its state says whether it started.
+function addWatch() {
+  const a = P.add;
+  if (!a || a.step !== "add") return;
+  const q = P.byId[a.id];
+  if (!q || (a.plugin?.digest && q.digest !== a.plugin.digest)) return;
+  if (q.state === "failed") { a.err = q.error || ""; a.step = "broke"; }
+  else if (q.state !== "starting") { a.plugin = q; a.step = "done"; }
+  else return;
+  drawAdd();
+}
+
+// A step still waiting after ten seconds says so, or a slow network looks like a frozen window.
+const ADD_SLOW_MS = 10000;
+function addSlow(a, p) {
+  clearTimeout(P.addSlow);
+  const step = a.step;
+  const say = step === "get" ? "Still downloading. This takes longer on a slow network."
+    : step === "add" ? `Still starting ${p.runs === "container" ? "its container" : "it"}. The first time takes longer.` : "";
+  if (!say) return;
+  P.addSlow = setTimeout(() => {
+    const st = P.add === a && a.step === step && $("pldlg")?.querySelector(".pladd .st");
+    if (st) st.textContent = say;
+  }, ADD_SLOW_MS);
+}
+
+function drawAdd() {
+  const a = P.add;
+  if (!a) return;
+  const p = a.plugin || a.base || {};
+  const name = plEsc(p.name || p.id || "plugin");
+  const ver = plEsc(p.version || "");
   const verified = !!(p.signed || p.verified);
-  const pub = p.publisher ? `${plEsc(p.publisher)}${verified ? " (verified)" : " (unverified)"}` : "local (unverified)";
-  const canInstall = !!(sourcePath || dirId);
-  openDialog(`<div class="plprompt" role="dialog" aria-modal="true">
-    <div class="h">${plMark(p, 40)}<div><h3>Install ${plEsc(p.name)}?</h3><p>By ${pub} · ${plEsc(p.version || "")} · ${runs}</p></div></div>
-    <div class="lbl">It will be able to</div>
-    <ul>${(p.perms || []).map((t) => `<li>${ic("plug")}<span>${plEsc(t)}</span></li>`).join("")}</ul>
-    <div class="sep"></div>
-    <div class="f"><span class="grow">Never: remove containers, read files, the Docker socket or other plugins.</span>
-      <button class="btn" data-plclose>Cancel</button>
-      ${canInstall ? `<button class="btn primary" data-plinstall="${plEsc(sourcePath)}" data-plid="${plEsc(dirId)}" data-plsha="${plEsc(p.digest || "")}" data-plclose>Install</button>` : `<button class="btn primary" data-plclose>Done</button>`}
-    </div></div>`);
+  const runs = p.runs === "container" ? " · Runs in a container" : p.runs === "wasm" ? " · Runs as WebAssembly" : "";
+  const by = `${p.publisher ? `By ${plEsc(p.publisher)}` : a.dirId ? "Unknown publisher" : "Local plugin"}, ${verified ? "verified" : "not verified"}${ver ? ` · v${ver}` : ""}${runs}`;
+  const hd = (t, sub, badge = "") => `<div class="hd"><span class="mkw">${plMark(p, 52)}${badge}</span><div><h3 id="pladd-t">${t}</h3><p>${sub}</p></div></div>`;
+  const okBadge = `<span class="badge">${ic("check")}</span>`, noBadge = `<span class="badge no">${ic("warning")}</span>`;
+  const ask = a.update ? `Update ${name}${ver ? ` to ${ver}` : ""}?` : `Add ${name}?`;
+  const verb = a.update ? "Update" : "Add plugin";
+  const W = ["", 0, ""];
+  const D = ["ok", 100, a.dirId ? "Done" : a.path ? "From a folder" : ""];
+  const C = verified ? ["ok", 100, `Signed by ${p.publisher || "its publisher"}`] : ["warn", 100, "Not signed"];
+  const host = a.dirId ? "runkiri.com" : "";
+  let h = "";
+  if (a.step === "get") {
+    h = hd(ask, by) + addTrack(["now", 0, "Downloading", true], W, W, W) + permRows(a.base || p)
+      + `<div class="ft"><div class="st" role="status">Downloading and checking it. Nothing runs until you add it.</div><button type="button" class="btn" data-plclose>Cancel</button><button type="button" class="btn primary" disabled>${verb}</button></div>`;
+  } else if (a.step === "ready") {
+    const can = !!(a.path || a.dirId);
+    h = hd(ask, by) + addTrack(D, C, ["now", 0, "Your turn"], W) + permRows(p)
+      + `<div class="ft"><div class="st">${can ? "Nothing runs until you add it." : ""}</div><button type="button" class="btn" data-plclose>${can ? "Cancel" : "Close"}</button>${can
+        ? `<button type="button" class="btn primary" data-plinstall="${plEsc(a.path)}" data-plid="${plEsc(a.dirId)}" data-plsha="${plEsc(p.digest || "")}">${verb}</button>`
+        : ""}</div>`;
+  } else if (a.step === "add") {
+    h = hd(`${a.update ? "Updating" : "Adding"} ${name}`, by) + addTrack(D, C, ["ok", 100, "By you"], ["now", 50, "Starting", true]) + permRows(p)
+      + `<div class="ft"><div class="st" role="status">${p.runs === "container" ? "Starting its container" : "Starting it"}</div><button type="button" class="btn primary" disabled>${a.update ? "Updating…" : "Adding…"}</button></div>`;
+  } else if (a.step === "done") {
+    const live = p.state === "static" ? "Added" : p.on === false ? "Switched off" : p.state === "ready" || p.state === "running" ? "Running" : "Added";
+    const next = [];
+    if ((p.perms || []).includes("Be a way to share")) next.push(["globe", "Share a container", `Open Share on any running container and pick ${name}.`]);
+    const f = acctField(p);
+    if (f && p.account?.service) next.push(["lock", `Add your ${plEsc(p.account.service)} ${plEsc(f.label || "key")}`, "In the plugin's settings. You can do this later."]);
+    if (!next.length) next.push(["plug", "Find it under Plugins", "Its page has its settings and what it has done."]);
+    h = hd(`${name} is ready`, `${live}${ver ? ` · v${ver}` : ""}`, okBadge) + addTrack(D, C, ["ok", 100, "By you"], ["ok", 100, live])
+      + `<ul class="rows">${next.map(([i, b, t]) => `<li>${ic(i)}<div><b>${b}</b><span>${t}</span></div></li>`).join("")}</ul>`
+      + `<div class="ft" style="margin-top:8px"><span class="st"></span>${f && p.account?.service ? `<button type="button" class="btn" data-pladdgo="${plEsc(a.id)}" data-tab="settings" data-plclose>Open settings</button>` : ""}<button type="button" class="btn primary" data-plclose>Done</button></div>`;
+  } else if (a.step === "net") {
+    h = hd(`Couldn't download ${name}`, "Nothing was added to Kiri", noBadge) + addTrack(["bad", 100, "Stopped"], W, W, W)
+      + `<p class="say">Kiri couldn't reach <b>${host || "the plugin"}</b>. Check your connection or proxy, then try again.${a.err ? `<span class="why">${plEsc(a.err)}</span>` : ""}</p>`
+      + `<div class="ft"><span class="st"></span><button type="button" class="btn" data-plclose>Close</button><button type="button" class="btn primary" data-pladdretry>Try again</button></div>`;
+  } else if (a.step === "bad") {
+    h = hd("Kiri stopped this plugin", "Nothing was added to Kiri", noBadge) + addTrack(D, ["bad", 100, "Doesn't match"], W, W)
+      + `<p class="say">The download doesn't match what its publisher signed, so Kiri deleted it. It may have been damaged on the way, or changed by someone. Your containers were not touched.${a.err ? `<span class="why">${plEsc(a.err)}</span>` : ""}</p>`
+      + `<div class="ft"><span class="st"></span>${a.dirId ? `<button type="button" class="btn" data-pladdretry>Download again</button>` : ""}<button type="button" class="btn primary" data-plclose>Close</button></div>`;
+  } else if (a.step === "fail") {
+    h = hd(`Couldn't ${a.update ? "update" : "add"} ${name}`, "Nothing was added to Kiri", noBadge) + (a.plugin ? addTrack(D, C, ["ok", 100, "By you"], ["bad", 100, "Stopped"]) : addTrack(["bad", 100, "Stopped"], W, W, W))
+      + `<p class="say">Kiri couldn't ${a.update ? "update" : "add"} it. Your containers were not touched.${a.err ? `<span class="why">${plEsc(a.err)}</span>` : ""}</p>`
+      + `<div class="ft"><span class="st"></span>${a.dirId ? `<button type="button" class="btn" data-pladdretry>Try again</button>` : ""}<button type="button" class="btn primary" data-plclose>Close</button></div>`;
+  } else if (a.step === "broke") {
+    h = hd(`${name} couldn't start`, `Added${ver ? ` · v${ver}` : ""}`, noBadge) + addTrack(D, C, ["ok", 100, "By you"], ["bad", 100, "Couldn't start"])
+      + `<p class="say">It was added, but it stopped while starting. Its page says more, and you can switch it on again there.${a.err ? `<span class="why">${plEsc(a.err)}</span>` : ""}</p>`
+      + `<div class="ft"><span class="st"></span><button type="button" class="btn" data-pladdgo="${plEsc(a.id)}" data-tab="activity" data-plclose>Open its page</button><button type="button" class="btn primary" data-plclose>Close</button></div>`;
+  }
+  openDialog(`<div class="pladd" role="dialog" aria-modal="true" aria-labelledby="pladd-t" tabindex="-1" data-pladd="${plEsc(a.id)}"${a.step === "get" ? ` data-plloading="${a.req}"` : ""}>${h}</div>`);
+  addSlow(a, p);
+  // Each step redraws the box: keep the keyboard in it, on the button to press next.
+  const box = $("pldlg")?.querySelector(".pladd");
+  // While it can still be approved, the box itself takes the keyboard, so a key meant for Cancel never approves.
+  const own = a.step === "get" || a.step === "ready" || a.step === "add" ? box : box?.querySelector(".ft .btn.primary:not([disabled])") || box;
+  own?.focus({ preventScroll: true });
 }
 
 function showChecks(hook, ref, verb, answers, onProceed) {
@@ -2194,6 +2379,7 @@ window.showMenu = function (button, items) {
 const render0 = window.render;
 window.render = function () {
   if (P.page) {
+    window.syncDrawerShell?.(false);
     window.renderStatus();
     document.querySelectorAll("aside nav button[data-view]").forEach((b) => b.removeAttribute("aria-current"));
     drawPluginPage();
@@ -2586,16 +2772,23 @@ document.addEventListener("click", (ev) => {
     if (typeof closeMenu === "function") closeMenu();
     const p = P.catalog.find((x) => x.id === el.dataset.plcatprompt);
     if (!p) return;
-    if (p.path) {
-      showInstallPrompt(p, p.path, "");
-    } else if (p.source === "directory" && p.id) {
-      const req = ++P.promptReq;
-      showInstallLoading(p, req);
-      sendPlugin("prompt", p.id, { id: p.id, req: String(req) });
-    } else {
-      showInstallPrompt(p, "", "");
-    }
+    addStart(p);
     return;
+  }
+  if ((el = t("[data-pladdretry]"))) {
+    ev.stopPropagation();
+    const base = P.add?.base;
+    if (base) addStart(base);
+    return;
+  }
+  if ((el = t("[data-pladdgo]"))) {
+    ev.stopPropagation();
+    $("pldlg")?.remove();
+    P.add = null;
+    P.set = el.dataset.pladdgo;
+    P.ptab = el.dataset.tab || "overview";
+    if (typeof show === "function" && ui.view !== "settings") show("settings");
+    return render();
   }
   if ((el = t("[data-pladdmenu]"))) {
     ev.stopPropagation();
@@ -2634,7 +2827,15 @@ document.addEventListener("click", (ev) => {
     const path = el.dataset.plinstall || "";
     const pid = el.dataset.plid || "";
     const body = path ? { path, sha256: el.dataset.plsha } : { id: pid, sha256: el.dataset.plsha };
-    return sendPlugin("install", pid, body);
+    sendPlugin("install", pid, body);
+    if (P.add && P.add.step === "ready") {
+      // Done is read from the engine's next lists, never from what P.byId held before.
+      P.add.step = "add";
+      drawAdd();
+    } else {
+      $("pldlg")?.remove();
+    }
+    return;
   }
   if ((el = t("[data-pltoggle]"))) {
     ev.stopPropagation();
@@ -2837,6 +3038,7 @@ function onEvent(e) {
       renderStatusNotes();
       renderSidebar();
       if (P.page || ui.view === "settings" || P.list.length) render();
+      addWatch();
       break;
     case "plugin-result": {
       const p = P.pending.get(e.req);
@@ -2860,11 +3062,16 @@ function onEvent(e) {
       if (!pluginsOn()) break;
       if (e.req && String(e.req) !== String(P.promptReq)) break;
       if (e.error) {
-        if ($("pldlg")?.querySelector("[data-plloading]")) $("pldlg").remove();
-        showNotice("kiri", e.error, "bad");
+        if (P.add && P.add.step === "get" && $("pldlg")?.querySelector("[data-pladd]")) addFailed(e.error);
+        else showNotice("kiri", e.error, "bad");
       } else if (e.plugin) {
-        showInstallPrompt(e.plugin, e.path || "", e.id || "");
+        addReady(e.plugin, e.path || "", e.id || "");
       }
+      break;
+    case "plugin-install":
+      // An install the engine refused: said in the box when it is open, else as a toast.
+      if (P.add?.step === "add" && $("pldlg")?.querySelector("[data-pladd]")) addFailed(e.error || "The engine didn't install it.");
+      else plToast("error", e.error || "The plugin wasn't installed.");
       break;
     case "plugin-activity": {
       if (e.counts && typeof e.counts === "object") P.actCounts = e.counts;
@@ -2941,5 +3148,5 @@ function syncEnabled() {
   renderSidebar();
 }
 
-window.KIRI_PLUGINS = { onEvent, showChecks, showInstallPrompt, syncEnabled, state: P };
+window.KIRI_PLUGINS = { onEvent, showChecks, showInstallPrompt: (p, path, id) => addReady(p, path, id), syncEnabled, state: P };
 })();
