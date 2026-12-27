@@ -137,15 +137,16 @@ fn cmd_install(args: &[String]) -> i32 {
             return 1;
         }
     };
-    if matches!(target, InstallTarget::Catalog(_)) {
-        println!("Fetching {raw_path} from official directory...");
-    }
     if let Err(e) = client::check_alive() {
         eprintln!("kiri: {e}");
         return 1;
     }
+    if matches!(target, InstallTarget::Catalog(_)) {
+        println!("Fetching {raw_path} from official directory...");
+    }
     let body = target.prompt_body();
-    let prompt_resp = match client::request("POST", "/kiri/plugins/prompt", Some(&body)) {
+    let wait = target.request_timeout();
+    let prompt_resp = match client::request_within("POST", "/kiri/plugins/prompt", Some(&body), wait) {
         Ok(r) if r.ok() => r.json(),
         Ok(r) => {
             eprintln!("kiri: {}", r.error());
@@ -195,7 +196,7 @@ fn cmd_install(args: &[String]) -> i32 {
         return 1;
     };
     let install_body = target.install_body(digest);
-    match client::request("POST", "/kiri/plugins/install", Some(&install_body)) {
+    match client::request_within("POST", "/kiri/plugins/install", Some(&install_body), wait) {
         Ok(r) if r.ok() => {
             let v = r.json();
             println!("Installed {}.", v["plugin"]["id"].as_str().unwrap_or(""));
@@ -223,14 +224,34 @@ enum InstallTarget {
 }
 
 fn install_target(raw_path: &str) -> Result<InstallTarget, String> {
-    match fs::canonicalize(raw_path) {
+    install_target_at(Path::new(raw_path), raw_path)
+}
+
+fn install_target_at(path: &Path, raw_path: &str) -> Result<InstallTarget, String> {
+    match fs::canonicalize(path) {
         Ok(p) => Ok(InstallTarget::Path(p)),
-        Err(_) if manifest::valid_id(raw_path) => Ok(InstallTarget::Catalog(raw_path.to_owned())),
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                && matches!(fs::symlink_metadata(path), Err(ref se) if se.kind() == io::ErrorKind::NotFound)
+                && manifest::valid_id(raw_path) =>
+        {
+            Ok(InstallTarget::Catalog(raw_path.to_owned()))
+        }
         Err(e) => Err(format!("can't find {raw_path}: {e}")),
     }
 }
 
 impl InstallTarget {
+    /// Engine request timeout: catalog installs download the bundle inside the
+    /// engine (up to `bundle::DOWNLOAD_LIMIT`), matching the window's wait
+    /// budget (#1648), while local paths use the normal 2-minute client wait.
+    fn request_timeout(&self) -> std::time::Duration {
+        match self {
+            InstallTarget::Path(_) => std::time::Duration::from_secs(120),
+            InstallTarget::Catalog(_) => super::bundle::DOWNLOAD_LIMIT + std::time::Duration::from_secs(60),
+        }
+    }
+
     fn prompt_body(&self) -> Value {
         match self {
             InstallTarget::Path(p) => json!({ "path": p.to_string_lossy() }),
@@ -814,9 +835,14 @@ mod tests {
         assert_eq!(t.prompt_body(), json!({ "id": "my-plugin" }));
         assert_eq!(t.install_body("sha256:abc"), json!({ "id": "my-plugin", "sha256": "sha256:abc" }));
         assert!(t.prompt_body().get("path").is_none(), "no local path is sent for a catalog install");
+        assert_eq!(
+            t.request_timeout(),
+            super::bundle::DOWNLOAD_LIMIT + std::time::Duration::from_secs(60),
+            "catalog installs must allow the full engine download limit plus headroom"
+        );
 
-        // A local folder or bundle still goes as a path.
-        let dir = std::env::temp_dir().join(format!("kiri-plugin-cli-{}", std::process::id()));
+        // A local folder or bundle still goes as a path with the standard timeout.
+        let dir = std::env::temp_dir().join(format!("kiri-plugin-cli-install-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let t = install_target(dir.to_str().unwrap()).unwrap();
@@ -827,6 +853,17 @@ mod tests {
             t.install_body("sha256:abc"),
             json!({ "path": canon.to_string_lossy(), "sha256": "sha256:abc" })
         );
+        assert_eq!(t.request_timeout(), std::time::Duration::from_secs(120));
+
+        // A dangling symlink on disk is not silently treated as a catalog id,
+        // even when its bare name matches `manifest::valid_id`.
+        #[cfg(unix)]
+        {
+            let broken = dir.join("broken-link");
+            std::os::unix::fs::symlink(dir.join("missing-target"), &broken).unwrap();
+            let err = install_target_at(&broken, "broken-link").unwrap_err();
+            assert!(err.contains("can't find"), "{err}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
