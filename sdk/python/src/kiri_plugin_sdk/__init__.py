@@ -66,7 +66,7 @@ class Host:
         return self.call("containers.list", {})
 
     def containers_act(self, id: str, action: str) -> Any:
-        return self.call("containers.act", {"id": id, "action": action})
+        return self.call("containers.act", {"id": id, "do": action})
 
     def container_http(self, id: str, port: int, method: str = "GET", path: str = "/", headers: dict[str, str] | None = None, body: str = "") -> Any:
         return self.call("container.http", {"id": id, "port": port, "method": method, "path": path, "headers": headers or {}, "body": body})

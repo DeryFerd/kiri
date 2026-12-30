@@ -56,7 +56,7 @@ export class Host {
   notify(text, tone = "neutral", button = null) { return this.call("notify", { text, tone, button }); }
   refresh(place, id = "") { return this.call("refresh", { place, id }); }
   containersList() { return this.call("containers.list", {}); }
-  containersAct(id, action) { return this.call("containers.act", { id, action }); }
+  containersAct(id, action) { return this.call("containers.act", { id, do: action }); }
   containerHttp(id, port, method = "GET", path = "/", headers = {}, body = "") {
     return this.call("container.http", { id, port, method, path, headers, body });
   }

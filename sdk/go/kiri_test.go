@@ -7,6 +7,27 @@ import (
 	"testing"
 )
 
+func TestContainersActUsesDoField(t *testing.T) {
+	input := `{"call":"c1","result":{}}` + "\n"
+	var out bytes.Buffer
+	h := NewHost(strings.NewReader(input), &out)
+	if _, err := h.ContainersAct("c1", "restart"); err != nil {
+		t.Fatalf("ContainersAct failed: %v", err)
+	}
+	line := strings.TrimSpace(out.String())
+	var frame map[string]any
+	if err := json.Unmarshal([]byte(line), &frame); err != nil {
+		t.Fatalf("bad JSON: %v", err)
+	}
+	args := frame["args"].(map[string]any)
+	if args["id"] != "c1" || args["do"] != "restart" {
+		t.Fatalf("expected {\"id\":\"c1\",\"do\":\"restart\"}, got %v", args)
+	}
+	if _, ok := args["action"]; ok {
+		t.Fatalf("unexpected action field: %v", args)
+	}
+}
+
 func TestRunCheckAndHostCall(t *testing.T) {
 	input := strings.Join([]string{
 		`{"job":"j1","kind":"hello"}`,

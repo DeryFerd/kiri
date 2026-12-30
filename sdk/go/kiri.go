@@ -129,7 +129,7 @@ func (h *Host) Refresh(place, id string) error {
 }
 func (h *Host) ContainersList() (any, error) { return h.Call("containers.list", map[string]any{}) }
 func (h *Host) ContainersAct(id, action string) (any, error) {
-	return h.Call("containers.act", map[string]any{"id": id, "action": action})
+	return h.Call("containers.act", map[string]any{"id": id, "do": action})
 }
 func (h *Host) ContainerHTTP(id string, port int, method, path string, headers map[string]string, body string) (any, error) {
 	return h.Call("container.http", map[string]any{

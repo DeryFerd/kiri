@@ -31,6 +31,15 @@ class TestKiriPluginSDK(unittest.TestCase):
         self.assertEqual(len(frames), 3)
         self.assertEqual(frames[2]["result"]["answer"], "block")
 
+    def test_containers_act_uses_do_field(self) -> None:
+        inp = io.StringIO(json.dumps({"call": "c1", "result": {}}) + "\n")
+        out = io.StringIO()
+        host = kiri.Host(inp=inp, out=out)
+        host.containers_act("c1", "restart")
+        frame = json.loads(out.getvalue().strip())
+        self.assertEqual(frame["op"], "containers.act")
+        self.assertEqual(frame["args"], {"id": "c1", "do": "restart"})
+
 
 if __name__ == "__main__":
     unittest.main()
