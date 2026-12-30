@@ -119,6 +119,8 @@ mod run;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod scan;
 mod plugins;
+#[path = "private_json.rs"]
+mod private_json;
 // `kiri scan`: vulnerability scanning from the terminal (Windows: in WSL).
 #[cfg(unix)]
 mod scan_cli;

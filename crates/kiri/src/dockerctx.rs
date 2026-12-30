@@ -207,20 +207,10 @@ pub fn read_json(path: &Path) -> io::Result<Value> {
     }
 }
 
-/// Writes JSON through a temporary file, so a crash never leaves half a config.
+/// Writes JSON through a private temporary file, so a crash never leaves half
+/// a config and a permissive umask never widens `~/.docker/config.json`.
 pub fn write_json(path: &Path, v: &Value) -> io::Result<()> {
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("config.json");
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = dir.join(format!(".{file}.kiri-tmp-{}-{seq}", std::process::id()));
-    let bytes = serde_json::to_vec_pretty(v).map_err(io::Error::other)?;
-    let res = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    res
+    crate::private_json::write_json(path, v)
 }
 
 /// A context's meta.json, as `docker context create NAME --docker
@@ -1244,6 +1234,34 @@ mod tests {
         assert_eq!(dir_in(Some("/elsewhere".into()), Some(home.into())), Some(PathBuf::from("/elsewhere")));
         assert_eq!(dir_in(None, None), None);
         let _ = std::fs::remove_dir_all(scratch_home("dir"));
+    }
+
+    #[test]
+    fn write_json_replaces_config_privately_whatever_the_umask() {
+        #[cfg(unix)]
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+            let home = scratch_home("private");
+            let dir = dir_in(None, Some(home.clone().into())).unwrap();
+            let path = dir.join("config.json");
+            std::fs::create_dir_all(&dir).unwrap();
+            // Docker creates config.json private; Kiri must not widen it.
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .unwrap();
+            file.write_all(br#"{"auths": {"ghcr.io": {"auth": "c2VjcmV0"}}}"#).unwrap();
+            write_json(&path, &json!({"currentContext": "kiri"})).unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(read_json(&path).unwrap()["currentContext"], "kiri");
+            // No temporary file is left behind.
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            let _ = std::fs::remove_dir_all(&home);
+        }
     }
 
     #[test]

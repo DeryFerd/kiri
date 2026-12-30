@@ -143,9 +143,7 @@ fn edit_auths(change: impl FnOnce(&mut serde_json::Map<String, Value>)) -> io::R
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("kiri-tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&cfg).map_err(io::Error::other)?)?;
-    std::fs::rename(tmp, path)
+    crate::private_json::write_json(&path, &cfg)
 }
 
 /// The credential helper config.json names for `key`: its own in

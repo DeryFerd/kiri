@@ -34,6 +34,9 @@ mod detail;
 #[cfg(windows)]
 mod dns;
 #[cfg(windows)]
+#[path = "../../kiri/src/private_json.rs"]
+mod private_json;
+#[cfg(windows)]
 mod engine;
 #[cfg(windows)]
 mod pipe;

@@ -92,7 +92,7 @@ javascriptcore-rs = { version = "1", optional = true }
 
 # Built-in `docker-credential-wincred` multicall helper (credhelper.rs).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
 
 # The tests read back the tar archives the managed builder writes on Windows too.
 [target.'cfg(not(unix))'.dev-dependencies]
